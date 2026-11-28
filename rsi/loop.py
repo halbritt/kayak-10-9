@@ -448,8 +448,12 @@ def _set_blas_env_single_thread() -> None:
 
 
 def _init_eval_worker() -> None:
-    """Pin BLAS/OpenMP threads to 1 and hide GPUs so worker processes never open CUDA contexts."""
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    """Pin BLAS/OpenMP threads to 1 and hide GPUs so worker processes never open CUDA contexts.
+
+    The GPU stays visible only when the workers are asked to solve on it themselves.
+    """
+    if _panel_in_workers_mode() != "cupy":
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
     _set_blas_env_single_thread()
     with contextlib.suppress(Exception):
         maps_text = Path("/proc/self/maps").read_text(encoding="utf-8")
@@ -465,6 +469,30 @@ def _init_eval_worker() -> None:
                 if fn is not None:
                     fn.argtypes = [ctypes.c_int]
                     fn(1)
+
+
+PANEL_IN_WORKERS_ENV = "KAYAK_RSI_PANEL_IN_WORKERS"
+
+
+def _panel_in_workers_mode() -> str | None:
+    """Backend for a panel solve inside each worker, or None to defer it to the parent (default).
+
+    ``KAYAK_RSI_PANEL_IN_WORKERS=numpy`` (or ``1``): each worker solves on the host, one thread.
+    Measured on an 8-core host with no GPU: 44 s a hull in the parent on all cores, 149 s on one
+    thread, so sixteen workers carry sixteen hulls at once instead of queueing behind one solve.
+    ``KAYAK_RSI_PANEL_IN_WORKERS=cupy``: each worker opens its own CUDA context and solves on the
+    GPU. Only for a card that is not shared: a context costs about 300 MiB and a solve over 1 GiB,
+    per worker. Measured on a 48 GiB card: 4.1 s a hull when solved one at a time in the parent,
+    against 14 s for the CPU stage that 24 workers run in parallel.
+    """
+    raw = os.environ.get(PANEL_IN_WORKERS_ENV, "").strip().lower()
+    if raw in ("", "0", "false", "no"):
+        return None
+    if raw in ("1", "true", "yes", "numpy"):
+        return "numpy"
+    if raw == "cupy":
+        return "cupy"
+    raise ValueError(f"{PANEL_IN_WORKERS_ENV} must be numpy or cupy, got {raw!r}")
 
 
 def _prescreen_and_evaluate_cpu(
@@ -483,13 +511,20 @@ def _prescreen_and_evaluate_cpu(
         baseline = load_baseline_reference(Path(repo_root_str))
         _WORKER_BASELINES[repo_root_str] = baseline
 
+    # The panel solve is deferred to the parent so that one process owns the GPU: on a shared card
+    # there is no room for a CUDA context per worker. Two cases want it in the workers instead
+    # (see _panel_in_workers_mode): a host with no GPU, where the parent would solve one hull at a
+    # time on numpy, and a host with a whole large card, where one hull at a time in the parent
+    # leaves the workers waiting on it.
+    mode = _panel_in_workers_mode()
     return prepare_tier0_tier1_cpu(
         hull,
         cand_dir,
         baseline,
         skip_resistance=skip_resistance,
         fast_tier0=pre_screen,
-        defer_panel_wave=True,
+        defer_panel_wave=mode is None,
+        **({} if mode is None else {"panel_backend": mode}),
     )
 
 
