@@ -12,6 +12,7 @@ from rsi.baseline import (
     OpenFoamBaseline,
     OpenFoamSpeedBaseline,
     SeakeepingConditionBaseline,
+    V023Floors,
     load_baseline_reference,
 )
 from rsi.diagnose import (
@@ -79,6 +80,7 @@ __all__ = [
     "ResumeStateError",
     "SeakeepingConditionBaseline",
     "SeakeepingMetrics",
+    "V023Floors",
     "aggregate_diagnostics",
     "compare_candidate",
     "diagnose_candidate",

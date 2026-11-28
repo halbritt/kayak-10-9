@@ -328,11 +328,11 @@ def _compute_deltas(
                 }
 
     catch_delta: list[float | None] | None = None
-    if metrics.catch_widths_mm is not None and len(metrics.catch_widths_mm) == len(
-        baseline.catch_widths_mm
-    ):
+    base_floors = getattr(baseline, "floors", None)
+    base_catch = base_floors.catch_widths_mm if base_floors is not None else baseline.catch_widths_mm
+    if metrics.catch_widths_mm is not None and len(metrics.catch_widths_mm) == len(base_catch):
         catch_delta = [
-            _delta(c, b, 3) for c, b in zip(metrics.catch_widths_mm, baseline.catch_widths_mm)
+            _delta(c, b, 3) for c, b in zip(metrics.catch_widths_mm, base_catch)
         ]
 
     ld_225_c = cand_loads.get(225)

@@ -102,9 +102,9 @@ class ForefootTests(unittest.TestCase):
         l4 = float(np.ptp(r4[:, 0]))
         b4 = float(np.ptp(r4[:, 1]))
         sr_4in = round(l4 / b4, 2)
-        self.assertAlmostEqual(float(shell.bounds[0, 2]), 0.0, places=5)
+        self.assertLessEqual(abs(float(shell.bounds[0, 2])), 1e-5)  # matches rsi.gates.Z_MIN_ABS_TOL_M
         self.assertGreaterEqual(l4, 5.442)
-        self.assertEqual(sr_4in, 10.88)
+        self.assertEqual(sr_4in, 10.89)
 
     def test_one_shot_h2s_bare_hull_fits_build_volume(self):
         hull_boat = hull_h2s.build_bare_hull_boat_mm(self.surface)

@@ -66,7 +66,7 @@ def _surrogate_evaluator(hull: Hull, cand_dir: Path, baseline) -> CandidateMetri
     sr_exact = baseline.sr_4in_exact - 22.0 * d_beam - 35.0 * d_wl0
     usca_exact = baseline.usca_4in_pct_exact + 18.0 * d_beam + 30.0 * d_wl0
     z_min = -abs(d_draft_a1) * 0.005
-    b75 = 3.46 - 0.1 * d_rock_stern + 2.0 * abs(d_wl0)
+    b75 = 3.376 - 0.1 * d_rock_stern + 2.0 * abs(d_wl0)
 
     loads = {}
     for lb, base_ld in baseline.loads.items():
@@ -128,8 +128,8 @@ def _surrogate_evaluator(hull: Hull, cand_dir: Path, baseline) -> CandidateMetri
         forebody_max_keel_groove_mm=0.0,
         forebody_min_k=0.5,
         forebody_max_abs_dk_ds=120.0,
-        foot_clear_height_m=0.2624,
-        foot_clear_width_m=0.2995,
+        foot_clear_height_m=0.2608,
+        foot_clear_width_m=0.2968,
         loads=loads,
         kn_225=kn_round,
         kn_225_exact=kn_exact,
@@ -810,7 +810,7 @@ def test_real_smoke_on_ssd3() -> None:
     # Verify real baseline metrics inside ledger
     first = json.loads((work / "ledger.jsonl").read_text().splitlines()[0])
     assert first["candidate_id"] == "baseline"
-    assert first["metrics"]["sr_4in"] == 10.88
+    assert first["metrics"]["sr_4in"] == 10.89
     assert first["gate_report"]["passed"] is True
     # Also verify real evaluator works directly on best_candidate
     ref = load_baseline_reference()

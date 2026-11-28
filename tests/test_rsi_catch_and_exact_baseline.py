@@ -28,20 +28,27 @@ FLARED_SEC_SIDE_FWD = 1.657
 
 
 def _baseline_like(ref: BaselineReference, **overrides: object) -> CandidateMetrics:
-    """Metrics equal to the baseline on every gated quantity, built without a geometry run."""
-    loads = {
-        lb: LoadEvalMetrics(
+    """Metrics equal to the active baseline (with frozen v0.2.3 floors) on every gated quantity."""
+    floors = ref.floors
+    loads = {}
+    for lb, b in ref.loads.items():
+        if lb == 225 and floors is not None:
+            gm_val = floors.gm_225_cm_exact
+            gz_val = floors.gz_225_mm
+        else:
+            gm_val = b.gm_cm_exact if b.gm_cm_exact is not None else b.gm_cm
+            gz_val = b.gz_mm
+        loads[lb] = LoadEvalMetrics(
             load_lb=lb,
             t_cm=b.t_cm,
             draft_mm=b.draft_mm,
             bwl_cm=b.bwl_cm,
             wet_m2=b.wet_m2,
-            gm_cm=b.gm_cm_exact if b.gm_cm_exact is not None else b.gm_cm,
-            gz_mm=b.gz_mm,
+            gm_cm=gm_val,
+            gz_mm=gz_val,
             lcg_m=b.lcg_m if b.lcg_m is not None else 0.0,
         )
-        for lb, b in ref.loads.items()
-    }
+    base_catch = floors.catch_widths_mm if floors is not None else ref.catch_widths_mm
     fields: dict[str, object] = dict(
         valid=True,
         error=None,
@@ -62,18 +69,18 @@ def _baseline_like(ref: BaselineReference, **overrides: object) -> CandidateMetr
         sr_4in=ref.sr_4in,
         usca_4in_pct_exact=ref.usca_4in_pct_exact,
         usca_4in_pct=ref.usca_4in_pct,
-        catch_widths_mm=ref.catch_widths_mm,
+        catch_widths_mm=base_catch,
         transition_dB_per_20cm=ref.transition_dB_per_20cm,
         has_surface_fairing=True,
         waterline_hollow_max_deg=0.0,
-        fwd_wl_max_turn_deg=-0.03,
+        fwd_wl_max_turn_deg=-0.02,
         entry_zone_max_turn_deg=0.02,
-        buttock_0075_peak_deg=3.46,
+        buttock_0075_peak_deg=3.38,
         forebody_max_keel_groove_mm=0.0,
         forebody_min_k=2.0,
         forebody_max_abs_dk_ds=190.0,
-        foot_clear_height_m=0.2624,
-        foot_clear_width_m=0.2995,
+        foot_clear_height_m=0.2608,
+        foot_clear_width_m=0.2968,
         loads=loads,
         kn_225=dict(ref.kn_225),
         kn_225_exact=dict(ref.kn_225_exact or ref.kn_225),
@@ -88,8 +95,9 @@ def _baseline_like(ref: BaselineReference, **overrides: object) -> CandidateMetr
 
 
 def _widened(ref: BaselineReference, by_offset_mm: dict[float, float]) -> tuple[float, ...]:
+    base_catch = ref.floors.catch_widths_mm if ref.floors is not None else ref.catch_widths_mm
     return tuple(
-        w + by_offset_mm.get(off, 0.0) for off, w in zip(CATCH_OFFSETS_M, ref.catch_widths_mm)
+        w + by_offset_mm.get(off, 0.0) for off, w in zip(CATCH_OFFSETS_M, base_catch)
     )
 
 
@@ -146,7 +154,7 @@ def test_catch_gate_is_one_sided_with_the_project_tolerance() -> None:
 
     # Narrower is an improvement, never a violation.
     narrower = evaluate_gates(
-        _baseline_like(ref, catch_widths_mm=tuple(w - 25.0 for w in ref.catch_widths_mm)), ref
+        _baseline_like(ref, catch_widths_mm=_widened(ref, {off: -25.0 for off in CATCH_OFFSETS_M})), ref
     )
     assert narrower.passed is True
     assert math.isclose(narrower.margins["catch_width_mm"], CATCH_WIDTH_TOL_MM + 25.0, abs_tol=1e-9)
@@ -198,9 +206,9 @@ def test_speed_gate_compares_unrounded_against_unrounded() -> None:
 
     assert evaluate_gates(with_speed(40, -(KN_TOL_KN - 1e-4)), ref).passed is True
 
-    # The tolerance is the same at every power level. A 0.004 kn loss at 60 W changes the published
+    # The tolerance is the same at every power level. A 0.0048 kn loss at 60 W changes the published
     # second decimal (5.08 -> 5.07) on the spec table, which the rounded check called -0.01 kn.
-    small_60 = with_speed(60, -0.004, uncal_ref)
+    small_60 = with_speed(60, -0.0048, uncal_ref)
     assert small_60.kn_225 is not None and small_60.kn_225[60] < uncal_ref.kn_225[60]
     assert evaluate_gates(small_60, uncal_ref).passed is True
     assert _violated(evaluate_gates(with_speed(60, -(KN_TOL_KN + 1e-4)), ref), "kn_225_60w")
@@ -341,10 +349,12 @@ def test_forward_flare_trips_the_catch_gate_on_real_geometry() -> None:
     assert metrics.valid is True, metrics.error
     assert metrics.catch_widths_mm is not None and metrics.loads is not None
 
-    widening_at_1m = metrics.catch_widths_mm[3] - ref.catch_widths_mm[3]
+    base_catch = ref.floors.catch_widths_mm if ref.floors is not None else ref.catch_widths_mm
+    base_gz = ref.floors.gz_225_mm if ref.floors is not None else ref.loads[225].gz_mm
+    widening_at_1m = metrics.catch_widths_mm[3] - base_catch[3]
     assert widening_at_1m > 10.0 * CATCH_WIDTH_TOL_MM
     # The reward that made this direction attractive to the search before the gate existed.
-    assert metrics.loads[225].gz_mm[2] > ref.loads[225].gz_mm[2] + 1.0
+    assert metrics.loads[225].gz_mm[2] > base_gz[2] + 1.0
 
     report = evaluate_gates(metrics, ref)
     assert report.passed is False
@@ -435,7 +445,8 @@ def test_fixed_frame_catch_and_report_only_fields_on_real_geometry() -> None:
     closed.merge_vertices(merge_tex=True, merge_norm=True)
     V, F = np.asarray(closed.vertices, dtype=float), np.asarray(closed.faces, dtype=int)
     r_up = float_at(V, F, 225.0 * 0.45359237, RHO_SEAWATER, np.array([0.0, 0.0, float(closed.bounds[0, 2]) + 0.25]), free_trim=False)
-    expected_fixed = tuple(float(x) for x in controls_catch_widths(closed, float(ref.loads[225].lcg_m), float(r_up["h"])))
+    catch_ref_lcg = float(ref.floors.lcg_225_m if ref.floors is not None else ref.loads[225].lcg_m)
+    expected_fixed = tuple(float(x) for x in controls_catch_widths(closed, catch_ref_lcg, float(r_up["h"])))
     assert m.catch_widths_mm is not None
     for a, b in zip(m.catch_widths_mm, expected_fixed):
         assert math.isclose(a, b, abs_tol=1e-6)
@@ -642,3 +653,40 @@ def test_following_and_stern_quarter_seas_are_gated_on_the_epic_18x_row_alone() 
     assert math.isclose(gate(_seak_rows_toward_floor(ref, 0.0)).objectives["seakeeping_gain"], 0.0, abs_tol=1e-12)
     astern_better = _seak_rows_toward_floor(ref, 0.0, headings=SEAKEEPING_ASTERN_HEADINGS, seat_acc_rms_ms2=0.5)
     assert math.isclose(gate(astern_better).objectives["seakeeping_gain"], 0.0, abs_tol=1e-12)
+
+
+def test_v023_stability_and_catch_floors_stay_frozen_across_spec_regeneration() -> None:
+    """Regenerating active specs/controls must not shift v0.2.3 stability or catch floors."""
+    ref = load_baseline_reference()
+    assert ref.floors is not None
+    assert ref.floors.release == "v0.2.3"
+    assert ref.floors.source_commit == "b351c7d"
+    assert ref.floors.outer_stl_sha256 == "fcbf0bdbe06a7bff2d8d8e7d44469cbfac9311e74857d6f95099245e37366d2f"
+
+    work = Path.home() / ".cache" / "kayak-10-9" / "test-work" / "v023_frozen_floors"
+    real_base = evaluate_tier0_tier1(ref.hull, work, ref, skip_resistance=True)
+    assert real_base.valid and real_base.catch_widths_mm is not None and real_base.loads is not None
+    # Active v0.2.4 uses ~1.786 mm of the frozen v0.2.3 + 2 mm catch budget at +1.2 m (NOT full 2.0 mm).
+    base_rep = evaluate_gates(real_base, ref)
+    assert base_rep.passed is True, base_rep.violations
+    assert base_rep.margins["catch_width_mm"] < 0.30
+
+    # Even if active v0.2.x specs/controls report much higher GM/GZ or wider catch widths, the gate stays
+    # anchored to ref.floors (v0.2.3).
+    inflated_225 = replace(
+        ref.loads[225],
+        gm_cm=5.0,
+        gm_cm_exact=5.0,
+        gz_mm=(9.0, 14.0, 12.0),
+        lcg_m=0.0,
+    )
+    moved_ref = replace(
+        ref,
+        loads={**ref.loads, 225: inflated_225},
+        catch_widths_mm=tuple(w + 15.0 for w in ref.catch_widths_mm),
+    )
+    moved_rep = evaluate_gates(real_base, moved_ref)
+    assert math.isclose(moved_rep.margins["gm_225_cm"], base_rep.margins["gm_225_cm"], abs_tol=1e-12)
+    assert math.isclose(moved_rep.margins["gz_225_20_mm"], base_rep.margins["gz_225_20_mm"], abs_tol=1e-12)
+    assert math.isclose(moved_rep.margins["catch_width_mm"], base_rep.margins["catch_width_mm"], abs_tol=1e-12)
+

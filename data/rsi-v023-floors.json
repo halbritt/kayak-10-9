@@ -1,0 +1,25 @@
+{
+  "release": "v0.2.3",
+  "source_commit": "b351c7d",
+  "hull_commit": "ff26edd",
+  "design_hash": "distribution_v2_v2:a753b604c5348cf250a98ebcfba2b0c193ed5f166afdf34b4ecac75e0d039f2d",
+  "record_hash": "bc952fcbef39aaf89618abb57323c1e051c124dfea3f5042b6a5dd2c741f1a5a",
+  "outer_stl_sha256": "fcbf0bdbe06a7bff2d8d8e7d44469cbfac9311e74857d6f95099245e37366d2f",
+  "load_lb": 225,
+  "lcg_225_m": 0.039463260394473766,
+  "gm_225_cm": 4.11,
+  "gm_225_cm_exact": 4.108999387152579,
+  "gz_225_mm": [
+    6.543804143209861,
+    9.95864711268192,
+    7.897414705173328
+  ],
+  "catch_widths_mm": [
+    527.5320194709104,
+    430.82566462701544,
+    415.2171997592039,
+    399.17925718623314,
+    382.7070919705171,
+    365.7874496715998
+  ]
+}

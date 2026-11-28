@@ -120,8 +120,8 @@ def test_cli_evaluate_baseline_and_invalid_inputs() -> None:
     assert json.loads(out2.read_text()) == data
     assert data["valid"] is True
     assert data["passed"] is True
-    assert data["metrics"]["sr_4in"] == 10.88
-    assert data["metrics"]["usca_4in_pct"] == 9.15
+    assert data["metrics"]["sr_4in"] == 10.89
+    assert data["metrics"]["usca_4in_pct"] == 9.14
     assert "hydro_3load" in data
     assert data["gates"]["passed"] is True
     json.dumps(data, allow_nan=False)

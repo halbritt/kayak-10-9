@@ -914,14 +914,23 @@ def _build_surrogate_dataset(
     _add("foot_w", FOOT_BOX_MIN_WIDTH_M + 0.0005, None, lambda m: m["foot_clear_width_m"])
     if base_lcg_225 is not None:
         _add("lcb_225_mm", -(LCB_225_TOL_MM - 0.5), LCB_225_TOL_MM - 0.5, lambda m: (m["loads"]["225"]["lcg_m"] - base_lcg_225) * 1000.0)
-    for k_idx, base_cw in enumerate(baseline.catch_widths_mm):
+    base_floors = getattr(baseline, "floors", None)
+    base_catch = (
+        base_floors.catch_widths_mm if base_floors is not None else baseline.catch_widths_mm
+    )
+    for k_idx, base_cw in enumerate(base_catch):
         _add(f"catch_{k_idx}", None, float(base_cw) + (CATCH_WIDTH_TOL_MM - 0.12), lambda m, i=k_idx: m["catch_widths_mm"][i])
     for lb, b_ld in baseline.loads.items():
         if lb not in GATED_LOADS_LB:
             continue
-        base_gm = float(b_ld.gm_cm_exact if b_ld.gm_cm_exact is not None else b_ld.gm_cm)
+        if lb == 225 and base_floors is not None:
+            base_gm = float(base_floors.gm_225_cm_exact)
+            base_gz = base_floors.gz_225_mm
+        else:
+            base_gm = float(b_ld.gm_cm_exact if b_ld.gm_cm_exact is not None else b_ld.gm_cm)
+            base_gz = b_ld.gz_mm
         _add(f"gm_{lb}", base_gm - 0.5 * GM_TOL_CM, None, lambda m, lb_key=str(lb): m["loads"][lb_key]["gm_cm"])
-        for g_idx, g_base in enumerate(b_ld.gz_mm):
+        for g_idx, g_base in enumerate(base_gz):
             _add(
                 f"gz_{lb}_{g_idx}",
                 float(g_base),
@@ -970,8 +979,11 @@ def _propose_surrogate_lp_vectors(
     lo_full = np.array([(p.lower - x0[i]) / scales[i] for i, p in enumerate(space.params)], dtype=float)
     hi_full = np.array([(p.upper - x0[i]) / scales[i] for i, p in enumerate(space.params)], dtype=float)
     draft_a1_idx = space.index_by_name().get("draft_a1")
+    base_floors = getattr(baseline, "floors", None)
     gm225_base = float(
-        baseline.loads[225].gm_cm_exact if baseline.loads[225].gm_cm_exact is not None else baseline.loads[225].gm_cm
+        base_floors.gm_225_cm_exact
+        if base_floors is not None
+        else (baseline.loads[225].gm_cm_exact if baseline.loads[225].gm_cm_exact is not None else baseline.loads[225].gm_cm)
     )
 
     out: list[tuple[list[float], str]] = []
@@ -1350,8 +1362,9 @@ def run_campaign(
         if ledger_path.exists():
             ledger_path.unlink()
         created_utc = _utc_now()
+        base_vec = hull_to_vector(baseline.hull, space)
         provenance["created_utc"] = created_utc
-        mu = space.baseline_vector()
+        mu = list(base_vec)
         sigma = [0.16 * p.scale for p in space.params]
         evaluated_hashes = set()
         start_iter = 1
@@ -1393,7 +1406,6 @@ def run_campaign(
                     f"by {max_kn_diff:.6g} kn (> 1e-4 kn)"
                 )
         base_gate = evaluate_gates(base_metrics, baseline)
-        base_vec = space.baseline_vector()
         base_diag = diagnose_candidate(base_metrics, base_gate, vector=base_vec, space=space)
         base_hull_file = base_dir / "candidate.hull.json"
         if not base_hull_file.is_file():

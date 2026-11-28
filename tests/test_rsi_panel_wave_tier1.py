@@ -36,7 +36,7 @@ def test_panel_wave_reference_and_baseline_self_consistency(tmp_path: Path) -> N
     assert base.wave_model == "panel_dawson_3grid"
     assert base.wave_backend in ("cupy", "numpy")
     assert base.kn_225 == ref.kn_225
-    assert base.michell_kn_225 == {40: 4.47, 60: 5.08, 90: 5.67, 120: 6.17}
+    assert base.michell_kn_225 == {40: 4.50, 60: 5.08, 90: 5.66, 120: 6.16}
     assert base.kn_225_exact is not None and ref.kn_225_exact is not None
     for pw in (40, 60, 90, 120):
         assert base.kn_225_exact[pw] == pytest.approx(ref.kn_225_exact[pw], abs=5e-5)
@@ -79,7 +79,7 @@ def test_refused_geometry_raises_panel_wave_refused(tmp_path: Path) -> None:
 
 
 def test_gates_v10_provenance_and_multiworker_panel_campaign(tmp_path: Path) -> None:
-    assert GATES_VERSION == "11"
+    assert GATES_VERSION == "12"
     w2 = tmp_path / "w2"
     res = run_campaign(CampaignConfig(iterations=1, population=2, workers=2, seed=17, work_dir=w2, pre_screen=False))
     assert res.status == "completed"
@@ -115,6 +115,7 @@ def test_panel_wave_guards_stale_ref_drift_resume_and_sanity(
         "data/kayak-10-9-specs.json",
         "data/rsi-friction-reference.json",
         "data/rsi-seakeeping-reference.json",
+        "data/rsi-v023-floors.json",
         "data/openfoam-cfd-metrics.json",
         "docs/surface-fairing/controls.json",
         "docs/surface-fairing/fairness.json",

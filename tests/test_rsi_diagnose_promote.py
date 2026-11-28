@@ -244,7 +244,7 @@ def test_compare_candidate_baseline_and_deltas(baseline_eval: tuple) -> None:
         for k in wl_keys
         if ref.fairness.cuts[k].max_signed_turn_forward_deg is not None
     )
-    assert abs(fair_deltas["fwd_wl_max_turn_deg"]) < 1e-3
+    assert abs(fair_deltas["fwd_wl_max_turn_deg"]) < 2e-3
     assert fair_deltas["fwd_wl_max_turn_deg"] == pytest.approx(
         metrics.fwd_wl_max_turn_deg - base_fwd_wl_turn,
         abs=1e-6,

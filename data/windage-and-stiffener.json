@@ -1,7 +1,7 @@
 {
   "metadata": {
     "claim_state": "raw_unvalidated",
-    "kayak_10_9_outer_stl_sha256": "fcbf0bdbe06a7bff2d8d8e7d44469cbfac9311e74857d6f95099245e37366d2f"
+    "kayak_10_9_outer_stl_sha256": "b9874f503a6fc5324cebbb9680b559f9be799c6e43fa696cb5c92e9b77ee1e1d"
   },
   "windage_and_rudder": {
     "Epic 18X": {
@@ -12,8 +12,8 @@
       "A_sub_hull_m2": 0.3683,
       "x_CLR_geom_cm": 9.29,
       "x_CE_total_cm": 10.62,
-      "x_CP_hydro_dyn_cm": 63.79,
-      "weathercock_lever_cm": 53.17,
+      "x_CP_hydro_dyn_cm": 63.78,
+      "weathercock_lever_cm": 53.16,
       "wind_cases": {
         "15kn_beam": {
           "side_force_N": 33.54,
@@ -23,9 +23,9 @@
         },
         "22kn_beam": {
           "side_force_N": 72.15,
-          "weathercock_Nm": 38.36,
+          "weathercock_Nm": 38.35,
           "rudder_trim_deg": 8.11,
-          "rudder_power_W": 2.57
+          "rudder_power_W": 2.56
         }
       }
     },
@@ -37,45 +37,45 @@
       "A_sub_hull_m2": 0.3836,
       "x_CLR_geom_cm": -0.12,
       "x_CE_total_cm": 14.64,
-      "x_CP_hydro_dyn_cm": 54.08,
-      "weathercock_lever_cm": 39.44,
+      "x_CP_hydro_dyn_cm": 54.36,
+      "weathercock_lever_cm": 39.72,
       "wind_cases": {
         "15kn_beam": {
           "side_force_N": 38.87,
-          "weathercock_Nm": 15.33,
-          "rudder_trim_deg": 3.24,
+          "weathercock_Nm": 15.44,
+          "rudder_trim_deg": 3.26,
           "rudder_power_W": 0.87
         },
         "22kn_beam": {
           "side_force_N": 83.6,
-          "weathercock_Nm": 32.97,
-          "rudder_trim_deg": 6.97,
-          "rudder_power_W": 2.04
+          "weathercock_Nm": 33.21,
+          "rudder_trim_deg": 7.02,
+          "rudder_power_W": 2.06
         }
       }
     },
     "10.9 (14.8 cm low rear deck)": {
-      "lcg_m": 2.6955,
-      "draft_cm": 8.86,
-      "A_air_hull_m2": 1.0352,
-      "x_CE_hull_cm": 38.06,
+      "lcg_m": 2.7051,
+      "draft_cm": 8.98,
+      "A_air_hull_m2": 1.0289,
+      "x_CE_hull_cm": 37.31,
       "A_sub_hull_m2": 0.3815,
-      "x_CLR_geom_cm": 1.6,
-      "x_CE_total_cm": 27.87,
-      "x_CP_hydro_dyn_cm": 55.88,
-      "weathercock_lever_cm": 28.01,
+      "x_CLR_geom_cm": 3.51,
+      "x_CE_total_cm": 27.25,
+      "x_CP_hydro_dyn_cm": 57.71,
+      "weathercock_lever_cm": 30.45,
       "wind_cases": {
         "15kn_beam": {
-          "side_force_N": 35.61,
-          "weathercock_Nm": 9.97,
-          "rudder_trim_deg": 2.11,
-          "rudder_power_W": 0.68
+          "side_force_N": 35.44,
+          "weathercock_Nm": 10.79,
+          "rudder_trim_deg": 2.28,
+          "rudder_power_W": 0.71
         },
         "22kn_beam": {
-          "side_force_N": 76.6,
-          "weathercock_Nm": 21.45,
-          "rudder_trim_deg": 4.54,
-          "rudder_power_W": 1.18
+          "side_force_N": 76.24,
+          "weathercock_Nm": 23.22,
+          "rudder_trim_deg": 4.91,
+          "rudder_power_W": 1.29
         }
       }
     }

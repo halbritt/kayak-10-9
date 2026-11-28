@@ -47,7 +47,11 @@ from rsi.fidelity import CfdMetrics, SeakeepingMetrics
 #      reverses version 8. CFD is a gross-penalty screen (owner, 2026-11-27), and the v0.2.3
 #      baseline at 6.2 kn does not settle to 0.15 N (it moved 0.87 N between windows), which
 #      blocked promotion of any hull. The candidate's own drag-difference and settling gates stay.
-GATES_VERSION = "11"
+#  12: hull iter063_cand002 promoted to v0.2.4 baseline. Speed no-loss gates (kn_225_*w) and 225 lb
+#      LCB window compare against v0.2.4, while the 225 lb stability floor (GM, GZ at 10/20/30 deg)
+#      and catch-width cap (v0.2.3 + 2 mm at v0.2.3's catch frame) remain frozen at v0.2.3 via
+#      data/rsi-v023-floors.json.
+GATES_VERSION = "12"
 
 # Class limits (owner, 2026-11-27): "it's just an 18ft cap. USCA is 18ft and 8.5% beam at 4 in.
 # I can't think of any reason to go stricter". USCA 2026 Sea Kayak: "Maximum overall length of 18'
@@ -412,10 +416,12 @@ def evaluate_gates(
                 0.0,
             )
 
-    # 3b. Wing-paddle catch width non-regression
-    base_catch = tuple(baseline.catch_widths_mm or ())
+    # 3b. Wing-paddle catch width non-regression against frozen v0.2.3 cap (+ 2 mm)
+    floors = getattr(baseline, "floors", None)
+    base_catch = tuple((floors.catch_widths_mm if floors is not None else baseline.catch_widths_mm) or ())
+    catch_ref_label = floors.release if floors is not None else "baseline"
     raw_catch = metrics.catch_widths_mm
-    catch_limit_desc = f"baseline + {CATCH_WIDTH_TOL_MM} mm"
+    catch_limit_desc = f"{catch_ref_label} + {CATCH_WIDTH_TOL_MM} mm"
     if not base_catch:
         _require(
             "catch_width_mm",
@@ -600,6 +606,13 @@ def evaluate_gates(
             continue
 
         gm_val = _finite_float(cand_load.gm_cm)
+        if lb == 225 and floors is not None:
+            base_gm = float(floors.gm_225_cm_exact)
+            base_gz_tuple = floors.gz_225_mm
+        else:
+            base_gm_exact = _finite_float(base_load.gm_cm_exact)
+            base_gm = base_gm_exact if base_gm_exact is not None else float(base_load.gm_cm)
+            base_gz_tuple = base_load.gz_mm
         if gm_val is None:
             _require(
                 f"gm_{lb}_cm",
@@ -607,12 +620,10 @@ def evaluate_gates(
                 -1.0,
                 f"Missing or non-finite GM at {lb} lb: {cand_load.gm_cm}",
                 "missing" if cand_load.gm_cm is None else str(cand_load.gm_cm),
-                base_load.gm_cm,
+                base_gm,
             )
             stability_margins_raw.append(-1.0)
         else:
-            base_gm_exact = _finite_float(base_load.gm_cm_exact)
-            base_gm = base_gm_exact if base_gm_exact is not None else float(base_load.gm_cm)
             gm_diff = gm_val - base_gm
             _require(
                 f"gm_{lb}_cm",
@@ -635,21 +646,21 @@ def evaluate_gates(
                     -1.0,
                     f"Missing or non-finite GZ({deg} deg) at {lb} lb: {raw_gz}",
                     "missing" if raw_gz is None else str(raw_gz),
-                    base_load.gz_mm[idx],
+                    base_gz_tuple[idx],
                 )
                 stability_margins_raw.append(-1.0)
             else:
-                gz_diff = gz_val - float(base_load.gz_mm[idx])
+                gz_diff = gz_val - float(base_gz_tuple[idx])
                 _require(
                     f"gz_{lb}_{deg}_mm",
                     gz_diff >= -GZ_TOL_MM,
                     gz_diff + GZ_TOL_MM,
                     (
                         f"GZ({deg} deg) at {lb} lb regressed: "
-                        f"{gz_val:.4f} mm < {base_load.gz_mm[idx]:.4f} - {GZ_TOL_MM}"
+                        f"{gz_val:.4f} mm < {base_gz_tuple[idx]:.4f} - {GZ_TOL_MM}"
                     ),
                     gz_val,
-                    base_load.gz_mm[idx],
+                    base_gz_tuple[idx],
                 )
                 stability_margins_raw.append(gz_diff)
 

@@ -38,41 +38,41 @@ class ParameterSpec:
 
 _DEFAULT_PARAMS: tuple[ParameterSpec, ...] = (
     # Group: waterline (waterline_half_breadth.coefficients[0..3], a4/a5 delta-derived)
-    ParameterSpec("wl_a0", 0.242, 0.262, 0.249, 0.005, "waterline"),
-    ParameterSpec("wl_a1", 0.038, 0.058, 0.04482, 0.005, "waterline"),
-    ParameterSpec("wl_a2", -0.232, -0.205, -0.21912, 0.006, "waterline"),
-    ParameterSpec("wl_a3", -0.052, -0.028, -0.0394416, 0.006, "waterline"),
+    ParameterSpec("wl_a0", 0.242, 0.262, 0.2503130715426159, 0.005, "waterline"),
+    ParameterSpec("wl_a1", 0.038, 0.058, 0.04680473060547105, 0.005, "waterline"),
+    ParameterSpec("wl_a2", -0.232, -0.205, -0.2259034921, 0.006, "waterline"),
+    ParameterSpec("wl_a3", -0.052, -0.028, -0.0375261034, 0.006, "waterline"),
     # Group: draft (d0=0.103 fixed for Z_KEEL_SHIFT=0.1030 compatibility)
-    ParameterSpec("draft_a1", -0.008, 0.008, 0.0, 0.003, "draft"),
-    ParameterSpec("draft_a2", -0.060, -0.028, -0.04532, 0.006, "draft"),
+    ParameterSpec("draft_a1", -0.008, 0.008, -0.001445049939764141, 0.003, "draft"),
+    ParameterSpec("draft_a2", -0.060, -0.028, -0.0485913641, 0.006, "draft"),
     # Group: rocker (end rockers mapped to r2, r3; r0=r1=0 fixed)
-    ParameterSpec("rocker_bow_end_m", 0.0, 0.028, 0.012, 0.004, "rocker"),
-    ParameterSpec("rocker_stern_end_m", 0.0, 0.020, 0.004, 0.004, "rocker"),
+    ParameterSpec("rocker_bow_end_m", 0.0, 0.028, 0.010696246183508316, 0.004, "rocker"),
+    ParameterSpec("rocker_stern_end_m", 0.0, 0.020, 0.006341593600000001, 0.004, "rocker"),
     # Group: section (section_side_exponent & bilge_round_m ramps, disjoint xi)
-    ParameterSpec("sec_side_fwd", 1.30, 3.20, 2.0, 0.25, "section"),
-    ParameterSpec("sec_side_aft", 1.05, 2.20, 1.1958772290315158, 0.20, "section"),
-    ParameterSpec("sec_side_fwd_xi", -0.75, -0.10, -0.4589222038716594, 0.10, "section"),
-    ParameterSpec("sec_side_aft_xi", 0.05, 0.75, 0.42936653865876717, 0.10, "section"),
-    ParameterSpec("bilge_fwd_m", 0.025, 0.13, 0.07, 0.015, "section"),
-    ParameterSpec("bilge_aft_m", 0.0, 0.05, 0.0, 0.01, "section"),
-    ParameterSpec("bilge_fwd_xi", -0.70, -0.12, -0.38, 0.08, "section"),
-    ParameterSpec("bilge_aft_xi", -0.05, 0.45, 0.05, 0.08, "section"),
+    ParameterSpec("sec_side_fwd", 1.30, 3.20, 1.9223043037794576, 0.25, "section"),
+    ParameterSpec("sec_side_aft", 1.05, 2.20, 1.123732020391748, 0.20, "section"),
+    ParameterSpec("sec_side_fwd_xi", -0.75, -0.10, -0.3804279036, 0.10, "section"),
+    ParameterSpec("sec_side_aft_xi", 0.05, 0.75, 0.5167037216, 0.10, "section"),
+    ParameterSpec("bilge_fwd_m", 0.025, 0.13, 0.0759098262, 0.015, "section"),
+    ParameterSpec("bilge_aft_m", 0.0, 0.05, 0.0017656436, 0.01, "section"),
+    ParameterSpec("bilge_fwd_xi", -0.70, -0.12, -0.3952160913, 0.08, "section"),
+    ParameterSpec("bilge_aft_xi", -0.05, 0.45, 0.041897965599999996, 0.08, "section"),
     # Group: topsides (sheer_plan, deck_crown_exponent, shoulder_round_m, deck_freeboard, sheer_height_frac)
     ParameterSpec("sheer_max_hb_m", 0.275, 0.292, 0.285, 0.004, "topsides"),
-    ParameterSpec("sheer_max_xi", 0.25, 0.41, 0.39631995663129627, 0.03, "topsides"),
-    ParameterSpec("sheer_fwd_exp", 1.40, 1.58, 1.4901655203838866, 0.04, "topsides"),
-    ParameterSpec("sheer_aft_exp", 1.85, 2.06, 1.990139555287078, 0.05, "topsides"),
-    ParameterSpec("crown_fwd", 2.05, 5.0, 2.692816171190041, 0.4, "topsides"),
-    ParameterSpec("crown_aft", 4.5, 11.5, 9.729547268321408, 1.0, "topsides"),
+    ParameterSpec("sheer_max_xi", 0.25, 0.41, 0.3963199566, 0.03, "topsides"),
+    ParameterSpec("sheer_fwd_exp", 1.40, 1.58, 1.4901655204, 0.04, "topsides"),
+    ParameterSpec("sheer_aft_exp", 1.85, 2.06, 1.9901395553, 0.05, "topsides"),
+    ParameterSpec("crown_fwd", 2.05, 5.0, 2.6928161712, 0.4, "topsides"),
+    ParameterSpec("crown_aft", 4.5, 11.5, 9.7295472683, 1.0, "topsides"),
     ParameterSpec("crown_fwd_xi", -0.65, -0.10, -0.35, 0.08, "topsides"),
     ParameterSpec("crown_aft_xi", 0.0, 0.60, 0.2, 0.08, "topsides"),
-    ParameterSpec("shoulder_round_m", 0.025, 0.120, 0.06812556509299181, 0.015, "topsides"),
+    ParameterSpec("shoulder_round_m", 0.025, 0.120, 0.0681255651, 0.015, "topsides"),
     ParameterSpec("deck_fb_fwd_scale", 0.88, 1.12, 1.0, 0.03, "topsides"),
     ParameterSpec("deck_fb_aft_scale", 0.88, 1.12, 1.0, 0.03, "topsides"),
     ParameterSpec("sheer_h_fwd_frac", 0.68, 0.84, 0.76, 0.02, "topsides"),
     ParameterSpec("sheer_h_aft_frac", 0.80, 0.915, 0.88, 0.02, "topsides"),
     # Group: fairing
-    ParameterSpec("target_beam_m", 0.490, 0.512, 0.500456, 0.002, "fairing"),
+    ParameterSpec("target_beam_m", 0.490, 0.512, 0.4998827714209161, 0.002, "fairing"),
 )
 
 
@@ -152,12 +152,18 @@ def vector_to_hull(
     base_d = list(dv2["draft_profile"]["coefficients"])
     dv2["draft_profile"]["coefficients"] = [base_d[0], by_name["draft_a1"], by_name["draft_a2"]]
 
-    # Rocker polynomial from end rockers
+    # Rocker polynomial from end rockers (preserve exact base_r on zero delta)
+    base_r = list(dv2["rocker"]["coefficients"])
+    base_r2 = float(base_r[2]) if len(base_r) > 2 else 0.0
+    base_r3 = float(base_r[3]) if len(base_r) > 3 else 0.0
     r_bow = by_name["rocker_bow_end_m"]
     r_stern = by_name["rocker_stern_end_m"]
-    r2 = 0.5 * (r_bow + r_stern)
-    r3 = 0.5 * (r_stern - r_bow)
-    dv2["rocker"]["coefficients"] = [0.0, 0.0, r2, r3]
+    if (r_bow, r_stern) == (base_r2 - base_r3, base_r2 + base_r3):
+        dv2["rocker"]["coefficients"] = base_r
+    else:
+        r2 = 0.5 * (r_bow + r_stern)
+        r3 = 0.5 * (r_stern - r_bow)
+        dv2["rocker"]["coefficients"] = [0.0, 0.0, r2, r3]
 
     # Section side exponent ramp
     sec = dv2["section_side_exponent"]

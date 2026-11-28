@@ -20,10 +20,11 @@ FAIRNESS_FOREBODY_KEEL_GROOVE_MAX_MM = 1e-4  # 1e-7 m
 FAIRNESS_FOREBODY_K_MIN_PER_M = 0.0
 FAIRNESS_FOREBODY_DK_DS_MAX_PER_M2 = 210.0
 
-# Seakeeping rows the Tier 2 gates compare against, for v0.2.3 and for the Epic 18X: the output of
-# cad/run_capytaine_seakeeping.py with irregular-frequency removal. data/capytaine-seakeeping.json
-# is the dataset released with v0.2.3. It was computed without that removal (its 4.5 kn bow-quarter
-# seat accelerations are 8 to 17 % too high) and stays as released until the owner replaces it.
+# Frozen v0.2.3 225 lb stability and wing-paddle catch-width floors (kept constant when the
+# active baseline hull advances; speed no-loss gates compare against the active baseline).
+V023_FLOORS_FILE = "rsi-v023-floors.json"
+# Seakeeping rows the Tier 2 gates compare against, for the active hull and for the Epic 18X: the
+# output of cad/run_capytaine_seakeeping.py with irregular-frequency removal.
 SEAKEEPING_REFERENCE_FILE = "rsi-seakeeping-reference.json"
 # The baseline's own local-friction ratios (rsi.evaluator.local_friction_ratio) per load and speed.
 # Candidates are charged friction relative to these, so the baseline keeps its published speeds.
@@ -261,6 +262,26 @@ class PanelWaveReference:
 
 
 @dataclass(frozen=True)
+class V023Floors:
+    """Frozen v0.2.3 race-load stability floor and fixed-frame catch-width cap."""
+
+    release: str
+    source_commit: str
+    hull_commit: str
+    design_hash: str
+    record_hash: str
+    outer_stl_sha256: str
+    lcg_225_m: float
+    gm_225_cm: float
+    gm_225_cm_exact: float
+    gz_225_mm: tuple[float, float, float]
+    catch_widths_mm: tuple[float, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class BaselineReference:
     hull: Hull
     design_hash: str
@@ -295,7 +316,8 @@ class BaselineReference:
     friction_ratio: dict[int, tuple[float, ...]] | None = None
     friction_speeds_kn: tuple[float, ...] | None = None
     panel_wave: PanelWaveReference | None = None
-    shell_area_m2: float = 5.80659
+    floors: V023Floors | None = None
+    shell_area_m2: float = 5.791515
     aft_coaming_above_225wl_cm: float = 15.541
     rear_deck_above_225wl_cm: float = 14.783
 
@@ -342,6 +364,7 @@ class BaselineReference:
             "capytaine": self.capytaine.to_dict(),
             "openfoam": self.openfoam.to_dict(),
             "panel_wave": None if self.panel_wave is None else self.panel_wave.to_dict(),
+            "floors": None if self.floors is None else self.floors.to_dict(),
         }
 
 
@@ -383,13 +406,35 @@ def _parse_openfoam_speed(raw: dict[str, Any]) -> OpenFoamSpeedBaseline:
     )
 
 
+def _parse_v023_floors(raw: dict[str, Any]) -> V023Floors:
+    gz_raw = tuple(float(x) for x in raw["gz_225_mm"])
+    if len(gz_raw) != 3:
+        raise ValueError(f"data/{V023_FLOORS_FILE} expected 3 GZ values, got {len(gz_raw)}")
+    catch_raw = tuple(float(x) for x in raw["catch_widths_mm"])
+    if len(catch_raw) != 6:
+        raise ValueError(f"data/{V023_FLOORS_FILE} expected 6 catch widths, got {len(catch_raw)}")
+    return V023Floors(
+        release=str(raw["release"]),
+        source_commit=str(raw["source_commit"]),
+        hull_commit=str(raw["hull_commit"]),
+        design_hash=str(raw["design_hash"]),
+        record_hash=str(raw["record_hash"]),
+        outer_stl_sha256=str(raw["outer_stl_sha256"]),
+        lcg_225_m=float(raw["lcg_225_m"]),
+        gm_225_cm=float(raw["gm_225_cm"]),
+        gm_225_cm_exact=float(raw["gm_225_cm_exact"]),
+        gz_225_mm=(gz_raw[0], gz_raw[1], gz_raw[2]),
+        catch_widths_mm=catch_raw,
+    )
+
+
 def load_baseline_reference(
     repo_root: Path | None = None,
     *,
     with_friction_reference: bool = True,
     with_panel_wave_reference: bool = True,
 ) -> BaselineReference:
-    """Load immutable baseline v0.2.3 hull and reference metrics from repo JSON files.
+    """Load baseline hull, reference metrics, and frozen v0.2.3 floors from repo JSON files.
 
     ``with_friction_reference=False`` and ``with_panel_wave_reference=False`` omit the
     local-friction and panel-wave references; the builder scripts pass False when generating them.
@@ -399,7 +444,20 @@ def load_baseline_reference(
     hull = Hull.model_validate_json((root / "hull" / "kayak-10-9.hull.json").read_text())
     specs = json.loads((root / "data" / "kayak-10-9-specs.json").read_text())
     controls = json.loads((root / "docs" / "surface-fairing" / "controls.json").read_text())["candidate"]
-    fairness_raw = json.loads((root / "docs" / "surface-fairing" / "fairness.json").read_text())["v0.2.2"]
+    fairness_doc = json.loads((root / "docs" / "surface-fairing" / "fairness.json").read_text())
+    target_sha = str(controls["sha256"])
+    fairness_raw = next(
+        (entry for entry in fairness_doc.values() if isinstance(entry, dict) and entry.get("sha256") == target_sha),
+        None,
+    )
+    if fairness_raw is None:
+        raise ValueError(
+            f"docs/surface-fairing/fairness.json has no entry with sha256={target_sha}; regenerate fairness docs"
+        )
+    floors_path = root / "data" / V023_FLOORS_FILE
+    if not floors_path.is_file():
+        raise ValueError(f"data/{V023_FLOORS_FILE} is required for frozen v0.2.3 stability and catch floors")
+    floors = _parse_v023_floors(json.loads(floors_path.read_text()))
     capytaine_raw = json.loads((root / "data" / SEAKEEPING_REFERENCE_FILE).read_text())
     friction_ratio: dict[int, tuple[float, ...]] | None = None
     friction_speeds_kn: tuple[float, ...] | None = None
@@ -653,5 +711,8 @@ def load_baseline_reference(
         friction_ratio=friction_ratio,
         friction_speeds_kn=friction_speeds_kn,
         panel_wave=panel_wave,
-        shell_area_m2=float(hydro_3.get("shell_area_m2", 5.80659)),
+        floors=floors,
+        shell_area_m2=float(hydro_3.get("shell_area_m2", 5.791515)),
+        aft_coaming_above_225wl_cm=float(specs.get("aft_coaming_lip_above_225wl_cm", 15.5)),
+        rear_deck_above_225wl_cm=float(specs.get("rear_deck_at_day_hatch_above_225wl_cm", 14.7)),
     )

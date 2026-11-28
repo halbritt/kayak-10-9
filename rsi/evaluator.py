@@ -54,9 +54,10 @@ TRANSITION_OFFSETS_M = [1.2, 1.0, 0.8, 0.6, 0.4, 0.2, 0.0, -0.2, -0.4]
 CATCH_OFFSETS_M = [0.0, 0.8, 0.9, 1.0, 1.1, 1.2]
 FOREBODY_STATIONS_M = (-2.10, -1.65, -1.35, -0.95)
 # Stretch of the 0.075 m buttock over which its turn change is judged, in metres aft of the bow. It is
-# v0.2.3's own interior: that hull's cut is finite from 0.539 to 5.169 m and cad/inspect_fairness.py
-# allows 100 mm at each end. Every candidate is read over this same stretch.
-BUTTOCK_0075_WINDOW_AFT_M = (0.639, 5.069)
+# v0.2.4's own interior (finite cut 0.501 to 5.225 m; cad/inspect_fairness.py allows 100 mm inside
+# finite 50 mm turns: 0.651 to 5.075 m; previously v0.2.3's 0.639 to 5.069 m). Every candidate is read
+# over this same stretch.
+BUTTOCK_0075_WINDOW_AFT_M = (0.651, 5.075)
 BUTTOCK_0075_STEP_M = 0.002
 BUTTOCK_0075_SPAN_SAMPLES = 25  # turn change over 50 mm
 # Fixed level-pose Dawson panel solver family used for Tier-1 wave drag when panel_wave is active.
@@ -518,11 +519,16 @@ def prepare_tier0_tier1_cpu(
     ``(partial_metrics, (V, F, rf_by_load))`` so a single parent process can finish the
     panel-solver solves on GPU without creating multiple CUDA contexts.
     """
+    base_floors = getattr(baseline, "floors", None) if baseline is not None else None
     base_225 = baseline.loads.get(225) if baseline is not None else None
     fixed_catch_lcg_m = (
-        float(base_225.lcg_m)
-        if base_225 is not None and base_225.lcg_m is not None
-        else None
+        float(base_floors.lcg_225_m)
+        if base_floors is not None
+        else (
+            float(base_225.lcg_m)
+            if base_225 is not None and base_225.lcg_m is not None
+            else None
+        )
     )
     t0 = time.monotonic()
     work = Path(work_dir)
