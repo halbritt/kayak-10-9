@@ -553,3 +553,72 @@ def panel_wave(
             )
         lines.append(line)
     _emit_output(payload, out=out, emit_json=emit_json, human_summary="\n".join(lines))
+
+
+@app.command("verify-finalists")
+def verify_finalists_cmd(
+    campaign_dir: Annotated[Path, typer.Option("--campaign-dir", help="Campaign directory holding ledger.jsonl")],
+    top: Annotated[int, typer.Option("--top", help="Feasible hulls with the highest ledger speed gain to verify")] = 10,
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out-dir", help="Output directory (default: <campaign-dir>/finalist_verification)"),
+    ] = None,
+    stage: Annotated[
+        str,
+        typer.Option(
+            "--stage",
+            help="'1': unseen-grid drag ranking only; '2': seakeeping gates from the ranking already "
+            "in --out-dir; 'all': stage 1, then stage 2 for the hulls that cleared the drag bar",
+        ),
+    ] = "all",
+    stop_after_passes: Annotated[
+        int | None,
+        typer.Option("--stop-after-passes", help="Stop stage 2 once this many hulls passed the seakeeping gates"),
+    ] = None,
+    backend: Annotated[
+        str,
+        typer.Option(
+            "--backend",
+            help="Panel solver device. 'auto' uses the GPU only for grids that fit in the memory "
+            "free now and the host for the rest; 'cupy' or 'numpy' force one",
+        ),
+    ] = "auto",
+    cpu_workers: Annotated[int, typer.Option("--cpu-workers", help="Host processes for panel solves")] = 3,
+    cpu_threads: Annotated[int, typer.Option("--cpu-threads", help="Threads per host process")] = 3,
+    tier2_n_jobs: Annotated[int, typer.Option("--tier2-n-jobs", help="Capytaine worker threads")] = 8,
+    emit_json: Annotated[bool, typer.Option("--json", help="Emit the summary JSON to stdout")] = False,
+) -> None:
+    """Re-measure a campaign's best hulls: drag on unseen panel grids first, then seakeeping.
+
+    Stage 1 decides whether a hull is faster than the repository baseline and reads no seakeeping
+    result. Stage 2 runs the seakeeping gates only for the hulls that cleared the stage-1 bar.
+    """
+    from rsi import finalists as fin
+
+    if not (campaign_dir / "ledger.jsonl").is_file():
+        _err(f"No ledger.jsonl in campaign directory {campaign_dir}", code=2)
+    if stage not in fin.STAGES:
+        _err(f"--stage must be one of {', '.join(fin.STAGES)}, got {stage}", code=2)
+    if backend not in fin.BACKENDS:
+        _err(f"--backend must be one of {', '.join(fin.BACKENDS)}, got {backend}", code=2)
+    if top < 1 or cpu_workers < 1 or cpu_threads < 1 or (stop_after_passes is not None and stop_after_passes < 1):
+        _err("--top, --cpu-workers, --cpu-threads and --stop-after-passes must be at least 1", code=2)
+
+    progress = (lambda msg: typer.echo(msg, err=True)) if emit_json else typer.echo
+    try:
+        summary = fin.verify_finalists(
+            campaign_dir,
+            out_dir,
+            top=top,
+            stage=stage,
+            stop_after_passes=stop_after_passes,
+            backend=backend,
+            cpu_workers=cpu_workers,
+            cpu_threads=cpu_threads,
+            tier2_n_jobs=tier2_n_jobs,
+            log=progress,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        _err(f"verify-finalists failed: {exc}", code=1)
+    lines = fin.summary_lines(summary) + [f"wrote {Path(summary['out_dir']) / fin.SUMMARY_FILE}"]
+    typer.echo(json.dumps(summary, indent=2, allow_nan=False) if emit_json else "\n".join(lines))

@@ -1,0 +1,276 @@
+"""Finalist verification: selection, the drag bar, and the stage order. No solver runs here."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from rsi import finalists as fin
+from rsi.cli import app
+
+
+def _row(cid: str, iteration: int, gain: float, *, passed: bool = True, design_hash: str | None = None) -> dict[str, Any]:
+    return {
+        "candidate_id": cid,
+        "iteration": iteration,
+        "status": "evaluated",
+        "design_hash": design_hash or f"hash:{cid}",
+        "hull_path": f"/nonexistent/{cid}.hull.json",
+        "metrics": {"valid": True},
+        "gate_report": {"passed": passed, "objectives": {"speed_gain_kn": gain}},
+    }
+
+
+def test_select_finalists_takes_the_top_feasible_hulls_after_iteration_zero() -> None:
+    rows = [
+        _row("baseline", 0, 9.0),  # iteration 0 never counts, whatever its gain
+        _row("a", 1, 0.010),
+        _row("b", 2, 0.030),
+        _row("infeasible", 2, 0.090, passed=False),
+        _row("c", 3, 0.020),
+        _row("b_twin", 3, 0.025, design_hash="hash:b"),  # the same hull as b under another id
+        _row("d", 3, -0.005),
+        {"candidate_id": "failed", "iteration": 2, "status": "error"},
+        {**_row("no_gain", 2, 0.0), "gate_report": {"passed": True, "objectives": {}}},
+    ]
+    assert [r["candidate_id"] for r in fin.select_finalists(rows, 3)] == ["b", "c", "a"]
+    assert [r["candidate_id"] for r in fin.select_finalists(rows, 10)] == ["b", "c", "a", "d"]
+    # a candidate re-evaluated later counts once, by its last row
+    assert [r["candidate_id"] for r in fin.select_finalists(rows + [_row("a", 4, 0.040)], 1)] == ["a"]
+    with pytest.raises(ValueError):
+        fin.select_finalists(rows, 0)
+
+
+def _tables(dw_level: tuple[float, float, float], dw_running: tuple[float, float, float]) -> tuple[dict, dict]:
+    """Hull and baseline wave-drag tables with the same wave-drag difference on every grid."""
+    base = {pose: {g: [3.0, 4.0, 6.0] for g in fin.GRID_SPECS} for pose in fin.POSES}
+    hull = {
+        "level": {g: [b + d for b, d in zip(base["level"][g], dw_level)] for g in fin.GRID_SPECS},
+        "running_common": {g: [b + d for b, d in zip(base["running_common"][g], dw_running)] for g in fin.GRID_SPECS},
+    }
+    return hull, base
+
+
+def test_bar_is_a_gain_above_the_bar_at_5p5_kn_in_both_poses_without_a_loss_at_5_kn() -> None:
+    assert fin.SPEEDS_KN == (5.0, 5.5, 6.2)
+    assert fin.DRAG_BAR_N == 0.05
+    no_friction = [0.0, 0.0, 0.0]
+
+    hull, base = _tables((-0.01, -0.08, 0.0), (-0.01, -0.07, 0.0))
+    both = fin.judge_hull(hull, base, no_friction)
+    assert both["clears_bar"] is True and both["bar_failures"] == []
+    assert both["worst_dnet_at_gain_speed_N"] == pytest.approx(-0.07)
+    assert both["poses"]["level"]["families"]["unseen_4grid"]["dnet_N"][1] == pytest.approx(-0.08)
+
+    # A gain in the level pose alone is not a gain.
+    hull, base = _tables((-0.01, -0.08, 0.0), (-0.01, -0.04, 0.0))
+    one = fin.judge_hull(hull, base, no_friction)
+    assert one["clears_bar"] is False
+    assert one["clears_by_family"]["unseen_4grid"]["gain_level"] is True
+    assert one["clears_by_family"]["unseen_4grid"]["gain_running_common"] is False
+    assert any("running pose" in msg for msg in one["bar_failures"])
+
+    # A gain at 5.5 kn bought with a loss at 5.0 kn does not clear.
+    hull, base = _tables((+0.02, -0.08, 0.0), (-0.01, -0.07, 0.0))
+    lose = fin.judge_hull(hull, base, no_friction)
+    assert lose["clears_bar"] is False
+    assert lose["clears_by_family"]["unseen_4grid"]["no_loss_at_5kn"] is False
+    assert any("loses at 5 kn" in msg for msg in lose["bar_failures"])
+
+    # Friction counts: the same wave gain no longer clears once friction takes it back.
+    hull, base = _tables((-0.01, -0.08, 0.0), (-0.01, -0.07, 0.0))
+    assert fin.judge_hull(hull, base, [0.0, 0.03, 0.0])["clears_bar"] is False
+
+    # Exactly the bar is not "more than" the bar.
+    fam = {"dnet_N": [0.0, -fin.DRAG_BAR_N, 0.0], "std_dw_N": [0.0, 0.0, 0.0]}
+    assert fin.family_clears(fam, fam)["clears"] is False
+
+
+def test_bar_is_judged_on_unseen_grids_not_on_the_search_grids() -> None:
+    hull, base = _tables((0.0, -0.08, 0.0), (0.0, -0.08, 0.0))
+    for grid in fin.GRID_SPECS:
+        if grid not in fin.FAMILIES[fin.SEARCH_FAMILY]:
+            for pose in fin.POSES:
+                hull[pose][grid] = list(base[pose][grid])  # the gain exists on the search grids only
+    out = fin.judge_hull(hull, base, [0.0, 0.0, 0.0])
+    assert out["clears_bar"] is False
+    assert out["poses"]["level"]["shrinkage_vs_search_mN"]["unseen_4grid"][1] == pytest.approx(80.0)
+    assert not set(fin.BAR_FAMILIES) & {fin.SEARCH_FAMILY}
+    for name in fin.BAR_FAMILIES:
+        assert not set(fin.FAMILIES[name]) & set(fin.FAMILIES[fin.SEARCH_FAMILY])
+
+
+def test_auto_backend_uses_the_gpu_only_for_grids_that_fit_in_free_memory() -> None:
+    assert set(fin.plan_devices("numpy", 24 * 2**30, True).values()) == {"numpy"}
+    assert set(fin.plan_devices("auto", None, True).values()) == {"numpy"}
+    assert set(fin.plan_devices("auto", 24 * 2**30, False).values()) == {"numpy"}
+    assert set(fin.plan_devices("auto", 24 * 2**30, True).values()) == {"cupy"}
+    assert set(fin.plan_devices("auto", 300 * 2**20, True).values()) == {"numpy"}
+    tight = fin.plan_devices("auto", fin.gpu_bytes_needed("g50") + fin.GPU_RESERVE_BYTES, True)
+    assert tight["g40"] == "cupy" and tight["g50"] == "cupy" and tight["g70"] == "numpy"
+    with pytest.raises(RuntimeError):
+        fin.plan_devices("cupy", 24 * 2**30, False)
+    with pytest.raises(ValueError):
+        fin.plan_devices("gpu", None, True)
+
+
+@dataclass
+class _Seak:
+    valid: bool = True
+    error: str | None = None
+    gm_t_cm: float = 30.0
+    elapsed_s: float = 0.0
+    info: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class _Violation:
+    gate: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"gate": self.gate}
+
+
+@dataclass
+class _Gate:
+    passed: bool
+    violations: list[_Violation] = field(default_factory=list)
+
+
+def _stage1(rows: list[tuple[str, bool]]) -> dict[str, Any]:
+    """A stage-1 result in ranking order: (candidate id, cleared the bar)."""
+    return {
+        "campaign_dir": "/nonexistent/campaign",
+        "baseline": {"design_hash": "hash:base"},
+        "bar": {"drag_bar_N": fin.DRAG_BAR_N},
+        "finalists": [
+            {
+                "candidate_id": cid,
+                "hull_path": f"/nonexistent/{cid}.hull.json",
+                "clears_bar": ok,
+                "unseen_rank": i,
+                "search_rank": i,
+                "bar_failures": [] if ok else ["unseen_4grid: loses at 5 kn"],
+            }
+            for i, (cid, ok) in enumerate(rows, start=1)
+        ],
+    }
+
+
+def _stage2_stubs(fail: set[str], calls: list[str]):
+    def seakeeping_fn(hull_path: Path, work_dir: Path, baseline: Any, n_jobs: int) -> _Seak:
+        cid = Path(hull_path).name.split(".")[0]
+        calls.append(cid)
+        assert work_dir.name == cid
+        return _Seak(info={"irregular_points_repaired": [{"omega": 7.5}] if cid == "s1" else []})
+
+    def gate_fn(entry: dict[str, Any], baseline: Any, seak: _Seak) -> _Gate:
+        bad = entry["candidate_id"] in fail
+        return _Gate(passed=not bad, violations=[_Violation("seakeeping_bow_dip")] if bad else [])
+
+    return seakeeping_fn, gate_fn
+
+
+def test_stage2_runs_only_stage1_survivors_in_ranking_order(tmp_path: Path) -> None:
+    stage1 = _stage1([("s1", True), ("s2", True), ("x1", False), ("s3", True), ("x2", False)])
+    ledger = {cid: {"candidate_id": cid} for cid in ("s1", "s2", "s3", "x1", "x2")}
+    calls: list[str] = []
+    seak_fn, gate_fn = _stage2_stubs({"s2"}, calls)
+    stage2 = fin.run_stage2(stage1, ledger, tmp_path, object(), seakeeping_fn=seak_fn, gate_fn=gate_fn, log=lambda _: None)
+    assert calls == ["s1", "s2", "s3"]
+    assert stage2["passed"] == ["s1", "s3"] and stage2["failed"] == ["s2"] and stage2["not_run"] == []
+    assert stage2["checked"][0]["irregular_points_repaired"] == [{"omega": 7.5}]
+    assert stage2["checked"][1]["irregular_points_repaired"] == []
+
+    summary = fin.build_summary(stage1, stage2)
+    assert summary["cleared_bar"] == ["s1", "s2", "s3"]
+    assert summary["seakeeping_passed"] == summary["verified"] == ["s1", "s3"]
+    assert summary["seakeeping_failed"] == ["s2"]
+    assert summary["seakeeping_not_run"] == [
+        {"candidate_id": "x1", "reason": fin.NOT_CLEARED_REASON},
+        {"candidate_id": "x2", "reason": fin.NOT_CLEARED_REASON},
+    ]
+    by_cid = {h["candidate_id"]: h for h in summary["hulls"]}
+    assert "REJECTED" in by_cid["s2"]["verdict"] and "seakeeping_bow_dip" in by_cid["s2"]["verdict"]
+    assert by_cid["s1"]["irregular_points_repaired"] == [{"omega": 7.5}]
+    json.dumps(summary, allow_nan=False)
+
+
+def test_stage2_stops_after_the_requested_passes_and_says_what_was_not_run(tmp_path: Path) -> None:
+    stage1 = _stage1([("s1", True), ("s2", True), ("s3", True), ("s4", True)])
+    ledger = {cid: {"candidate_id": cid} for cid in ("s1", "s2", "s3", "s4")}
+    calls: list[str] = []
+    seak_fn, gate_fn = _stage2_stubs({"s1"}, calls)
+    stage2 = fin.run_stage2(
+        stage1, ledger, tmp_path, object(), stop_after_passes=2, seakeeping_fn=seak_fn, gate_fn=gate_fn, log=lambda _: None
+    )
+    assert calls == ["s1", "s2", "s3"]  # s1 failed, so two passes needed s2 and s3
+    assert [n["candidate_id"] for n in stage2["not_run"]] == ["s4"]
+    summary = fin.build_summary(stage1, stage2)
+    s4 = summary["hulls"][3]
+    assert s4["seakeeping"] == "not_run" and "NOT RUN" in s4["verdict"] and "not verified" in s4["verdict"]
+    assert summary["verified"] == ["s2", "s3"]
+
+
+def test_stage1_only_never_reports_a_hull_as_seakeeping_verified(tmp_path: Path) -> None:
+    stage1 = _stage1([("s1", True), ("x1", False)])
+    seen: dict[str, Any] = {}
+
+    def stage1_fn(campaign_dir: Path, out_dir: Path, **kw: Any) -> dict[str, Any]:
+        seen.update(kw, out_dir=out_dir)
+        return stage1
+
+    def must_not_run(*args: Any) -> Any:
+        raise AssertionError("stage 2 ran although --stage 1 was requested")
+
+    summary = fin.verify_finalists(
+        tmp_path, top=2, stage="1", backend="numpy", stage1_fn=stage1_fn, seakeeping_fn=must_not_run, gate_fn=must_not_run
+    )
+    assert seen["top"] == 2 and seen["backend"] == "numpy" and seen["out_dir"] == tmp_path / "finalist_verification"
+    assert summary["stages_run"] == [1] and summary["stage2"] is None
+    assert summary["cleared_bar"] == ["s1"] and summary["verified"] == [] and summary["seakeeping_passed"] == []
+    assert summary["seakeeping_not_run"] == [
+        {"candidate_id": "s1", "reason": fin.STAGE1_ONLY_REASON},
+        {"candidate_id": "x1", "reason": fin.NOT_CLEARED_REASON},
+    ]
+    text = "\n".join(fin.summary_lines(summary))
+    assert "NOT RUN" in text and "verified: none" in text
+    assert "seakeeping gates passed" not in text and "REAL GAIN" not in text
+    written = json.loads((tmp_path / "finalist_verification" / fin.SUMMARY_FILE).read_text())
+    assert written["seakeeping_not_run"] == summary["seakeeping_not_run"]
+
+    with pytest.raises(ValueError):
+        fin.verify_finalists(tmp_path, stage="3", stage1_fn=stage1_fn)
+    with pytest.raises(FileNotFoundError):  # stage 2 alone needs a ranking on disk
+        fin.verify_finalists(tmp_path, tmp_path / "empty", stage="2")
+
+
+def test_cli_verify_finalists_rejects_bad_arguments(tmp_path: Path) -> None:
+    runner = CliRunner()
+    res = runner.invoke(app, ["verify-finalists", "--campaign-dir", str(tmp_path)])
+    assert res.exit_code == 2 and "ledger.jsonl" in res.output
+    (tmp_path / "ledger.jsonl").write_text("")
+    for extra in (["--stage", "3"], ["--backend", "gpu"], ["--top", "0"]):
+        res = runner.invoke(app, ["verify-finalists", "--campaign-dir", str(tmp_path), *extra])
+        assert res.exit_code == 2, res.output
+    # an empty ledger has no finalists; nothing is solved
+    res = runner.invoke(app, ["verify-finalists", "--campaign-dir", str(tmp_path), "--stage", "1", "--backend", "numpy"])
+    assert res.exit_code == 1 and "No feasible hull" in res.output
+
+
+def test_solves_already_on_disk_are_reused_and_a_cut_line_is_ignored(tmp_path: Path) -> None:
+    cache = tmp_path / fin.SOLVE_CACHE_FILE
+    done = [{"key": f"k{i}", "label": f"hull g{i}", "rw_N": [1.0, 2.0, 3.0], "backend": "numpy", "elapsed_s": 1.0} for i in range(2)]
+    cache.write_text("".join(json.dumps(r) + "\n" for r in done) + '{"key": "k2", "rw_')
+    tasks = [{"key": f"k{i}", "grid": "g70", "label": ""} for i in range(2)] * 2
+    notes: list[str] = []
+    out = fin.run_solves(
+        tasks, {"g70": "cupy"}, cache_path=cache, allow_host_fallback=False, cpu_workers=1, cpu_threads=1, log=notes.append
+    )
+    assert set(out) == {"k0", "k1"} and out["k1"]["rw_N"] == [1.0, 2.0, 3.0]
+    assert notes == [f"stage 1: 2 of 2 panel solves reused from {cache}"]
