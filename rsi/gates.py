@@ -51,7 +51,11 @@ from rsi.fidelity import CfdMetrics, SeakeepingMetrics
 #      LCB window compare against v0.2.4, while the 225 lb stability floor (GM, GZ at 10/20/30 deg)
 #      and catch-width cap (v0.2.3 + 2 mm at v0.2.3's catch frame) remain frozen at v0.2.3 via
 #      data/rsi-v023-floors.json.
-GATES_VERSION = "12"
+#  13: owner ruling of 2026-11-28 ("40, 60 and 90 W equally"). The speed objective is the mean gain
+#      at 40, 60 and 90 W at 225 lb; it was the mean at 60 and 90 W since version 9. The promoted
+#      v0.2.4 hull gained most at 40 W (+0.022 kn against +0.012 at 60 W and +0.006 at 90 W) and
+#      the owner counts easier cruising as a benefit. 120 W stays a no-loss gate.
+GATES_VERSION = "13"
 
 # Class limits (owner, 2026-11-27): "it's just an 18ft cap. USCA is 18ft and 8.5% beam at 4 in.
 # I can't think of any reason to go stricter". USCA 2026 Sea Kayak: "Maximum overall length of 18'
@@ -78,12 +82,12 @@ L4_MIN_M = 5.442
 FOOT_BOX_MIN_WIDTH_M = 0.28
 FOOT_BOX_MIN_HEIGHT_M = 0.25
 LCB_225_TOL_MM = 10.0
-# Powers whose mean speed gain at 225 lb is the objective (owner, 2026-11-27): sustained power in
-# a 100-mile river race is about 60 W for this paddler, with 90 W above it. It was (90, 120) up to
-# gates version 8. Every power of rsi.evaluator.POWER_LEVELS_W (40, 60, 90, 120 W) keeps its
-# no-loss gate kn_225_<p>w with tolerance KN_TOL_KN, so 120 W, now outside the objective, cannot
-# be traded away.
-RACE_PACE_POWERS_W = (60, 90)
+# Powers whose mean speed gain at 225 lb is the objective, equally weighted (owner, 2026-11-28):
+# 40 W for easy cruising, 60 W for the sustained power of a 100-mile river race for this paddler,
+# 90 W above it. It was (60, 90) in gates versions 9 to 12 and (90, 120) up to version 8. Every
+# power of rsi.evaluator.POWER_LEVELS_W (40, 60, 90, 120 W) keeps its no-loss gate kn_225_<p>w
+# with tolerance KN_TOL_KN, so 120 W, outside the objective, cannot be traded away.
+RACE_PACE_POWERS_W = (40, 60, 90)
 Z_MIN_ABS_TOL_M = 1e-5
 WATERLINE_HOLLOW_MAX_DEG = 0.02
 # Upper-hull width over the paddle stroke (at the LCG and 0.8-1.2 m forward, from 100 mm above the

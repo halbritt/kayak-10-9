@@ -189,16 +189,17 @@ def test_speed_gate_compares_unrounded_against_unrounded() -> None:
     report = evaluate_gates(slow_40, uncal_ref)
     assert _violated(report, "kn_225_40w")
     assert math.isclose(report.margins["kn_225_40w"], KN_TOL_KN - 0.0056, abs_tol=1e-12)
-    # Owner, 2026-11-27: the objective is the mean gain at 60 and 90 W. 40 and 120 W are gated
-    # against regression and carry no weight in it.
-    assert RACE_PACE_POWERS_W == (60, 90)
-    assert abs(report.objectives["speed_gain_kn"]) < 1e-12
-    assert math.isclose(evaluate_gates(with_speed(60, 0.010), ref).objectives["speed_gain_kn"], 0.005, abs_tol=1e-12)
-    assert math.isclose(evaluate_gates(with_speed(90, 0.006), ref).objectives["speed_gain_kn"], 0.003, abs_tol=1e-12)
+    # Owner, 2026-11-28: the objective is the mean gain at 40, 60 and 90 W, equally weighted.
+    # 120 W is gated against regression and carries no weight in it.
+    assert RACE_PACE_POWERS_W == (40, 60, 90)
+    assert math.isclose(report.objectives["speed_gain_kn"], -0.0056 / 3.0, abs_tol=1e-12)
+    assert math.isclose(evaluate_gates(with_speed(40, 0.021), ref).objectives["speed_gain_kn"], 0.007, abs_tol=1e-12)
+    assert math.isclose(evaluate_gates(with_speed(60, 0.012), ref).objectives["speed_gain_kn"], 0.004, abs_tol=1e-12)
+    assert math.isclose(evaluate_gates(with_speed(90, 0.006), ref).objectives["speed_gain_kn"], 0.002, abs_tol=1e-12)
     fast_120 = evaluate_gates(with_speed(120, 0.050), ref)
     assert fast_120.passed is True and abs(fast_120.objectives["speed_gain_kn"]) < 1e-12
     # 120 W may not be traded for the objective: a loss beyond the tolerance fails, a gain at
-    # 60 and 90 W notwithstanding.
+    # the objective's powers notwithstanding.
     assert evaluate_gates(with_speed(120, -(KN_TOL_KN - 1e-4)), ref).passed is True
     slow_120 = evaluate_gates(with_speed(120, -(KN_TOL_KN + 1e-4)), ref)
     assert [v.gate for v in slow_120.violations] == ["kn_225_120w"]
@@ -331,7 +332,7 @@ def test_comparison_report_shows_catch_and_unrounded_speed_deltas() -> None:
         "90": 0.01,
         "120": 0.01,
         "mean_speed_gain_kn": 0.01,
-        "race_pace_powers_w": [60, 90],
+        "race_pace_powers_w": [40, 60, 90],
         "race_pace_gain_kn": 0.01,
     }
 
@@ -455,7 +456,7 @@ def test_fixed_frame_catch_and_report_only_fields_on_real_geometry() -> None:
     assert "report_only" in comp.deltas and comp.deltas["kn_265"] is not None
     assert comp.deltas["report_only"]["kn_230_exact"]["120"] == m.kn_230_exact[120]
     assert comp.deltas["report_only"]["load_230"]["gm_cm"] == m.loads[230].gm_cm
-    assert "race_pace_gain_kn" in comp.deltas["kn_225"] and comp.deltas["kn_225"]["race_pace_powers_w"] == [60, 90]
+    assert "race_pace_gain_kn" in comp.deltas["kn_225"] and comp.deltas["kn_225"]["race_pace_powers_w"] == [40, 60, 90]
 
 
 def _seak_keyed(rows: tuple) -> dict:

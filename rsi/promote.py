@@ -153,7 +153,7 @@ def _compute_deltas(
             if d_exact is not None:
                 gains.append(d_exact)
     kn_deltas["mean_speed_gain_kn"] = round(sum(gains) / len(gains), 6) if gains else None
-    # The objective's powers (60 and 90 W since gates version 9; 90 and 120 W before).
+    # The objective's powers (rsi.gates.RACE_PACE_POWERS_W; 40, 60 and 90 W since gates version 13).
     race_gains = [
         kn_deltas[str(p)] for p in RACE_PACE_POWERS_W if kn_deltas.get(str(p)) is not None
     ]
