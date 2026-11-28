@@ -7,11 +7,19 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any
+import subprocess
+import sys
+from typing import Any, Callable
 
 from kayakgen.model.hull import Hull
 
-from rsi.baseline import DEFAULT_REPO_ROOT, BaselineReference, load_baseline_reference
+from rsi.baseline import (
+    DEFAULT_REPO_ROOT,
+    FRICTION_REFERENCE_FILE,
+    PANEL_WAVE_REFERENCE_FILE,
+    BaselineReference,
+    load_baseline_reference,
+)
 from rsi.diagnose import DiagnosticReport, diagnose_candidate
 from rsi.evaluator import CandidateMetrics, evaluate_tier0_tier1
 from rsi.fidelity import (
@@ -641,6 +649,14 @@ class PromotionReport:
     backup_path: str | None = None
     verified_design_hash: str | None = None
     preview_diff: dict[str, Any] = field(default_factory=dict)
+    # After --apply: what else in the repository is derived from the baseline hull, whether it
+    # still matches, and the command that regenerates it (post_promotion_follow_up).
+    follow_up: list[dict[str, Any]] = field(default_factory=list)
+    # After --apply --refresh-references: one entry per reference builder that was run.
+    reference_refresh: list[dict[str, Any]] = field(default_factory=list)
+
+    def follow_up_lines(self) -> list[str]:
+        return follow_up_lines(self.follow_up, self.reference_refresh)
 
     def to_dict(self) -> dict[str, Any]:
         comp_dict = self.comparison.to_dict()
@@ -655,11 +671,218 @@ class PromotionReport:
             "backup_path": self.backup_path,
             "verified_design_hash": self.verified_design_hash,
             "preview_diff": self.preview_diff,
+            "follow_up": self.follow_up,
+            "reference_refresh": self.reference_refresh,
             "comparison": comp_dict,
             "gates": comp_dict["gates"],
             "deltas": comp_dict["deltas"],
             "diagnostic": comp_dict["diagnostic"],
         }
+
+
+# --------------------------------------------------------------------------------------------
+# What a promotion leaves behind
+# --------------------------------------------------------------------------------------------
+
+# The search's starting point (rsi.genome._DEFAULT_PARAMS) must equal the baseline hull to this.
+GENOME_BASELINE_TOL = 1e-9
+
+# Run in this order: the panel-wave builder loads the friction reference.
+REFERENCE_BUILDERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("friction_reference", ("scripts/build_rsi_friction_reference.py",)),
+    ("panel_wave_reference", ("scripts/build_rsi_panel_wave_reference.py", "--backend", "auto")),
+)
+
+_PAIRED_CFD_REFERENCE_COMMAND = (
+    'python -c "from rsi.baseline import load_baseline_reference; '
+    "from rsi.fidelity import resolve_openfoam_bashrc; "
+    "from rsi.paired_cfd import PairedCfdSettings, ensure_cfd_reference, resolve_cfd_reference_root; "
+    "ensure_cfd_reference(load_baseline_reference().hull, PairedCfdSettings(), "
+    'resolve_openfoam_bashrc(), resolve_cfd_reference_root())"'
+)
+
+ReferenceRunner = Callable[[list[str], Path], tuple[int, str]]
+
+
+def _reference_hash(path: Path) -> str | None:
+    try:
+        return json.loads(path.read_text()).get("design_hash")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def genome_default_mismatches(hull: Hull) -> dict[str, dict[str, float]]:
+    """Parameters whose default in rsi.genome differs from ``hull``: ``{name: {genome_default, hull}}``."""
+    space = DesignSpace.default()
+    vec = hull_to_vector(hull, space)
+    return {
+        spec.name: {"genome_default": float(spec.baseline), "hull": float(val)}
+        for spec, val in zip(space.params, vec)
+        if abs(float(spec.baseline) - float(val)) > GENOME_BASELINE_TOL
+    }
+
+
+def post_promotion_follow_up(repo_root: Path, hull: Hull) -> list[dict[str, Any]]:
+    """Everything derived from the baseline hull, checked against ``hull``, with its rebuild command.
+
+    ``status`` is "current" where a check shows the item matches ``hull``, "stale" where a check
+    shows it does not, and "regenerate" where nothing in the file ties it to a hull, so it has to
+    be assumed stale after a hull change. Entries are in the order to run them.
+    """
+    root = Path(repo_root)
+    d_hash = hull.design_hash()
+    items: list[dict[str, Any]] = []
+
+    items.append(
+        {
+            "item": "published data",
+            "paths": [
+                "data/kayak-10-9-specs.json",
+                "docs/surface-fairing/controls.json",
+                "docs/surface-fairing/fairness.json",
+                "data/openfoam-cfd-metrics.json",
+                "data/capytaine-seakeeping.json",
+                "data/rsi-seakeeping-reference.json",
+                "data/offsets.csv",
+                "site/",
+            ],
+            "status": "regenerate",
+            "why": (
+                "promote does not regenerate published data. load_baseline_reference reads the "
+                "baseline's class ratio, stability, fairness, CFD drag and seakeeping from these "
+                "files, so until they are rebuilt the gates compare with the previous hull's numbers"
+            ),
+            "commands": [
+                "python3 cad/build_finished.py",
+                "python3 cad/build_specs_and_ga.py",
+                "python3 cad/inspect_fairness.py  # and cad/check_fairing_controls.py; arguments in docs/surface-fairing/README.md",
+                "python3 cad/run_openfoam_cfd.py",
+                "python3 cad/run_capytaine_seakeeping.py",
+                "cp data/capytaine-seakeeping.json data/rsi-seakeeping-reference.json",
+                "python3 cad/build_plates.py",
+                "python3 site/build_site.py --dist _site",
+            ],
+        }
+    )
+
+    for name, rel, label in (
+        ("friction_reference", f"data/{FRICTION_REFERENCE_FILE}", "friction reference"),
+        ("panel_wave_reference", f"rsi/{PANEL_WAVE_REFERENCE_FILE}", "panel-wave reference"),
+    ):
+        cmd = next(" ".join(("python", *args)) for key, args in REFERENCE_BUILDERS if key == name)
+        current = _reference_hash(root / rel) == d_hash
+        why = (
+            "carries the baseline hull's design hash"
+            if current
+            else "bound to another hull's design hash; load_baseline_reference raises until it is rebuilt"
+        )
+        if name == "panel_wave_reference":
+            why += (
+                ". Its Michell speed table is copied from data/kayak-10-9-specs.json: run the builder "
+                "again after the published data is regenerated"
+            )
+        items.append(
+            {
+                "item": label,
+                "paths": [rel],
+                "status": "current" if current else "stale",
+                "why": why,
+                "commands": [cmd],
+            }
+        )
+
+    try:
+        mismatches = genome_default_mismatches(hull)
+        genome_status = "stale" if mismatches else "current"
+    except Exception as exc:  # noqa: BLE001 - a hull outside the design space still gets a report
+        mismatches = {}
+        genome_status = "stale"
+        genome_error: str | None = str(exc)
+    else:
+        genome_error = None
+    genome_item: dict[str, Any] = {
+        "item": "genome defaults",
+        "paths": ["rsi/genome.py"],
+        "status": genome_status,
+        "why": (
+            "DesignSpace.default().baseline_vector() equals the baseline hull"
+            if genome_status == "current"
+            else "rsi.genome._DEFAULT_PARAMS still holds another hull's values, so vectors built from "
+            "DesignSpace.default().baseline_vector() start from that hull, not from the baseline. In "
+            "rsi/genome.py set the baseline (fourth) value of each ParameterSpec listed here to the "
+            "value shown, then run the test"
+        ),
+        "commands": ["python -m pytest tests/test_rsi_baseline_consistency.py"],
+        "set_to": {name: vals["hull"] for name, vals in mismatches.items()},
+    }
+    if genome_error is not None:
+        genome_item["error"] = genome_error
+    items.append(genome_item)
+
+    items.append(
+        {
+            "item": "paired-CFD reference",
+            "paths": ["$XDG_CACHE_HOME/kayak-10-9/cfd-reference/"],
+            "status": "regenerate",
+            "why": (
+                "the reference flow state is keyed by the baseline's design hash; earlier paired "
+                "results no longer count. It is built (hours) by the first paired CFD run against "
+                "the new baseline, or directly with the command"
+            ),
+            "commands": [_PAIRED_CFD_REFERENCE_COMMAND],
+        }
+    )
+    return items
+
+
+def follow_up_lines(
+    follow_up: list[dict[str, Any]], reference_refresh: list[dict[str, Any]] | None = None
+) -> list[str]:
+    """The follow-up list as text for the promote summary."""
+    if not follow_up:
+        return []
+    lines: list[str] = []
+    for run in reference_refresh or []:
+        state = "ok" if run["ok"] else f"FAILED ({run['detail']})"
+        lines.append(f"reference refresh: {run['command']}: {state}")
+    lines.append("Derived from the baseline hull, to regenerate in this order (promote did not do it):")
+    for it in follow_up:
+        lines.append(f"  [{it['status'].upper()}] {it['item']} ({', '.join(it['paths'])}): {it['why']}")
+        for name, val in it.get("set_to", {}).items():
+            lines.append(f"      {name} = {val!r}")
+        for cmd in it["commands"]:
+            lines.append(f"      $ {cmd}")
+    return lines
+
+
+def _run_reference_builder(argv: list[str], cwd: Path) -> tuple[int, str]:
+    proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+    return proc.returncode, (proc.stdout + proc.stderr)[-2000:]
+
+
+def refresh_references(repo_root: Path, runner: ReferenceRunner | None = None) -> list[dict[str, Any]]:
+    """Run the friction and panel-wave reference builders in ``repo_root``, in that order.
+
+    A builder is not run after an earlier one failed: the panel-wave builder loads the friction
+    reference.
+    """
+    root = Path(repo_root)
+    run = _run_reference_builder if runner is None else runner
+    out: list[dict[str, Any]] = []
+    failed = False
+    for name, args in REFERENCE_BUILDERS:
+        command = " ".join(("python", *args))
+        if failed:
+            out.append({"name": name, "command": command, "ok": False, "returncode": None, "detail": "not run: an earlier builder failed", "output_tail": ""})
+            continue
+        if not (root / args[0]).is_file():
+            code, tail = 127, f"{args[0]} not found under {root}"
+        else:
+            code, tail = run([sys.executable, str(root / args[0]), *args[1:]], root)
+        failed = code != 0
+        out.append({"name": name, "command": command, "ok": code == 0, "returncode": code, "detail": f"exit {code}", "output_tail": tail})
+    return out
+
 
 
 def load_candidate_hull(candidate_path: Path) -> Hull:
@@ -847,10 +1070,19 @@ def promote_candidate(
     metrics: CandidateMetrics | None = None,
     seakeeping: SeakeepingMetrics | None = None,
     cfd: CfdMetrics | None = None,
+    refresh_reference_files: bool = False,
+    reference_runner: ReferenceRunner | None = None,
 ) -> PromotionReport:
-    """Safely check and optionally apply a verified candidate hull to hull/kayak-10-9.hull.json."""
+    """Safely check and optionally apply a verified candidate hull to hull/kayak-10-9.hull.json.
+
+    Applying replaces the hull file only. The report's ``follow_up`` lists what else is derived
+    from the baseline hull and how to regenerate it; ``refresh_reference_files`` also runs the
+    friction and panel-wave reference builders after the hull is in place.
+    """
     if apply and dry_run:
         raise ValueError("Cannot pass both dry_run=True and apply=True")
+    if refresh_reference_files and not apply:
+        raise ValueError("refresh_reference_files requires apply=True")
 
     root = DEFAULT_REPO_ROOT if repo_root is None else Path(repo_root).resolve()
     target_hull_path = root / "hull" / "kayak-10-9.hull.json"
@@ -929,6 +1161,9 @@ def promote_candidate(
         _atomic_write_text(target_hull_path, original_text)
         raise
 
+    refreshed = refresh_references(root, reference_runner) if refresh_reference_files else []
+    follow_up = post_promotion_follow_up(root, reloaded)
+
     return PromotionReport(
         candidate_path=str(candidate_path),
         target_hull_path=str(target_hull_path),
@@ -941,6 +1176,8 @@ def promote_candidate(
         backup_path=str(backup_path),
         verified_design_hash=reloaded.design_hash(),
         preview_diff=preview,
+        follow_up=follow_up,
+        reference_refresh=refreshed,
     )
 
 
@@ -950,6 +1187,10 @@ __all__ = [
     "augment_metrics_dict",
     "build_hydro_3load_payload",
     "compare_candidate",
+    "follow_up_lines",
+    "genome_default_mismatches",
     "load_candidate_hull",
+    "post_promotion_follow_up",
     "promote_candidate",
+    "refresh_references",
 ]

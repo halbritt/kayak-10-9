@@ -350,6 +350,14 @@ def test_cli_compare_and_promote_gating() -> None:
     assert json.loads(prom_apply_out.read_text())["applied"] is False
     assert Path("hull/kayak-10-9.hull.json").read_bytes() == base_bytes
 
+    # --refresh-references runs builders in the repository, so it is refused without --apply
+    res_refresh = RUNNER.invoke(
+        app,
+        ["promote", "--candidate", "hull/kayak-10-9.hull.json", "--dry-run", "--refresh-references"],
+    )
+    assert res_refresh.exit_code == 2 and "requires --apply" in res_refresh.output
+    assert Path("hull/kayak-10-9.hull.json").read_bytes() == base_bytes
+
     # Failing hull should exit non-zero on promote --dry-run
     ref = load_baseline_reference()
     space = DesignSpace.default()

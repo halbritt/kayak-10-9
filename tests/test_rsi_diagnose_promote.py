@@ -23,7 +23,13 @@ from rsi.evaluator import evaluate_tier0_tier1
 from rsi.fidelity import CfdMetrics, SeakeepingMetrics, resolve_openfoam_bashrc
 from rsi.gates import evaluate_gates
 from rsi.genome import DesignSpace, vector_to_hull
-from rsi.promote import compare_candidate, promote_candidate
+from rsi.promote import (
+    REFERENCE_BUILDERS,
+    compare_candidate,
+    post_promotion_follow_up,
+    promote_candidate,
+    refresh_references,
+)
 
 _TEST_WORK_PARENT = Path.home() / ".cache" / "kayak-10-9" / "test-work"
 _TEST_WORK_PARENT.mkdir(parents=True, exist_ok=True)
@@ -392,7 +398,30 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
         assert rep_refused.passed is False, tag
         assert target_hull.read_bytes() == original_bytes, tag
 
+    # Nothing was applied so far, so nothing is reported as left behind.
+    assert rep_ok_dry.follow_up == [] and rep_ok_dry.follow_up_lines() == []
+    assert rep_refused.follow_up == [] and rep_refused.to_dict()["reference_refresh"] == []
+    with pytest.raises(ValueError, match="requires apply=True"):
+        promote_candidate(
+            cand_path,
+            TEST_WORK_ROOT / "prom_refresh_dry",
+            repo_root=staged_repo,
+            dry_run=True,
+            metrics=metrics,
+            refresh_reference_files=True,
+        )
+
     # 5. Only executed paired CFD can qualify a passing candidate for promotion.
+    builder_calls: list[str] = []
+
+    def failing_builder(argv: list[str], cwd: Path) -> tuple[int, str]:
+        builder_calls.append(Path(argv[1]).name)
+        assert cwd == staged_repo.resolve()
+        return 1, "boom"
+
+    (staged_repo / "scripts").mkdir()
+    for _, builder_args in REFERENCE_BUILDERS:
+        (staged_repo / builder_args[0]).write_text("")
     prom_work = TEST_WORK_ROOT / "prom_apply_ok"
     rep_applied = promote_candidate(
         cand_path,
@@ -403,6 +432,8 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
         metrics=metrics,
         seakeeping=seak,
         cfd=_paired_cfd(0.0, 0.0),
+        refresh_reference_files=True,
+        reference_runner=failing_builder,
     )
     assert rep_applied.applied is True
     assert rep_applied.passed is True
@@ -412,6 +443,60 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
     reloaded = Hull.model_validate_json(target_hull.read_text())
     assert reloaded.design_hash() == cand_hull.design_hash()
     json.dumps(rep_applied.to_dict(), allow_nan=False)
+
+    # 6. The applied report names everything the new hull left behind and how to rebuild it.
+    by_item = {it["item"]: it for it in rep_applied.follow_up}
+    assert set(by_item) == {
+        "published data",
+        "friction reference",
+        "panel-wave reference",
+        "genome defaults",
+        "paired-CFD reference",
+    }
+    assert by_item["friction reference"]["status"] == "stale"
+    assert by_item["friction reference"]["commands"] == ["python scripts/build_rsi_friction_reference.py"]
+    assert by_item["panel-wave reference"]["status"] == "stale"
+    assert by_item["panel-wave reference"]["commands"] == [
+        "python scripts/build_rsi_panel_wave_reference.py --backend auto"
+    ]
+    assert by_item["genome defaults"]["status"] == "stale"
+    assert by_item["genome defaults"]["set_to"] == {"sheer_aft_exp": pytest.approx(2.005)}
+    assert by_item["published data"]["status"] == by_item["paired-CFD reference"]["status"] == "regenerate"
+    assert any("cad/build_specs_and_ga.py" in c for c in by_item["published data"]["commands"])
+    assert "ensure_cfd_reference" in by_item["paired-CFD reference"]["commands"][0]
+    assert rep_applied.to_dict()["follow_up"] == rep_applied.follow_up
+    # The failed friction builder is reported and the panel-wave builder, which needs it, is not run.
+    assert builder_calls == ["build_rsi_friction_reference.py"]
+    assert [(r["name"], r["ok"]) for r in rep_applied.reference_refresh] == [
+        ("friction_reference", False),
+        ("panel_wave_reference", False),
+    ]
+    assert rep_applied.reference_refresh[1]["returncode"] is None
+    text = "\n".join(rep_applied.follow_up_lines())
+    assert "reference refresh: python scripts/build_rsi_friction_reference.py: FAILED (exit 1)" in text
+    assert "[STALE] friction reference (data/rsi-friction-reference.json)" in text
+    assert "$ python scripts/build_rsi_panel_wave_reference.py --backend auto" in text
+    assert "sheer_aft_exp = 2.005" in text
+    assert "[STALE] genome defaults (rsi/genome.py)" in text
+
+    # 7. Builders that succeed leave the two references bound to the promoted hull.
+    def working_builder(argv: list[str], cwd: Path) -> tuple[int, str]:
+        rel = {
+            "build_rsi_friction_reference.py": "data/rsi-friction-reference.json",
+            "build_rsi_panel_wave_reference.py": "rsi/panel_wave_reference.json",
+        }[Path(argv[1]).name]
+        raw = json.loads((cwd / rel).read_text())
+        raw["design_hash"] = cand_hull.design_hash()
+        (cwd / rel).write_text(json.dumps(raw))
+        return 0, "WROTE"
+
+    runs = refresh_references(staged_repo, working_builder)
+    assert [r["ok"] for r in runs] == [True, True]
+    after = {it["item"]: it["status"] for it in post_promotion_follow_up(staged_repo, cand_hull)}
+    assert after["friction reference"] == after["panel-wave reference"] == "current"
+    assert after["genome defaults"] == "stale"  # only an edit of rsi/genome.py clears this one
+    (staged_repo / "scripts" / "build_rsi_friction_reference.py").unlink()
+    assert refresh_references(staged_repo, working_builder)[0]["returncode"] == 127
 
 
 def test_augment_metrics_dict_and_evaluate_subdir_tier2_cache_lookup(

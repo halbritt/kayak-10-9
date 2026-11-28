@@ -432,13 +432,27 @@ def promote(
     cfd_dry_run: Annotated[bool, typer.Option("--cfd-dry-run", help="Stage OpenFOAM only (disallowed for --apply)")] = False,
     cfd_mode: Annotated[str, typer.Option("--cfd-mode", help=CFD_MODE_HELP)] = "paired",
     tier2_n_jobs: Annotated[int, typer.Option("--tier2-n-jobs", help="Capytaine worker threads")] = 12,
+    refresh_references: Annotated[
+        bool,
+        typer.Option(
+            "--refresh-references",
+            help="With --apply: after the hull is replaced, run scripts/build_rsi_friction_reference.py "
+            "and scripts/build_rsi_panel_wave_reference.py (minutes). Published data is never regenerated",
+        ),
+    ] = False,
     out: Annotated[Path | None, typer.Option("--out", help="Output JSON path")] = None,
     json_out: Annotated[Path | None, typer.Option("--json-out", help="Output JSON path alias")] = None,
     emit_json: Annotated[bool, typer.Option("--json", help="Emit JSON to stdout")] = False,
 ) -> None:
-    """Safely verify and optionally promote a candidate hull to hull/kayak-10-9.hull.json."""
+    """Safely verify and optionally promote a candidate hull to hull/kayak-10-9.hull.json.
+
+    --apply replaces the hull file only; the summary then lists everything else that is derived
+    from the baseline hull and the commands that regenerate it.
+    """
     if dry_run and apply:
         _err("Cannot pass both --dry-run and --apply", code=2)
+    if refresh_references and not apply:
+        _err("--refresh-references requires --apply", code=2)
     if not candidate.is_file():
         _err(f"Candidate file not found: {candidate}", code=2)
     if cfd_mode not in CFD_MODES:
@@ -457,25 +471,36 @@ def promote(
             cfd_dry_run=cfd_dry_run,
             cfd_mode=cfd_mode,
             tier2_n_jobs=tier2_n_jobs,
+            refresh_reference_files=refresh_references,
         )
     except Exception as exc:  # noqa: BLE001
         _err(f"Promotion check failed: {exc}", code=1)
 
     payload = {"command": "promote", **report.to_dict()}
+    follow_up = report.follow_up_lines()
+    json_on_stdout = emit_json or (out is None and json_out is None)
     _emit_output(
         payload,
         out=out,
         json_out=json_out,
         emit_json=emit_json,
-        human_summary=(
-            f"promote dry_run={report.dry_run} applied={report.applied} "
-            f"passed={report.passed} eligible={report.promotion_eligible}: {report.reason}"
+        human_summary="\n".join(
+            [
+                f"promote dry_run={report.dry_run} applied={report.applied} "
+                f"passed={report.passed} eligible={report.promotion_eligible}: {report.reason}",
+                *([] if json_on_stdout else follow_up),
+            ]
         ),
     )
+    if json_on_stdout:  # keep stdout parseable; the follow-up must still be seen
+        for line in follow_up:
+            typer.echo(line, err=True)
 
     if apply:
         if not report.applied:
             raise typer.Exit(code=1)
+        if any(not run["ok"] for run in report.reference_refresh):
+            _err("the hull was promoted, but a reference builder failed; see the follow-up list", code=1)
     else:
         if not report.comparison.metrics.valid or not report.passed:
             raise typer.Exit(code=1)
