@@ -255,3 +255,26 @@ def test_proposal_gate_repair_runs_precheck_and_records_summary(
     assert res.proposal_summary["stage2_checked"] >= 2
     assert res.proposal_summary["stage2_repaired"] >= 1
     assert res.proposal_summary["passed_to_full_eval"] == 2
+
+
+def test_gpu_executor_devices_and_procs_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rsi.loop import GPU_PANEL_PROCS_ENV, _gpu_executor_devices, _gpu_panel_procs
+
+    # One process on one card: the parent solves by itself, as before.
+    assert _gpu_executor_devices(None, 1) == ()
+    assert _gpu_executor_devices((0,), 1) == ()
+    # Two cards, one process each: unchanged behaviour of --gpu-devices 0,1.
+    assert _gpu_executor_devices((0, 1), 1) == (0, 1)
+    # Several processes share a card; without --gpu-devices that card is device 0.
+    assert _gpu_executor_devices(None, 3) == (0, 0, 0)
+    assert _gpu_executor_devices((1,), 2) == (1, 1)
+    assert _gpu_executor_devices((0, 1), 2) == (0, 0, 1, 1)
+
+    monkeypatch.delenv(GPU_PANEL_PROCS_ENV, raising=False)
+    assert _gpu_panel_procs() == 1
+    monkeypatch.setenv(GPU_PANEL_PROCS_ENV, "4")
+    assert _gpu_panel_procs() == 4
+    for bad in ("0", "-1", "two"):
+        monkeypatch.setenv(GPU_PANEL_PROCS_ENV, bad)
+        with pytest.raises(ValueError):
+            _gpu_panel_procs()

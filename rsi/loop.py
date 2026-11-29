@@ -506,6 +506,40 @@ def _panel_in_workers_mode() -> str | None:
     raise ValueError(f"{PANEL_IN_WORKERS_ENV} must be numpy or cupy, got {raw!r}")
 
 
+GPU_PANEL_PROCS_ENV = "KAYAK_RSI_GPU_PANEL_PROCS"
+
+
+def _gpu_panel_procs() -> int:
+    """Processes that share each GPU for the deferred panel solves (default 1).
+
+    A panel solve spends most of its time on the host side (assembling the influence matrices) and
+    only about a second on the GPU, so one solver process leaves both the card and the other cores
+    idle: in campaign k109_rsi_v13_cloud the solves for the hulls that passed the cheap gates ran
+    one after another in the parent while 24 workers waited. With this set to K >= 2, K processes
+    per GPU take those solves in turn. Each process keeps its own GPU memory pool, so K is bounded
+    by the card: solving in every evaluation worker (KAYAK_RSI_PANEL_IN_WORKERS=cupy) filled a
+    24 GB card with 9 GB free and stalled.
+    """
+    raw = os.environ.get(GPU_PANEL_PROCS_ENV, "").strip()
+    if not raw:
+        return 1
+    try:
+        n = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{GPU_PANEL_PROCS_ENV} must be an integer >= 1, got {raw!r}") from exc
+    if n < 1:
+        raise ValueError(f"{GPU_PANEL_PROCS_ENV} must be an integer >= 1, got {raw!r}")
+    return n
+
+
+def _gpu_executor_devices(gpu_devices: tuple[int, ...] | None, procs_per_device: int) -> tuple[int, ...]:
+    """CUDA device id for each solver process: empty when the parent should solve by itself."""
+    devices = tuple(gpu_devices) if gpu_devices else ((0,) if procs_per_device >= 2 else ())
+    if len(devices) * procs_per_device < 2:
+        return ()
+    return tuple(d for d in devices for _ in range(procs_per_device))
+
+
 def _prescreen_and_evaluate_cpu(
     hull_json: str,
     cand_dir_str: str,
@@ -1998,16 +2032,17 @@ def run_campaign(
                 )
             )
         gpu_executors: list[ProcessPoolExecutor] = []
+        executor_devices = _gpu_executor_devices(gpu_devices, _gpu_panel_procs())
         if (
             evaluator_fn is None
             and not config.skip_resistance
             and baseline.panel_wave is not None
-            and gpu_devices
-            and len(gpu_devices) >= 2
+            and executor_devices
+            and _panel_in_workers_mode() is None
             and start_iter <= config.iterations
         ):
             _set_blas_env_single_thread()
-            for dev_id in gpu_devices:
+            for dev_id in executor_devices:
                 gpu_executors.append(
                     pool_stack.enter_context(
                         ProcessPoolExecutor(
