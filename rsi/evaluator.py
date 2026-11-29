@@ -29,6 +29,7 @@ from kayakgen.services.evaluation import solve_target_draft
 
 from rsi import panel_solver as ps
 from rsi.baseline import BaselineReference
+from rsi.blas_threads import host_solve_threads
 
 # Height of the combined centre of gravity (hull, paddler and kit) above the keel, held the same
 # at every load. It is an input, not derived from the hull mass below.
@@ -537,9 +538,10 @@ def solve_panel_wave_curve(
                             tris, u_arr, cfg, rho=RHO_SEAWATER, backend=bk, h=h0, trim=0.0
                         )
                 else:
-                    res = ps.solve_fixed(
-                        tris, u_arr, cfg, rho=RHO_SEAWATER, backend=bk, h=h0, trim=0.0
-                    )
+                    with host_solve_threads(bk):
+                        res = ps.solve_fixed(
+                            tris, u_arr, cfg, rho=RHO_SEAWATER, backend=bk, h=h0, trim=0.0
+                        )
                 used_backends.add(bk)
                 break
             except ValueError as exc:
