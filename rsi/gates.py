@@ -162,6 +162,65 @@ class GateViolation:
         return d
 
 
+# Analysis-only gate-cost probes (owner ruling, 2026-11-28): relax one gate by a stated delta
+# for a single diagnostic run without changing GATES_VERSION or any real gate limit.
+PROBEABLE_GATES: dict[str, tuple[str, str]] = {
+    "z_min_m": ("upper", "m"),
+    "l_oa_m_max": ("upper", "m"),
+    "usca_4in_pct_min": ("lower", "pct"),
+    "l4_m_min": ("lower", "m"),
+    "catch_width_mm": ("upper", "mm"),
+    "kayakgen_waterline_hollow": ("upper", "deg"),
+    "fwd_wl_turn_deg": ("upper", "deg"),
+    "entry_zone_turn_deg": ("upper", "deg"),
+    "buttock_0075_peak_deg": ("upper", "deg"),
+    "forebody_keel_groove_mm": ("upper", "mm"),
+    "forebody_k_min": ("lower", "1/m"),
+    "forebody_dk_ds_max": ("upper", "1/m2"),
+    "gm_225_cm": ("lower", "cm"),
+    "gz_225_10_mm": ("lower", "mm"),
+    "gz_225_20_mm": ("lower", "mm"),
+    "gz_225_30_mm": ("lower", "mm"),
+    "lcb_225_mm": ("upper", "mm"),
+}
+
+
+@dataclass(frozen=True)
+class GateRelaxation:
+    """Single-gate relaxation spec for analysis-only gate-cost probes (promotion-ineligible)."""
+
+    gate: str
+    delta: float
+
+    def __post_init__(self) -> None:
+        if self.gate not in PROBEABLE_GATES:
+            supported = ", ".join(sorted(PROBEABLE_GATES))
+            raise ValueError(f"Unsupported probe gate {self.gate!r}; expected one of: {supported}")
+        val = float(self.delta)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Relaxation delta must be positive and finite, got {self.delta!r}")
+
+    @property
+    def direction(self) -> str:
+        return PROBEABLE_GATES[self.gate][0]
+
+    @property
+    def unit(self) -> str:
+        return PROBEABLE_GATES[self.gate][1]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gate": self.gate,
+            "delta": float(self.delta),
+            "direction": self.direction,
+            "unit": self.unit,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> GateRelaxation:
+        return cls(gate=str(raw["gate"]), delta=float(raw["delta"]))
+
+
 @dataclass(frozen=True)
 class GateReport:
     passed: bool
@@ -196,11 +255,25 @@ def evaluate_gates(
     *,
     seakeeping: SeakeepingMetrics | None = None,
     cfd: CfdMetrics | None = None,
+    gate_relaxation: GateRelaxation | None = None,
 ) -> GateReport:
     """Evaluate hard non-regression constraints and compute multi-objective scores."""
     violations: list[GateViolation] = []
     margins: dict[str, float] = {}
     reported: dict[str, float | None] = {}
+
+    def _relax_delta(gate_name: str) -> float:
+        if gate_relaxation is not None and gate_relaxation.gate == gate_name:
+            return float(gate_relaxation.delta)
+        return 0.0
+
+    z_min_lim = Z_MIN_ABS_TOL_M + _relax_delta("z_min_m")
+    l_oa_lim = L_OA_MAX_M + _relax_delta("l_oa_m_max")
+    usca_lim = USCA_4IN_MIN_PCT - _relax_delta("usca_4in_pct_min")
+    l4_lim = L4_MIN_M - _relax_delta("l4_m_min")
+    catch_tol_lim = CATCH_WIDTH_TOL_MM + _relax_delta("catch_width_mm")
+    wl_hollow_lim = WATERLINE_HOLLOW_MAX_DEG + _relax_delta("kayakgen_waterline_hollow")
+    lcb_tol_lim = LCB_225_TOL_MM + _relax_delta("lcb_225_mm")
 
     if not metrics.valid:
         violations.append(
@@ -269,16 +342,16 @@ def evaluate_gates(
             -1.0,
             f"Missing or non-finite z_min_m: {metrics.z_min_m}",
             "missing" if metrics.z_min_m is None else str(metrics.z_min_m),
-            Z_MIN_ABS_TOL_M,
+            z_min_lim,
         )
     else:
         _require(
             "z_min_m",
-            abs(z_min) <= Z_MIN_ABS_TOL_M,
-            Z_MIN_ABS_TOL_M - abs(z_min),
-            f"|z_min_m|={abs(z_min):.6g} exceeds {Z_MIN_ABS_TOL_M}",
+            abs(z_min) <= z_min_lim,
+            z_min_lim - abs(z_min),
+            f"|z_min_m|={abs(z_min):.6g} exceeds {z_min_lim}",
             z_min,
-            Z_MIN_ABS_TOL_M,
+            z_min_lim,
         )
 
     # 2. Class dimensions: overall length, USCA_4in_pct, l4_m. SR_4in is reported, not gated.
@@ -294,16 +367,16 @@ def evaluate_gates(
             -1.0,
             f"Missing or non-finite overall length: {metrics.l_oa_m}",
             "missing" if metrics.l_oa_m is None else str(metrics.l_oa_m),
-            L_OA_MAX_M,
+            l_oa_lim,
         )
     else:
         _require(
             "l_oa_m_max",
-            l_oa_val <= L_OA_MAX_M,
-            L_OA_MAX_M - l_oa_val,
-            f"Overall hull length {l_oa_val:.4f} m exceeds 18 ft ({L_OA_MAX_M:.4f} m)",
+            l_oa_val <= l_oa_lim,
+            l_oa_lim - l_oa_val,
+            f"Overall hull length {l_oa_val:.4f} m exceeds limit ({l_oa_lim:.4f} m)",
             l_oa_val,
-            L_OA_MAX_M,
+            l_oa_lim,
         )
 
     raw_usca_pairs = (
@@ -328,17 +401,17 @@ def evaluate_gates(
             -1.0,
             f"Missing or non-finite USCA_4in_pct: {bad_desc}",
             bad_desc,
-            USCA_4IN_MIN_PCT,
+            usca_lim,
         )
     else:
         usca_check = min(usca_candidates)
         _require(
             "usca_4in_pct_min",
-            usca_check >= USCA_4IN_MIN_PCT,
-            usca_check - USCA_4IN_MIN_PCT,
-            f"USCA_4in_pct {usca_check:.4f}% below minimum {USCA_4IN_MIN_PCT:.2f}%",
+            usca_check >= usca_lim,
+            usca_check - usca_lim,
+            f"USCA_4in_pct {usca_check:.4f}% below minimum {usca_lim:.2f}%",
             usca_check,
-            USCA_4IN_MIN_PCT,
+            usca_lim,
         )
 
     l4_val = _finite_float(metrics.l4_m)
@@ -349,16 +422,16 @@ def evaluate_gates(
             -1.0,
             f"Missing or non-finite 4-inch waterline length: {metrics.l4_m}",
             "missing" if metrics.l4_m is None else str(metrics.l4_m),
-            L4_MIN_M,
+            l4_lim,
         )
     else:
         _require(
             "l4_m_min",
-            l4_val >= L4_MIN_M,
-            l4_val - L4_MIN_M,
-            f"4-inch waterline length {l4_val:.4f} m below {L4_MIN_M} m",
+            l4_val >= l4_lim,
+            l4_val - l4_lim,
+            f"4-inch waterline length {l4_val:.4f} m below {l4_lim} m",
             l4_val,
-            L4_MIN_M,
+            l4_lim,
         )
 
     # 2b. Cockpit foot-box clearance (28 cm wide x 25 cm high)
@@ -425,7 +498,7 @@ def evaluate_gates(
     base_catch = tuple((floors.catch_widths_mm if floors is not None else baseline.catch_widths_mm) or ())
     catch_ref_label = floors.release if floors is not None else "baseline"
     raw_catch = metrics.catch_widths_mm
-    catch_limit_desc = f"{catch_ref_label} + {CATCH_WIDTH_TOL_MM} mm"
+    catch_limit_desc = f"{catch_ref_label} + {catch_tol_lim} mm"
     if not base_catch:
         _require(
             "catch_width_mm",
@@ -465,14 +538,14 @@ def evaluate_gates(
             )
             _require(
                 "catch_width_mm",
-                widening[worst] <= CATCH_WIDTH_TOL_MM,
-                CATCH_WIDTH_TOL_MM - widening[worst],
+                widening[worst] <= catch_tol_lim,
+                catch_tol_lim - widening[worst],
                 (
                     f"Catch width at {station} widened by {widening[worst]:.2f} mm "
-                    f"(limit {CATCH_WIDTH_TOL_MM} mm over baseline {float(base_catch[worst]):.1f} mm)"
+                    f"(limit {catch_tol_lim} mm over baseline {float(base_catch[worst]):.1f} mm)"
                 ),
                 cand_catch[worst],
-                float(base_catch[worst]) + CATCH_WIDTH_TOL_MM,
+                float(base_catch[worst]) + catch_tol_lim,
             )
 
     # 4. Kayakgen waterline hollow & surface fairing invariants
@@ -506,7 +579,7 @@ def evaluate_gates(
     _check_finite_lt(
         "kayakgen_waterline_hollow",
         metrics.waterline_hollow_max_deg,
-        WATERLINE_HOLLOW_MAX_DEG,
+        wl_hollow_lim,
         "waterline_hollow_max_deg",
         ".4f",
     )
@@ -521,31 +594,38 @@ def evaluate_gates(
     )
 
     fair = baseline.fairness
+    fwd_wl_lim = fair.fwd_wl_turn_max_deg + _relax_delta("fwd_wl_turn_deg")
+    entry_zone_lim = fair.entry_zone_turn_max_deg + _relax_delta("entry_zone_turn_deg")
+    b75_lim = fair.buttock_0075_peak_max_deg + _relax_delta("buttock_0075_peak_deg")
+    groove_lim = fair.forebody_keel_groove_max_mm + _relax_delta("forebody_keel_groove_mm")
+    k_min_lim = fair.forebody_k_min_per_m - _relax_delta("forebody_k_min")
+    dk_ds_lim = fair.forebody_dk_ds_max_per_m2 + _relax_delta("forebody_dk_ds_max")
+
     _check_finite_lt(
         "fwd_wl_turn_deg",
         metrics.fwd_wl_max_turn_deg,
-        fair.fwd_wl_turn_max_deg,
+        fwd_wl_lim,
         "Forward waterline turn",
         ".5f",
     )
     _check_finite_lt(
         "entry_zone_turn_deg",
         metrics.entry_zone_max_turn_deg,
-        fair.entry_zone_turn_max_deg,
+        entry_zone_lim,
         "Entry zone turn",
         ".5f",
     )
     _check_finite_lt(
         "buttock_0075_peak_deg",
         metrics.buttock_0075_peak_deg,
-        fair.buttock_0075_peak_max_deg,
+        b75_lim,
         "Buttocks 0.075 peak turn change",
         ".4f",
     )
     _check_finite_lt(
         "forebody_keel_groove_mm",
         metrics.forebody_max_keel_groove_mm,
-        fair.forebody_keel_groove_max_mm,
+        groove_lim,
         "Forebody keel groove",
         ".6f",
     )
@@ -558,34 +638,34 @@ def evaluate_gates(
             -1.0,
             f"Missing or non-finite Forebody min curvature: {metrics.forebody_min_k}",
             "missing" if metrics.forebody_min_k is None else str(metrics.forebody_min_k),
-            fair.forebody_k_min_per_m,
+            k_min_lim,
         )
     else:
         _require(
             "forebody_k_min",
-            k_min > fair.forebody_k_min_per_m,
-            k_min - fair.forebody_k_min_per_m,
-            f"Forebody min curvature {k_min:.4f} <= {fair.forebody_k_min_per_m}",
+            k_min > k_min_lim,
+            k_min - k_min_lim,
+            f"Forebody min curvature {k_min:.4f} <= {k_min_lim}",
             k_min,
-            fair.forebody_k_min_per_m,
+            k_min_lim,
         )
 
     _check_finite_lt(
         "forebody_dk_ds_max",
         metrics.forebody_max_abs_dk_ds,
-        fair.forebody_dk_ds_max_per_m2,
+        dk_ds_lim,
         "Forebody |dk/ds|",
         ".2f",
     )
 
     fairness_norm_margins = [
-        margins["kayakgen_waterline_hollow"] / WATERLINE_HOLLOW_MAX_DEG,
+        margins["kayakgen_waterline_hollow"] / max(wl_hollow_lim, 1e-4),
         margins["fwd_wl_turn_deg"] / 0.05,
-        margins["entry_zone_turn_deg"] / fair.entry_zone_turn_max_deg,
-        margins["buttock_0075_peak_deg"] / fair.buttock_0075_peak_max_deg,
-        margins["forebody_keel_groove_mm"] / fair.forebody_keel_groove_max_mm,
+        margins["entry_zone_turn_deg"] / max(entry_zone_lim, 1e-4),
+        margins["buttock_0075_peak_deg"] / max(b75_lim, 1e-4),
+        margins["forebody_keel_groove_mm"] / max(groove_lim, 1e-4),
         margins["forebody_k_min"] / 1.0,
-        margins["forebody_dk_ds_max"] / fair.forebody_dk_ds_max_per_m2,
+        margins["forebody_dk_ds_max"] / max(dk_ds_lim, 1.0),
     ]
     fairness_margin_raw = float(min(fairness_norm_margins))
     fairness_margin = fairness_margin_raw if math.isfinite(fairness_margin_raw) else -1.0
@@ -628,21 +708,24 @@ def evaluate_gates(
             )
             stability_margins_raw.append(-1.0)
         else:
+            gm_tol = GM_TOL_CM + (_relax_delta("gm_225_cm") if lb == 225 else 0.0)
             gm_diff = gm_val - base_gm
             _require(
                 f"gm_{lb}_cm",
-                gm_diff >= -GM_TOL_CM,
-                gm_diff + GM_TOL_CM,
-                f"GM at {lb} lb regressed: {gm_val:.3f} cm < {base_gm:.3f} - {GM_TOL_CM}",
+                gm_diff >= -gm_tol,
+                gm_diff + gm_tol,
+                f"GM at {lb} lb regressed: {gm_val:.3f} cm < {base_gm:.3f} - {gm_tol}",
                 gm_val,
-                base_gm,
+                base_gm - (_relax_delta("gm_225_cm") if lb == 225 else 0.0),
             )
-            stability_margins_raw.append(gm_diff)
+            stability_margins_raw.append(gm_diff + (_relax_delta("gm_225_cm") if lb == 225 else 0.0))
 
         gz_seq = cand_load.gz_mm
         for idx, deg in enumerate((10, 20, 30)):
             raw_gz = gz_seq[idx] if gz_seq is not None and idx < len(gz_seq) else None
             gz_val = _finite_float(raw_gz)
+            gz_relax = _relax_delta(f"gz_{lb}_{deg}_mm") if lb == 225 else 0.0
+            gz_tol = GZ_TOL_MM + gz_relax
             if gz_val is None:
                 _require(
                     f"gz_{lb}_{deg}_mm",
@@ -657,16 +740,16 @@ def evaluate_gates(
                 gz_diff = gz_val - float(base_gz_tuple[idx])
                 _require(
                     f"gz_{lb}_{deg}_mm",
-                    gz_diff >= -GZ_TOL_MM,
-                    gz_diff + GZ_TOL_MM,
+                    gz_diff >= -gz_tol,
+                    gz_diff + gz_tol,
                     (
                         f"GZ({deg} deg) at {lb} lb regressed: "
-                        f"{gz_val:.4f} mm < {base_gz_tuple[idx]:.4f} - {GZ_TOL_MM}"
+                        f"{gz_val:.4f} mm < {base_gz_tuple[idx]:.4f} - {gz_tol}"
                     ),
                     gz_val,
-                    base_gz_tuple[idx],
+                    float(base_gz_tuple[idx]) - gz_relax,
                 )
-                stability_margins_raw.append(gz_diff)
+                stability_margins_raw.append(gz_diff + gz_relax)
 
     stability_min_raw = float(min(stability_margins_raw)) if stability_margins_raw else -1.0
     stability_min_margin = stability_min_raw if math.isfinite(stability_min_raw) else -1.0
@@ -682,17 +765,17 @@ def evaluate_gates(
                 -1.0,
                 f"Missing or non-finite 225 lb LCB: {loads[225].lcg_m}",
                 "missing" if loads[225].lcg_m is None else str(loads[225].lcg_m),
-                LCB_225_TOL_MM,
+                lcb_tol_lim,
             )
         else:
             shift_mm = abs(cand_lcg - base_lcg) * 1000.0
             _require(
                 "lcb_225_mm",
-                shift_mm <= LCB_225_TOL_MM,
-                LCB_225_TOL_MM - shift_mm,
-                f"225 lb LCB shifted {shift_mm:.2f} mm (limit +-{LCB_225_TOL_MM:.1f} mm)",
+                shift_mm <= lcb_tol_lim,
+                lcb_tol_lim - shift_mm,
+                f"225 lb LCB shifted {shift_mm:.2f} mm (limit +-{lcb_tol_lim:.1f} mm)",
                 shift_mm,
-                LCB_225_TOL_MM,
+                lcb_tol_lim,
             )
 
     # 6. Speed non-regression at 225 lb; race-pace objective = mean gain over RACE_PACE_POWERS_W.
@@ -1075,6 +1158,16 @@ def evaluate_gates(
                     drag if drag is not None else ("missing" if raw_drag is None else str(raw_drag)),
                     lim,
                 )
+
+    if gate_relaxation is not None:
+        unrelaxed = evaluate_gates(
+            metrics,
+            baseline,
+            seakeeping=seakeeping,
+            cfd=cfd,
+            gate_relaxation=None,
+        )
+        reported["probe_unrelaxed_passed"] = 1.0 if unrelaxed.passed else 0.0
 
     sr_closeness = (
         float(-abs(sr_exact_obj - SR_4IN_TARGET))

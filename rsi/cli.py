@@ -15,7 +15,7 @@ from rsi.diagnose import diagnose_candidate, diagnose_validation_error
 from rsi.evaluator import evaluate_tier0_tier1
 from rsi.fidelity import evaluate_tier2_seakeeping
 from rsi.paired_cfd import CFD_MODES, evaluate_tier2_cfd_mode
-from rsi.gates import evaluate_gates
+from rsi.gates import GateRelaxation, evaluate_gates
 from rsi.genome import DesignSpace, hull_to_vector
 from rsi.loop import (
     CampaignConfig,
@@ -295,10 +295,26 @@ def run(
         float,
         typer.Option("--stop-min-gain-kn", help="Minimum speed_gain_kn improvement to reset --stop-patience"),
     ] = 0.0005,
+    relax_gate: Annotated[
+        str | None,
+        typer.Option("--relax-gate", help="Analysis-only gate-cost probe: single gate name to relax (promotion-ineligible)"),
+    ] = None,
+    relax_by: Annotated[
+        float | None,
+        typer.Option("--relax-by", help="Analysis-only gate-cost probe: positive relaxation delta for --relax-gate"),
+    ] = None,
 ) -> None:
     """Execute or resume a multi-iteration recursive self-improvement campaign."""
     if iterations < 1 or population < 1 or tier2_top < 0 or workers < 1 or stop_patience < 0:
         _err("Invalid numeric campaign bounds", code=2)
+    if (relax_gate is None) != (relax_by is None):
+        _err("--relax-gate and --relax-by must be specified together", code=2)
+    parsed_relaxation: GateRelaxation | None = None
+    if relax_gate is not None and relax_by is not None:
+        try:
+            parsed_relaxation = GateRelaxation(gate=relax_gate, delta=relax_by)
+        except ValueError as exc:
+            _err(str(exc), code=2)
     try:
         parsed_gpu_devices = parse_gpu_devices(gpu_devices)
     except ValueError as exc:
@@ -328,6 +344,7 @@ def run(
         proposal_gate_repair=proposal_gate_repair,
         stop_patience_iters=stop_patience,
         stop_min_gain_kn=stop_min_gain_kn,
+        gate_relaxation=parsed_relaxation,
     )
     try:
         result = run_campaign(cfg)

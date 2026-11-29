@@ -553,6 +553,7 @@ def prepare_tier0_tier1_cpu(
     defer_panel_wave: bool = False,
     panel_backend: str = "auto",
     gpu_device: int | None = None,
+    gate_relaxation: Any | None = None,
 ) -> tuple[CandidateMetrics, tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]] | None]:
     """Run CPU Tier 0/1 geometry, hydrostatics, stability, friction, and Michell evaluation.
 
@@ -609,9 +610,14 @@ def prepare_tier0_tier1_cpu(
         return _fail("evaluate_form_metrics returned incomplete waterline metrics")
 
     if fast_tier0:
-        if float(fm.waterline_hollow_max_deg) >= 0.025:
+        wl_fast_lim = 0.025 + (
+            float(gate_relaxation.delta)
+            if gate_relaxation is not None and getattr(gate_relaxation, "gate", None) == "kayakgen_waterline_hollow"
+            else 0.0
+        )
+        if float(fm.waterline_hollow_max_deg) >= wl_fast_lim:
             return _fail(
-                f"fast_tier0 waterline_hollow_max_deg={float(fm.waterline_hollow_max_deg):.4f} >= 0.025",
+                f"fast_tier0 waterline_hollow_max_deg={float(fm.waterline_hollow_max_deg):.4f} >= {wl_fast_lim:.4f}",
                 waterline_hollow_max_deg=float(fm.waterline_hollow_max_deg),
             )
         tier0_fields: dict[str, Any] = {
@@ -1053,6 +1059,7 @@ def evaluate_tier0_tier1(
     fast_tier0: bool = False,
     panel_backend: str = "auto",
     gpu_device: int | None = None,
+    gate_relaxation: Any | None = None,
 ) -> CandidateMetrics:
     """Evaluate a candidate Hull using kayakgen (Tier 0) and SculptedKayakSurface (Tier 1)."""
     metrics, state = prepare_tier0_tier1_cpu(
@@ -1065,6 +1072,7 @@ def evaluate_tier0_tier1(
         defer_panel_wave=True,
         panel_backend=panel_backend,
         gpu_device=gpu_device,
+        gate_relaxation=gate_relaxation,
     )
     if state is None:
         return metrics
@@ -1080,7 +1088,11 @@ def evaluate_tier0_tier1(
     )
 
 
-def check_fast_waterline_hollow(hull: Hull) -> tuple[bool, dict[str, Any]]:
+def check_fast_waterline_hollow(
+    hull: Hull,
+    *,
+    gate_relaxation: Any | None = None,
+) -> tuple[bool, dict[str, Any]]:
     """Cheap ~1 ms check of ``waterline_hollow_max_deg`` matching ``evaluate_form_metrics``."""
     from kayakgen.eval.form_metrics import (
         DEFAULT_CLASS_RATIO_DRAFT_M,
@@ -1089,6 +1101,12 @@ def check_fast_waterline_hollow(hull: Hull) -> tuple[bool, dict[str, Any]]:
         _waterline_hollow,
     )
     from rsi.gates import WATERLINE_HOLLOW_MAX_DEG
+
+    wl_lim = WATERLINE_HOLLOW_MAX_DEG + (
+        float(gate_relaxation.delta)
+        if gate_relaxation is not None and getattr(gate_relaxation, "gate", None) == "kayakgen_waterline_hollow"
+        else 0.0
+    )
 
     geom = hull.to_geometry()
     half_length = float(hull.length_m) / 2.0
@@ -1118,7 +1136,7 @@ def check_fast_waterline_hollow(hull: Hull) -> tuple[bool, dict[str, Any]]:
         float(DEFAULT_CLASS_RATIO_DRAFT_M),
         float(DEFAULT_KNUCKLE_SPAN_XI),
     )
-    ok = bool(math.isfinite(wl_deg) and wl_deg < WATERLINE_HOLLOW_MAX_DEG)
+    ok = bool(math.isfinite(wl_deg) and wl_deg < wl_lim)
     return ok, {"waterline_hollow_max_deg": float(wl_deg), "waterline_hollow_x_m": float(wl_x)}
 
 
@@ -1127,6 +1145,7 @@ def check_geometric_proposal_gates(
     baseline: BaselineReference,
     *,
     mesh_resolution: tuple[int, int] = (441, 129),
+    gate_relaxation: Any | None = None,
 ) -> tuple[bool, tuple[str, ...], dict[str, Any]]:
     """Pre-evaluation geometric & upright-225 lb gate screen (no GZ heel or panel wave solves)."""
     from rsi.gates import (
@@ -1138,7 +1157,12 @@ def check_geometric_proposal_gates(
         Z_MIN_ABS_TOL_M,
     )
 
-    wl_ok, wl_info = check_fast_waterline_hollow(hull)
+    def _rdelta(name: str) -> float:
+        if gate_relaxation is not None and getattr(gate_relaxation, "gate", None) == name:
+            return float(gate_relaxation.delta)
+        return 0.0
+
+    wl_ok, wl_info = check_fast_waterline_hollow(hull, gate_relaxation=gate_relaxation)
     if not wl_ok:
         return False, ("kayakgen_waterline_hollow",), wl_info
 
@@ -1174,9 +1198,9 @@ def check_geometric_proposal_gates(
     F = np.asarray(closed.faces, dtype=int)
     z_min_m = float(closed.bounds[0, 2])
     l_oa_m = float(np.ptp(V[:, 0]))
-    if abs(z_min_m) > Z_MIN_ABS_TOL_M:
+    if abs(z_min_m) > Z_MIN_ABS_TOL_M + _rdelta("z_min_m"):
         failures.append("z_min_m")
-    if l_oa_m > L_OA_MAX_M:
+    if l_oa_m > L_OA_MAX_M + _rdelta("l_oa_m_max"):
         failures.append("l_oa_m_max")
 
     r4 = trimesh.intersections.mesh_plane(
@@ -1190,9 +1214,9 @@ def check_geometric_proposal_gates(
         if not (math.isfinite(l4_m) and math.isfinite(b4_m) and b4_m > 1e-6):
             failures.append("waterline_4in_valid")
         else:
-            if l4_m < L4_MIN_M:
+            if l4_m < L4_MIN_M - _rdelta("l4_m_min"):
                 failures.append("l4_m")
-            if round(100.0 * b4_m / l_oa_m, 2) < USCA_4IN_MIN_PCT:
+            if round(100.0 * b4_m / l_oa_m, 2) < USCA_4IN_MIN_PCT - _rdelta("usca_4in_pct_min"):
                 failures.append("usca_4in_pct")
 
     try:
@@ -1200,17 +1224,17 @@ def check_geometric_proposal_gates(
             closed, surf.L, z_min_m, cut_line, turns, section_curve
         )
         fair = baseline.fairness
-        if not (math.isfinite(fwd_wl) and fwd_wl < fair.fwd_wl_turn_max_deg):
+        if not (math.isfinite(fwd_wl) and fwd_wl < fair.fwd_wl_turn_max_deg + _rdelta("fwd_wl_turn_deg")):
             failures.append("fwd_wl_turn_deg")
-        if not (math.isfinite(entry_turn) and entry_turn < fair.entry_zone_turn_max_deg):
+        if not (math.isfinite(entry_turn) and entry_turn < fair.entry_zone_turn_max_deg + _rdelta("entry_zone_turn_deg")):
             failures.append("entry_zone_turn_deg")
-        if not (math.isfinite(b75_peak) and b75_peak < fair.buttock_0075_peak_max_deg):
+        if not (math.isfinite(b75_peak) and b75_peak < fair.buttock_0075_peak_max_deg + _rdelta("buttock_0075_peak_deg")):
             failures.append("buttock_0075_peak_deg")
-        if not (math.isfinite(groove_mm) and groove_mm < fair.forebody_keel_groove_max_mm):
+        if not (math.isfinite(groove_mm) and groove_mm < fair.forebody_keel_groove_max_mm + _rdelta("forebody_keel_groove_mm")):
             failures.append("forebody_keel_groove_mm")
-        if not (math.isfinite(k_min) and k_min > fair.forebody_k_min_per_m):
+        if not (math.isfinite(k_min) and k_min > fair.forebody_k_min_per_m - _rdelta("forebody_k_min")):
             failures.append("forebody_k_min")
-        if not (math.isfinite(dk_max) and dk_max < fair.forebody_dk_ds_max_per_m2):
+        if not (math.isfinite(dk_max) and dk_max < fair.forebody_dk_ds_max_per_m2 + _rdelta("forebody_dk_ds_max")):
             failures.append("forebody_dk_ds_max")
     except Exception:  # noqa: BLE001
         failures.append("mesh_fairness_failed")
@@ -1223,7 +1247,7 @@ def check_geometric_proposal_gates(
         lcg = float(r_up["B"][0])
         upright_height = float(r_up["h"])
         base_225 = baseline.loads.get(225)
-        if base_225 is not None and abs(lcg - base_225.lcg_m) * 1000.0 > LCB_225_TOL_MM:
+        if base_225 is not None and abs(lcg - base_225.lcg_m) * 1000.0 > LCB_225_TOL_MM + _rdelta("lcb_225_mm"):
             failures.append("lcb_225_mm")
         floors = getattr(baseline, "floors", None)
         fixed_lcg = (
@@ -1242,7 +1266,7 @@ def check_geometric_proposal_gates(
         base_catch = tuple((floors.catch_widths_mm if floors is not None else baseline.catch_widths_mm) or ())
         if base_catch:
             cand_catch = [float(x) for x in controls_catch_widths(closed, fixed_lcg, upright_height)]
-            if max(c - float(b) for c, b in zip(cand_catch, base_catch)) > CATCH_WIDTH_TOL_MM:
+            if max(c - float(b) for c, b in zip(cand_catch, base_catch)) > CATCH_WIDTH_TOL_MM + _rdelta("catch_width_mm"):
                 failures.append("catch_width_mm")
     except Exception:  # noqa: BLE001
         failures.append("float_225_failed")

@@ -75,6 +75,7 @@ from rsi.gates import (
     RACE_PACE_POWERS_W,
     USCA_4IN_MIN_PCT,
     WATERLINE_HOLLOW_MAX_DEG,
+    GateRelaxation,
     GateReport,
     GateViolation,
     evaluate_gates,
@@ -508,6 +509,7 @@ def _prescreen_and_evaluate_cpu(
     repo_root_str: str,
     skip_resistance: bool,
     pre_screen: bool,
+    relax_raw: dict[str, Any] | None = None,
 ) -> tuple[CandidateMetrics, tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]] | None]:
     """Worker-safe CPU stage: Tier 0/1 geometry, hydrostatics, GZ, local friction, Michell."""
     hull = Hull.model_validate_json(hull_json)
@@ -524,6 +526,7 @@ def _prescreen_and_evaluate_cpu(
     # time on numpy, and a host with a whole large card, where one hull at a time in the parent
     # leaves the workers waiting on it.
     mode = _panel_in_workers_mode()
+    relax_obj = GateRelaxation.from_dict(relax_raw) if relax_raw is not None else None
     return prepare_tier0_tier1_cpu(
         hull,
         cand_dir,
@@ -531,6 +534,7 @@ def _prescreen_and_evaluate_cpu(
         skip_resistance=skip_resistance,
         fast_tier0=pre_screen,
         defer_panel_wave=mode is None,
+        gate_relaxation=relax_obj,
         **({} if mode is None else {"panel_backend": mode}),
     )
 
@@ -590,13 +594,15 @@ def _complete_panel_wave_worker(
 def _check_geometric_worker(
     hull_json: str,
     repo_root_str: str,
+    relax_raw: dict[str, Any] | None = None,
 ) -> tuple[bool, tuple[str, ...], dict[str, Any]]:
     hull = Hull.model_validate_json(hull_json)
     baseline = _WORKER_BASELINES.get(repo_root_str)
     if baseline is None:
         baseline = load_baseline_reference(Path(repo_root_str))
         _WORKER_BASELINES[repo_root_str] = baseline
-    return check_geometric_proposal_gates(hull, baseline)
+    relax_obj = GateRelaxation.from_dict(relax_raw) if relax_raw is not None else None
+    return check_geometric_proposal_gates(hull, baseline, gate_relaxation=relax_obj)
 
 
 def _prescreen_and_evaluate(
@@ -606,6 +612,7 @@ def _prescreen_and_evaluate(
     skip_resistance: bool,
     pre_screen: bool,
     gpu_device: int | None = None,
+    relax_raw: dict[str, Any] | None = None,
 ) -> CandidateMetrics:
     """Worker-safe evaluation: fast single-pass Tier 0 gate + Tier 1."""
     hull = Hull.model_validate_json(hull_json)
@@ -616,6 +623,7 @@ def _prescreen_and_evaluate(
         baseline = load_baseline_reference(Path(repo_root_str))
         _WORKER_BASELINES[repo_root_str] = baseline
 
+    relax_obj = GateRelaxation.from_dict(relax_raw) if relax_raw is not None else None
     return evaluate_tier0_tier1(
         hull,
         cand_dir,
@@ -623,6 +631,7 @@ def _prescreen_and_evaluate(
         skip_resistance=skip_resistance,
         fast_tier0=pre_screen,
         gpu_device=gpu_device,
+        gate_relaxation=relax_obj,
     )
 
 
@@ -656,6 +665,7 @@ class CampaignConfig:
     proposal_gate_repair: bool = False
     stop_patience_iters: int = 0
     stop_min_gain_kn: float = 0.0005
+    gate_relaxation: GateRelaxation | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -678,6 +688,9 @@ class CampaignConfig:
             "proposal_gate_repair": self.proposal_gate_repair,
             "stop_patience_iters": self.stop_patience_iters,
             "stop_min_gain_kn": self.stop_min_gain_kn,
+            "gate_relaxation": (
+                self.gate_relaxation.to_dict() if self.gate_relaxation is not None else None
+            ),
         }
 
 
@@ -964,6 +977,8 @@ def _build_surrogate_dataset(
     space: DesignSpace,
     baseline: BaselineReference,
     ledger_entries: Sequence[dict[str, Any]],
+    *,
+    gate_relaxation: GateRelaxation | None = None,
 ) -> tuple[np.ndarray, list[tuple[str, float | None, float | None, np.ndarray]]] | None:
     """Extract unique evaluated feature matrix and bounded linear constraint targets."""
     d_dim = len(space.params)
@@ -1014,29 +1029,36 @@ def _build_surrogate_dataset(
         if all(math.isfinite(v) for v in vals):
             targets.append((name, lo, hi, vals))
 
+    def _rdelta(gate_name: str) -> float:
+        if gate_relaxation is not None and gate_relaxation.gate == gate_name:
+            return float(gate_relaxation.delta)
+        return 0.0
+
     for pw in (40, 60, 90, 120):
         _add(f"kn_225_{pw}", float(base_225[pw]) - 0.85 * KN_TOL_KN, None, lambda m, k=str(pw): m["kn_225_exact"][k])
     # Only gated quantities are constrained: speeds and stability at the other loads, and the
     # Sound Rowers ratio, are reported metrics since gates version 9.
-    _add("l_oa_m", None, L_OA_MAX_M - 0.0005, lambda m: m["l_oa_m"])
-    _add("usca_4in", USCA_4IN_MIN_PCT + 0.01, None, lambda m: m["usca_4in_pct_exact"])
-    _add("l4_m", L4_MIN_M + 0.0005, None, lambda m: m["l4_m"])
-    _add("wl_hollow", None, WATERLINE_HOLLOW_MAX_DEG - 0.0015, lambda m: m["waterline_hollow_max_deg"])
-    _add("fwd_wl_turn", None, baseline.fairness.fwd_wl_turn_max_deg - 0.0005, lambda m: m["fwd_wl_max_turn_deg"])
-    _add("entry_turn", None, baseline.fairness.entry_zone_turn_max_deg - 0.0015, lambda m: m["entry_zone_max_turn_deg"])
-    _add("b75_peak", None, baseline.fairness.buttock_0075_peak_max_deg - 0.01, lambda m: m["buttock_0075_peak_deg"])
-    _add("k_min", baseline.fairness.forebody_k_min_per_m + 0.02, None, lambda m: m["forebody_min_k"])
-    _add("dk_ds", None, baseline.fairness.forebody_dk_ds_max_per_m2 - 2.0, lambda m: m["forebody_max_abs_dk_ds"])
+    _add("l_oa_m", None, L_OA_MAX_M + _rdelta("l_oa_m_max") - 0.0005, lambda m: m["l_oa_m"])
+    _add("usca_4in", USCA_4IN_MIN_PCT - _rdelta("usca_4in_pct_min") + 0.01, None, lambda m: m["usca_4in_pct_exact"])
+    _add("l4_m", L4_MIN_M - _rdelta("l4_m_min") + 0.0005, None, lambda m: m["l4_m"])
+    _add("wl_hollow", None, WATERLINE_HOLLOW_MAX_DEG + _rdelta("kayakgen_waterline_hollow") - 0.0015, lambda m: m["waterline_hollow_max_deg"])
+    _add("fwd_wl_turn", None, baseline.fairness.fwd_wl_turn_max_deg + _rdelta("fwd_wl_turn_deg") - 0.0005, lambda m: m["fwd_wl_max_turn_deg"])
+    _add("entry_turn", None, baseline.fairness.entry_zone_turn_max_deg + _rdelta("entry_zone_turn_deg") - 0.0015, lambda m: m["entry_zone_max_turn_deg"])
+    _add("b75_peak", None, baseline.fairness.buttock_0075_peak_max_deg + _rdelta("buttock_0075_peak_deg") - 0.01, lambda m: m["buttock_0075_peak_deg"])
+    _add("keel_groove", None, baseline.fairness.forebody_keel_groove_max_mm + _rdelta("forebody_keel_groove_mm"), lambda m: m["forebody_max_keel_groove_mm"])
+    _add("k_min", baseline.fairness.forebody_k_min_per_m - _rdelta("forebody_k_min") + 0.02, None, lambda m: m["forebody_min_k"])
+    _add("dk_ds", None, baseline.fairness.forebody_dk_ds_max_per_m2 + _rdelta("forebody_dk_ds_max") - 2.0, lambda m: m["forebody_max_abs_dk_ds"])
     _add("foot_h", FOOT_BOX_MIN_HEIGHT_M + 0.0005, None, lambda m: m["foot_clear_height_m"])
     _add("foot_w", FOOT_BOX_MIN_WIDTH_M + 0.0005, None, lambda m: m["foot_clear_width_m"])
     if base_lcg_225 is not None:
-        _add("lcb_225_mm", -(LCB_225_TOL_MM - 0.5), LCB_225_TOL_MM - 0.5, lambda m: (m["loads"]["225"]["lcg_m"] - base_lcg_225) * 1000.0)
+        lcb_lim = LCB_225_TOL_MM + _rdelta("lcb_225_mm") - 0.5
+        _add("lcb_225_mm", -lcb_lim, lcb_lim, lambda m: (m["loads"]["225"]["lcg_m"] - base_lcg_225) * 1000.0)
     base_floors = getattr(baseline, "floors", None)
     base_catch = (
         base_floors.catch_widths_mm if base_floors is not None else baseline.catch_widths_mm
     )
     for k_idx, base_cw in enumerate(base_catch):
-        _add(f"catch_{k_idx}", None, float(base_cw) + (CATCH_WIDTH_TOL_MM - 0.12), lambda m, i=k_idx: m["catch_widths_mm"][i])
+        _add(f"catch_{k_idx}", None, float(base_cw) + (CATCH_WIDTH_TOL_MM + _rdelta("catch_width_mm") - 0.12), lambda m, i=k_idx: m["catch_widths_mm"][i])
     for lb, b_ld in baseline.loads.items():
         if lb not in GATED_LOADS_LB:
             continue
@@ -1046,11 +1068,12 @@ def _build_surrogate_dataset(
         else:
             base_gm = float(b_ld.gm_cm_exact if b_ld.gm_cm_exact is not None else b_ld.gm_cm)
             base_gz = b_ld.gz_mm
-        _add(f"gm_{lb}", base_gm - 0.5 * GM_TOL_CM, None, lambda m, lb_key=str(lb): m["loads"][lb_key]["gm_cm"])
+        _add(f"gm_{lb}", base_gm - 0.5 * GM_TOL_CM - _rdelta("gm_225_cm"), None, lambda m, lb_key=str(lb): m["loads"][lb_key]["gm_cm"])
         for g_idx, g_base in enumerate(base_gz):
+            gz_deg = (10, 20, 30)[g_idx]
             _add(
                 f"gz_{lb}_{g_idx}",
-                float(g_base),
+                float(g_base) - _rdelta(f"gz_{lb}_{gz_deg}_mm"),
                 None,
                 lambda m, lb_key=str(lb), i=g_idx: m["loads"][lb_key]["gz_mm"][i],
             )
@@ -1065,9 +1088,15 @@ def _propose_surrogate_lp_vectors(
     anchor_vec: list[float],
     *,
     frozen_groups: Sequence[str] = (),
+    gate_relaxation: GateRelaxation | None = None,
 ) -> list[tuple[list[float], str]]:
     """Propose local LP steps maximizing race-pace speed (RACE_PACE_POWERS_W) along linearized feasible gates."""
-    dataset = _build_surrogate_dataset(space, baseline, ledger_entries)
+    dataset = _build_surrogate_dataset(
+        space,
+        baseline,
+        ledger_entries,
+        gate_relaxation=gate_relaxation,
+    )
     if dataset is None:
         return []
     X, specs = dataset
@@ -1129,7 +1158,14 @@ def _propose_surrogate_lp_vectors(
             return
         out.append((cand, "surrogate_lp"))
 
-    for lp_index, (radius, gm225_lo) in enumerate(((0.20, gm225_base), (0.35, gm225_base - 0.008))):
+    d_gm_relax = (
+        float(gate_relaxation.delta)
+        if gate_relaxation is not None and gate_relaxation.gate == "gm_225_cm"
+        else 0.0
+    )
+    for lp_index, (radius, gm225_lo) in enumerate(
+        ((0.20, gm225_base - d_gm_relax), (0.35, gm225_base - max(0.008, d_gm_relax)))
+    ):
         A_ub: list[np.ndarray] = []
         b_ub: list[float] = []
         for idx, (name, lo_b, hi_b, _) in enumerate(specs):
@@ -1436,8 +1472,10 @@ def _prepare_repaired_valid_batch(
     iter_diag_reports: list[DiagnosticReport],
     proposal_stats: dict[str, int],
     initial_proposals: list[tuple[list[float], str]],
+    gate_relaxation: GateRelaxation | None = None,
 ) -> list[tuple[int, str, list[float], Hull, str]]:
     """Stage-1 waterline-hollow (~1 ms) + Stage-2 geometric pre-check & contraction repair."""
+    relax_raw = gate_relaxation.to_dict() if gate_relaxation is not None else None
     anchor_raw = list(pareto_vecs[0]) if pareto_vecs else hull_to_vector(baseline.hull, space)
     anchor_vec = _contract_vector(anchor_raw, anchor_raw, 1.0, space, frozen_anchor)
     extra_draws = _propose_candidate_vectors(
@@ -1475,7 +1513,8 @@ def _prepare_repaired_valid_batch(
             return None
         seen_hashes.add(d_hash)
         proposal_stats["stage1_checked"] += 1
-        wl_ok, _ = check_fast_waterline_hollow(cand_hull)
+        wl_kwargs = {"gate_relaxation": gate_relaxation} if gate_relaxation is not None else {}
+        wl_ok, _ = check_fast_waterline_hollow(cand_hull, **wl_kwargs)
         if wl_ok:
             return vec, cand_hull, strategy
         for alpha in (0.75, 0.5, 0.25, 0.125):
@@ -1488,7 +1527,7 @@ def _prepare_repaired_valid_batch(
             if r_hash in evaluated_hashes or r_hash in seen_hashes:
                 continue
             seen_hashes.add(r_hash)
-            rep_ok, _ = check_fast_waterline_hollow(rep_hull)
+            rep_ok, _ = check_fast_waterline_hollow(rep_hull, **wl_kwargs)
             if rep_ok:
                 proposal_stats["stage1_repaired"] += 1
                 return rep_vec, rep_hull, f"{strategy}+wl_repair"
@@ -1512,9 +1551,16 @@ def _prepare_repaired_valid_batch(
             return []
         proposal_stats["stage2_checked"] += len(items)
         if eval_pool is not None:
-            futs = [eval_pool.submit(_check_geometric_worker, h.model_dump_json(), str(root)) for _, h, _ in items]
+            futs = [
+                eval_pool.submit(_check_geometric_worker, h.model_dump_json(), str(root), relax_raw)
+                for _, h, _ in items
+            ]
             return [f.result() for f in futs]
-        return [check_geometric_proposal_gates(h, baseline) for _, h, _ in items]
+        geom_kwargs = {"gate_relaxation": gate_relaxation} if gate_relaxation is not None else {}
+        return [
+            check_geometric_proposal_gates(h, baseline, **geom_kwargs)
+            for _, h, _ in items
+        ]
 
     cursor = 0
     while len(valid_batch) < population and cursor < len(stage1_clean):
@@ -1619,6 +1665,8 @@ def run_campaign(
 
     baseline = load_baseline_reference(root)
     space = DesignSpace.default()
+    relax_obj = config.gate_relaxation
+    relax_raw = relax_obj.to_dict() if relax_obj is not None else None
     provenance = {
         **_collect_provenance(root, space, baseline, config.seed),
         "frozen_groups": list(frozen_groups),
@@ -1626,9 +1674,31 @@ def run_campaign(
         "proposal_gate_repair": config.proposal_gate_repair,
         "stop_patience_iters": config.stop_patience_iters,
         "stop_min_gain_kn": config.stop_min_gain_kn,
+        "gate_relaxation": relax_raw,
     }
+    if relax_raw is not None:
+        provenance["analysis_mode"] = "gate_probe"
+        provenance["promotion_ineligible"] = True
+        write_json_atomic(
+            work / "probe_provenance.json",
+            {
+                "analysis_mode": "gate_probe",
+                "promotion_ineligible": True,
+                "gate_relaxation": relax_raw,
+            },
+        )
 
     def _eval_one(hull: Hull, c_dir: Path) -> CandidateMetrics:
+        if relax_raw is not None:
+            c_dir.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(
+                c_dir / "probe_provenance.json",
+                {
+                    "analysis_mode": "gate_probe",
+                    "promotion_ineligible": True,
+                    "gate_relaxation": relax_raw,
+                },
+            )
         if evaluator_fn is not None:
             return evaluator_fn(hull, c_dir, baseline)
         return _prescreen_and_evaluate(
@@ -1638,6 +1708,7 @@ def run_campaign(
             config.skip_resistance,
             config.pre_screen,
             gpu_device=(gpu_devices[0] if gpu_devices else None),
+            relax_raw=relax_raw,
         )
 
     ledger_entries: list[dict[str, Any]] = []
@@ -1655,6 +1726,11 @@ def run_campaign(
                 f"is at gates version {GATES_VERSION}. The stored pass/fail flags are stale and would "
                 "seed the search with hulls the current gates reject. Start a new campaign in a "
                 "fresh work directory."
+            )
+        if state.provenance.get("gate_relaxation") != provenance.get("gate_relaxation"):
+            raise ResumeStateError(
+                f"Checkpoint gate_relaxation mismatch ({state.provenance.get('gate_relaxation')!r} != "
+                f"{provenance.get('gate_relaxation')!r}). Start a new campaign in a fresh work directory."
             )
         if evaluator_fn is None and not config.skip_resistance and baseline.panel_wave is not None:
             for key in (
@@ -1751,7 +1827,7 @@ def run_campaign(
                     f"Fresh baseline kn_225_exact drifted from rsi/panel_wave_reference.json "
                     f"by {max_kn_diff:.6g} kn (> 1e-4 kn)"
                 )
-        base_gate = evaluate_gates(base_metrics, baseline)
+        base_gate = evaluate_gates(base_metrics, baseline, gate_relaxation=relax_obj)
         base_diag = diagnose_candidate(base_metrics, base_gate, vector=base_vec, space=space)
         base_hull_file = base_dir / "candidate.hull.json"
         if not base_hull_file.is_file():
@@ -1784,7 +1860,7 @@ def run_campaign(
         if seed_hull is not None and seed_hull.design_hash() != baseline.design_hash:
             seed_dir = cand_root / "seed_hull"
             seed_metrics = _eval_one(seed_hull, seed_dir)
-            seed_gate = evaluate_gates(seed_metrics, baseline)
+            seed_gate = evaluate_gates(seed_metrics, baseline, gate_relaxation=relax_obj)
             seed_vec = hull_to_vector(seed_hull, space)
             seed_diag = diagnose_candidate(seed_metrics, seed_gate, vector=seed_vec, space=space)
             seed_file = seed_dir / "candidate.hull.json"
@@ -1976,6 +2052,7 @@ def run_campaign(
                 ledger_entries,
                 anchor_vec,
                 frozen_groups=frozen_groups,
+                gate_relaxation=relax_obj,
             )
             if lp_proposals:
                 raw_proposals = lp_proposals + raw_proposals
@@ -2004,6 +2081,7 @@ def run_campaign(
                     iter_diag_reports=iter_diag_reports,
                     proposal_stats=proposal_stats,
                     initial_proposals=raw_proposals,
+                    gate_relaxation=relax_obj,
                 )
             else:
                 valid_batch = []
@@ -2083,6 +2161,7 @@ def run_campaign(
                             str(root),
                             config.skip_resistance,
                             config.pre_screen,
+                            relax_raw,
                         )
                         for _, cand_id, _, cand_hull, _ in valid_batch
                     ]
@@ -2141,8 +2220,17 @@ def run_campaign(
                 if not c_hull_file.is_file():
                     c_dir.mkdir(parents=True, exist_ok=True)
                     c_hull_file.write_text(cand_hull.model_dump_json(indent=2) + "\n")
+                if relax_raw is not None:
+                    write_json_atomic(
+                        c_dir / "probe_provenance.json",
+                        {
+                            "analysis_mode": "gate_probe",
+                            "promotion_ineligible": True,
+                            "gate_relaxation": relax_raw,
+                        },
+                    )
 
-                gate_rep = evaluate_gates(m, baseline)
+                gate_rep = evaluate_gates(m, baseline, gate_relaxation=relax_obj)
                 diag_rep = diagnose_candidate(m, gate_rep, vector=vec, space=space)
                 iter_diag_reports.append(diag_rep)
 

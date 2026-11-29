@@ -1055,6 +1055,65 @@ def _atomic_write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def _extract_probe_info(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    prov = raw.get("provenance") if isinstance(raw.get("provenance"), dict) else raw
+    if not isinstance(prov, dict):
+        return None
+    relax = prov.get("gate_relaxation")
+    if isinstance(relax, dict) and relax.get("gate"):
+        return dict(relax)
+    if prov.get("analysis_mode") == "gate_probe" or prov.get("promotion_ineligible"):
+        return {"gate": str(prov.get("gate", "unknown")), "delta": prov.get("delta", "unknown")}
+    if isinstance(raw.get("gate"), str) and "delta" in raw:
+        return dict(raw)
+    return None
+
+
+def _detect_probe_provenance(candidate_path: Path, work_dir: Path, design_hash: str) -> dict[str, Any] | None:
+    """Detect if candidate or its campaign directory originated from a gate-cost probe run."""
+    dirs_to_check: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for start_path, depth in ((candidate_path.resolve().parent, 4), (work_dir.resolve(), 3)):
+        cur = start_path
+        for _ in range(depth):
+            if cur not in seen_dirs:
+                seen_dirs.add(cur)
+                dirs_to_check.append(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+    for d in dirs_to_check:
+        for fname in ("probe_provenance.json", "state.json", "pareto.json"):
+            fpath = d / fname
+            if fpath.is_file():
+                try:
+                    info = _extract_probe_info(json.loads(fpath.read_text(encoding="utf-8")))
+                    if info is not None:
+                        return info
+                except Exception:  # noqa: BLE001
+                    pass
+        ledger_p = d / "ledger.jsonl"
+        if ledger_p.is_file():
+            try:
+                for ln in ledger_p.read_text(encoding="utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    row = json.loads(ln)
+                    if (
+                        row.get("design_hash") == design_hash
+                        or (row.get("hull_path") and Path(str(row["hull_path"])).resolve() == candidate_path.resolve())
+                    ):
+                        info = _extract_probe_info(row)
+                        if info is not None:
+                            return info
+            except Exception:  # noqa: BLE001
+                pass
+    return None
+
+
 def promote_candidate(
     candidate_path: Path,
     work_dir: Path,
@@ -1090,6 +1149,7 @@ def promote_candidate(
     cand_hull = load_candidate_hull(candidate_path)
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
+    probe_info = _detect_probe_provenance(Path(candidate_path), work, cand_hull.design_hash())
     preview = _build_preview_diff(cand_hull, baseline)
 
     eff_seak = seakeeping
@@ -1122,6 +1182,25 @@ def promote_candidate(
         seakeeping=eff_seak,
         cfd=eff_cfd,
     )
+
+    if probe_info is not None:
+        gate_lbl = probe_info.get("gate", "unknown")
+        delta_lbl = probe_info.get("delta", "unknown")
+        reason = (
+            f"Candidate originated from analysis-only gate-cost probe campaign "
+            f"(gate={gate_lbl}, delta={delta_lbl}) and is ineligible for promotion."
+        )
+        return PromotionReport(
+            candidate_path=str(candidate_path),
+            target_hull_path=str(target_hull_path),
+            dry_run=not apply,
+            applied=False,
+            passed=False if apply else comp.passed,
+            promotion_eligible=False,
+            reason=reason,
+            comparison=comp,
+            preview_diff=preview,
+        )
 
     if not comp.passed:
         reason = f"Candidate failed {len(comp.gate_report.violations)} gate(s)."
