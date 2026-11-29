@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 import math
 from typing import Any
@@ -162,8 +162,10 @@ class GateViolation:
         return d
 
 
-# Analysis-only gate-cost probes (owner ruling, 2026-11-28): relax one gate by a stated delta
-# for a single diagnostic run without changing GATES_VERSION or any real gate limit.
+# Analysis-only gate-cost probes (owner ruling, 2026-11-28): relax one or more gates by stated
+# deltas for a diagnostic run without changing GATES_VERSION or any real gate limit. Each delta is
+# absolute, in the gate's own unit, and moves the limit in the permissive direction. Only the gates
+# listed here can be relaxed; every other gate, and every gate not named in a run, stays strict.
 PROBEABLE_GATES: dict[str, tuple[str, str]] = {
     "z_min_m": ("upper", "m"),
     "l_oa_m_max": ("upper", "m"),
@@ -182,43 +184,112 @@ PROBEABLE_GATES: dict[str, tuple[str, str]] = {
     "gz_225_20_mm": ("lower", "mm"),
     "gz_225_30_mm": ("lower", "mm"),
     "lcb_225_mm": ("upper", "mm"),
+    # Tier 2 BEM transverse GM at 225 lb. It measures the same stability as gm_225_cm with another
+    # model and is not relaxed with it: a run that should carry a GM relaxation through Tier 2
+    # seakeeping names both.
+    "seakeeping_gm_t_cm": ("lower", "cm"),
 }
+# Prefix of the GateReport.reported entries that say how much of each relaxation a hull used.
+PROBE_USED_PREFIX = "probe_used_"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class GateRelaxation:
-    """Single-gate relaxation spec for analysis-only gate-cost probes (promotion-ineligible)."""
+    """Relaxation of one or more gates for analysis-only gate-cost probes (promotion-ineligible).
 
-    gate: str
-    delta: float
+    ``GateRelaxation("gm_225_cm", 0.12)`` relaxes one gate. Several gates are given as two
+    sequences of equal length, ``GateRelaxation(["gm_225_cm", "gz_225_10_mm"], [0.12, 0.3])``, or
+    as a mapping of gate name to delta. The gates are stored in the order of PROBEABLE_GATES, so
+    two specs with the same gates and deltas are equal whatever order they were written in.
+    """
 
-    def __post_init__(self) -> None:
-        if self.gate not in PROBEABLE_GATES:
-            supported = ", ".join(sorted(PROBEABLE_GATES))
-            raise ValueError(f"Unsupported probe gate {self.gate!r}; expected one of: {supported}")
-        val = float(self.delta)
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"Relaxation delta must be positive and finite, got {self.delta!r}")
+    deltas: tuple[tuple[str, float], ...]
+
+    def __init__(
+        self,
+        gate: str | Sequence[str] | Mapping[str, float],
+        delta: float | Sequence[float] | None = None,
+    ) -> None:
+        if isinstance(gate, Mapping):
+            if delta is not None:
+                raise ValueError("Give deltas inside the mapping, not as a second argument")
+            names = [str(k) for k in gate]
+            raw_deltas: list[Any] = list(gate.values())
+        elif isinstance(gate, str):
+            if delta is None or isinstance(delta, Sequence):
+                raise ValueError(f"Gate {gate!r} needs exactly one relaxation delta, got {delta!r}")
+            names = [gate]
+            raw_deltas = [delta]
+        else:
+            names = [str(g) for g in gate]
+            if delta is None or isinstance(delta, (str, bytes)) or not isinstance(delta, Sequence):
+                raise ValueError("A list of gates needs a list of relaxation deltas")
+            raw_deltas = list(delta)
+        if not names:
+            raise ValueError("No gate named for relaxation")
+        if len(names) != len(raw_deltas):
+            raise ValueError(
+                f"{len(names)} gates named for relaxation but {len(raw_deltas)} deltas given"
+            )
+        supported = ", ".join(PROBEABLE_GATES)
+        seen: dict[str, float] = {}
+        for name, raw in zip(names, raw_deltas):
+            if name not in PROBEABLE_GATES:
+                raise ValueError(f"Unsupported probe gate {name!r}; expected one of: {supported}")
+            if name in seen:
+                raise ValueError(f"Gate {name!r} named more than once for relaxation")
+            try:
+                val = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Relaxation delta for {name} is not a number: {raw!r}") from exc
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(
+                    f"Relaxation delta for {name} must be positive and finite, got {raw!r}"
+                )
+            seen[name] = val
+        object.__setattr__(
+            self, "deltas", tuple((g, seen[g]) for g in PROBEABLE_GATES if g in seen)
+        )
 
     @property
-    def direction(self) -> str:
-        return PROBEABLE_GATES[self.gate][0]
+    def gates(self) -> tuple[str, ...]:
+        return tuple(g for g, _ in self.deltas)
 
-    @property
-    def unit(self) -> str:
-        return PROBEABLE_GATES[self.gate][1]
+    def delta_for(self, gate_name: str) -> float:
+        """Relaxation of ``gate_name`` in its own unit; 0.0 when that gate is not relaxed."""
+        for g, d in self.deltas:
+            if g == gate_name:
+                return d
+        return 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "gate": self.gate,
-            "delta": float(self.delta),
-            "direction": self.direction,
-            "unit": self.unit,
+            "gates": [
+                {
+                    "gate": g,
+                    "delta": d,
+                    "direction": PROBEABLE_GATES[g][0],
+                    "unit": PROBEABLE_GATES[g][1],
+                }
+                for g, d in self.deltas
+            ]
         }
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> GateRelaxation:
-        return cls(gate=str(raw["gate"]), delta=float(raw["delta"]))
+        """Read the serialised form, including the single-gate form written before multi-gate
+        relaxation existed (``{"gate": ..., "delta": ...}``)."""
+        if "gates" in raw:
+            items = raw["gates"]
+            if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):
+                raise ValueError(f"gate_relaxation 'gates' must be a list, got {items!r}")
+            for item in items:
+                if not isinstance(item, Mapping) or "gate" not in item or "delta" not in item:
+                    raise ValueError(f"Malformed gate_relaxation entry: {item!r}")
+            return cls([str(i["gate"]) for i in items], [float(i["delta"]) for i in items])
+        if "gate" not in raw or "delta" not in raw:
+            raise ValueError(f"Malformed gate_relaxation: {dict(raw)!r}")
+        return cls(str(raw["gate"]), float(raw["delta"]))
 
 
 @dataclass(frozen=True)
@@ -264,9 +335,7 @@ def evaluate_gates(
     reported: dict[str, float | None] = {}
 
     def _relax_delta(gate_name: str) -> float:
-        if gate_relaxation is not None and gate_relaxation.gate == gate_name:
-            return float(gate_relaxation.delta)
-        return 0.0
+        return gate_relaxation.delta_for(gate_name) if gate_relaxation is not None else 0.0
 
     stage = stage_scope if stage_scope is not None else getattr(metrics, "rejected_stage", None)
     check_form_geom = stage is None or stage != "geometric_gates" or metrics.waterline_hollow_max_deg is not None
@@ -907,14 +976,16 @@ def evaluate_gates(
                     baseline.capytaine.gm_t_cm,
                 )
             else:
+                gm_t_relax = _relax_delta("seakeeping_gm_t_cm")
+                gm_t_tol = CAPYTAINE_GM_T_TOL_CM + gm_t_relax
                 gm_t_diff = gm_t_val - baseline.capytaine.gm_t_cm
                 _require(
                     "seakeeping_gm_t_cm",
-                    gm_t_diff >= -CAPYTAINE_GM_T_TOL_CM,
-                    gm_t_diff + CAPYTAINE_GM_T_TOL_CM,
-                    f"BEM GM_t regressed: {gm_t_val:.2f} cm < {baseline.capytaine.gm_t_cm:.2f}",
+                    gm_t_diff >= -gm_t_tol,
+                    gm_t_diff + gm_t_tol,
+                    f"BEM GM_t regressed: {gm_t_val:.2f} cm < {baseline.capytaine.gm_t_cm - gm_t_relax:.2f}",
                     gm_t_val,
-                    baseline.capytaine.gm_t_cm,
+                    baseline.capytaine.gm_t_cm - gm_t_relax,
                 )
 
             rel_tol = CAPYTAINE_QUICK_REL_TOL if seakeeping.quick else 0.0
@@ -1186,8 +1257,11 @@ def evaluate_gates(
             seakeeping=seakeeping,
             cfd=cfd,
             gate_relaxation=None,
+            stage_scope=stage_scope,
         )
         reported["probe_unrelaxed_passed"] = 1.0 if unrelaxed.passed else 0.0
+        for used_gate, used in relaxation_usage(unrelaxed, gate_relaxation).items():
+            reported[f"{PROBE_USED_PREFIX}{used_gate}"] = used
 
     if stage_scope is None and stage is not None and not violations:
         _require(
@@ -1218,3 +1292,31 @@ def evaluate_gates(
         objectives=objectives,
         reported=reported,
     )
+
+
+def relaxation_usage(
+    strict_report: GateReport, relaxation: GateRelaxation
+) -> dict[str, float | None]:
+    """How much of each relaxation a hull used, from its report under the unrelaxed gates.
+
+    The figure is the amount by which the hull is beyond the unrelaxed limit, in the gate's own
+    unit: 0.0 when it is within that limit, at most the delta when it passes the relaxed gate, and
+    more than the delta when it fails that too. None means the gate was not measured for this hull
+    (rejected at an earlier stage, Tier 2 not run, or the value is missing).
+
+    evaluate_gates stores these figures in ``GateReport.reported`` under
+    ``probe_used_<gate>`` for every relaxed run.
+    """
+    unmeasured = {
+        v.gate
+        for v in strict_report.violations
+        if isinstance(v.actual, bool) or not isinstance(v.actual, (int, float))
+    }
+    usage: dict[str, float | None] = {}
+    for gate_name in relaxation.gates:
+        margin = strict_report.margins.get(gate_name)
+        if margin is None or gate_name in unmeasured:
+            usage[gate_name] = None
+        else:
+            usage[gate_name] = max(0.0, -float(margin))
+    return usage

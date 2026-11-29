@@ -297,11 +297,23 @@ def run(
     ] = 0.0005,
     relax_gate: Annotated[
         str | None,
-        typer.Option("--relax-gate", help="Analysis-only gate-cost probe: single gate name to relax (promotion-ineligible)"),
+        typer.Option(
+            "--relax-gate",
+            help=(
+                "Analysis-only gate-cost probe (promotion-ineligible): gate name to relax, or a "
+                "comma-separated list of gate names"
+            ),
+        ),
     ] = None,
     relax_by: Annotated[
-        float | None,
-        typer.Option("--relax-by", help="Analysis-only gate-cost probe: positive relaxation delta for --relax-gate"),
+        str | None,
+        typer.Option(
+            "--relax-by",
+            help=(
+                "Analysis-only gate-cost probe: positive relaxation delta for --relax-gate in that "
+                "gate's own unit, or a comma-separated list with one delta per gate"
+            ),
+        ),
     ] = None,
 ) -> None:
     """Execute or resume a multi-iteration recursive self-improvement campaign."""
@@ -311,10 +323,18 @@ def run(
         _err("--relax-gate and --relax-by must be specified together", code=2)
     parsed_relaxation: GateRelaxation | None = None
     if relax_gate is not None and relax_by is not None:
+        gate_names = [tok.strip() for tok in relax_gate.split(",")]
+        delta_toks = [tok.strip() for tok in relax_by.split(",")]
+        if len(gate_names) != len(delta_toks):
+            _err(
+                f"--relax-gate names {len(gate_names)} gates but --relax-by gives "
+                f"{len(delta_toks)} deltas; the lists must have equal length",
+                code=2,
+            )
         try:
-            parsed_relaxation = GateRelaxation(gate=relax_gate, delta=relax_by)
+            parsed_relaxation = GateRelaxation(gate_names, [float(tok) for tok in delta_toks])
         except ValueError as exc:
-            _err(str(exc), code=2)
+            _err(f"Invalid --relax-gate/--relax-by: {exc}", code=2)
     try:
         parsed_gpu_devices = parse_gpu_devices(gpu_devices)
     except ValueError as exc:
@@ -693,3 +713,7 @@ def verify_finalists_cmd(
         _err(f"verify-finalists failed: {exc}", code=1)
     lines = fin.summary_lines(summary) + [f"wrote {Path(summary['out_dir']) / fin.SUMMARY_FILE}"]
     typer.echo(json.dumps(summary, indent=2, allow_nan=False) if emit_json else "\n".join(lines))
+
+
+if __name__ == "__main__":
+    app()

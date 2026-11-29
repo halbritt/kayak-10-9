@@ -669,11 +669,7 @@ def prepare_tier0_tier1_cpu(
             return None, _fail("evaluate_form_metrics returned incomplete waterline metrics", rejected_stage="geometric_gates")[0]
         fields = _extract_tier0_form_fields(fm)
         if fast_tier0:
-            wl_fast_lim = 0.025 + (
-                float(gate_relaxation.delta)
-                if gate_relaxation is not None and getattr(gate_relaxation, "gate", None) == "kayakgen_waterline_hollow"
-                else 0.0
-            )
+            wl_fast_lim = 0.025 + _gate_relax_delta(gate_relaxation, "kayakgen_waterline_hollow")
             if not stop_early and float(fm.waterline_hollow_max_deg) >= wl_fast_lim:
                 t_geom += time.monotonic() - t_f0
                 return None, _fail(
@@ -1240,6 +1236,17 @@ def evaluate_tier0_tier1(
     )
 
 
+def _gate_relax_delta(gate_relaxation: Any | None, gate_name: str) -> float:
+    """Relaxation of one gate under an rsi.gates.GateRelaxation (0.0 when not relaxed).
+
+    The spec may name several gates. rsi.gates imports this module, so the type is not imported
+    here.
+    """
+    if gate_relaxation is None:
+        return 0.0
+    return float(gate_relaxation.delta_for(gate_name))
+
+
 def check_fast_waterline_hollow(
     hull: Hull,
     *,
@@ -1254,11 +1261,7 @@ def check_fast_waterline_hollow(
     )
     from rsi.gates import WATERLINE_HOLLOW_MAX_DEG
 
-    wl_lim = WATERLINE_HOLLOW_MAX_DEG + (
-        float(gate_relaxation.delta)
-        if gate_relaxation is not None and getattr(gate_relaxation, "gate", None) == "kayakgen_waterline_hollow"
-        else 0.0
-    )
+    wl_lim = WATERLINE_HOLLOW_MAX_DEG + _gate_relax_delta(gate_relaxation, "kayakgen_waterline_hollow")
 
     geom = hull.to_geometry()
     half_length = float(hull.length_m) / 2.0
@@ -1310,9 +1313,7 @@ def check_geometric_proposal_gates(
     )
 
     def _rdelta(name: str) -> float:
-        if gate_relaxation is not None and getattr(gate_relaxation, "gate", None) == name:
-            return float(gate_relaxation.delta)
-        return 0.0
+        return _gate_relax_delta(gate_relaxation, name)
 
     wl_ok, wl_info = check_fast_waterline_hollow(hull, gate_relaxation=gate_relaxation)
     if not wl_ok:

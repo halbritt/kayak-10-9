@@ -1066,7 +1066,7 @@ def _extract_probe_info(raw: Any) -> dict[str, Any] | None:
     if not isinstance(prov, dict):
         return None
     relax = prov.get("gate_relaxation")
-    if isinstance(relax, dict) and relax.get("gate"):
+    if isinstance(relax, dict) and (relax.get("gate") or relax.get("gates")):
         return dict(relax)
     if prov.get("analysis_mode") == "gate_probe" or prov.get("promotion_ineligible"):
         return {"gate": str(prov.get("gate", "unknown")), "delta": prov.get("delta", "unknown")}
@@ -1188,11 +1188,23 @@ def promote_candidate(
     )
 
     if probe_info is not None:
-        gate_lbl = probe_info.get("gate", "unknown")
-        delta_lbl = probe_info.get("delta", "unknown")
+        relaxed_items = probe_info.get("gates")
+        if isinstance(relaxed_items, list) and relaxed_items:
+            # One or several relaxed gates (rsi.gates.GateRelaxation.to_dict).
+            relax_lbl = "; ".join(
+                f"gate={item.get('gate', 'unknown')}, delta={item.get('delta', 'unknown')}"
+                if isinstance(item, dict)
+                else f"gate={item!r}"
+                for item in relaxed_items
+            )
+        else:
+            # The single-gate form written before multi-gate relaxation existed.
+            relax_lbl = (
+                f"gate={probe_info.get('gate', 'unknown')}, delta={probe_info.get('delta', 'unknown')}"
+            )
         reason = (
             f"Candidate originated from analysis-only gate-cost probe campaign "
-            f"(gate={gate_lbl}, delta={delta_lbl}) and is ineligible for promotion."
+            f"({relax_lbl}) and is ineligible for promotion."
         )
         return PromotionReport(
             candidate_path=str(candidate_path),

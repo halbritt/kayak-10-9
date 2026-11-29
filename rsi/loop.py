@@ -1075,9 +1075,7 @@ def _build_surrogate_dataset(
             targets.append((name, lo, hi, vals))
 
     def _rdelta(gate_name: str) -> float:
-        if gate_relaxation is not None and gate_relaxation.gate == gate_name:
-            return float(gate_relaxation.delta)
-        return 0.0
+        return gate_relaxation.delta_for(gate_name) if gate_relaxation is not None else 0.0
 
     for pw in (40, 60, 90, 120):
         _add(f"kn_225_{pw}", float(base_225[pw]) - 0.85 * KN_TOL_KN, None, lambda m, k=str(pw): m["kn_225_exact"][k])
@@ -1203,11 +1201,7 @@ def _propose_surrogate_lp_vectors(
             return
         out.append((cand, "surrogate_lp"))
 
-    d_gm_relax = (
-        float(gate_relaxation.delta)
-        if gate_relaxation is not None and gate_relaxation.gate == "gm_225_cm"
-        else 0.0
-    )
+    d_gm_relax = gate_relaxation.delta_for("gm_225_cm") if gate_relaxation is not None else 0.0
     for lp_index, (radius, gm225_lo) in enumerate(
         ((0.20, gm225_base - d_gm_relax), (0.35, gm225_base - max(0.008, d_gm_relax)))
     ):
@@ -1724,14 +1718,19 @@ def run_campaign(
     if relax_raw is not None:
         provenance["analysis_mode"] = "gate_probe"
         provenance["promotion_ineligible"] = True
-        write_json_atomic(
-            work / "probe_provenance.json",
-            {
-                "analysis_mode": "gate_probe",
-                "promotion_ineligible": True,
-                "gate_relaxation": relax_raw,
-            },
-        )
+
+    def _write_campaign_probe_provenance() -> None:
+        # Written only once this run is known to own the work directory: a resume refused for a
+        # mismatched relaxation must not replace the record of the campaign that is there.
+        if relax_raw is not None:
+            write_json_atomic(
+                work / "probe_provenance.json",
+                {
+                    "analysis_mode": "gate_probe",
+                    "promotion_ineligible": True,
+                    "gate_relaxation": relax_raw,
+                },
+            )
 
     def _eval_one(hull: Hull, c_dir: Path) -> CandidateMetrics:
         if relax_raw is not None:
@@ -1772,7 +1771,19 @@ def run_campaign(
                 "seed the search with hulls the current gates reject. Start a new campaign in a "
                 "fresh work directory."
             )
-        if state.provenance.get("gate_relaxation") != provenance.get("gate_relaxation"):
+        # Compared as parsed specs: a checkpoint written before multi-gate relaxation stores the
+        # single-gate form {"gate": ..., "delta": ...}, which is the same relaxation.
+        stored_relax_raw = state.provenance.get("gate_relaxation")
+        try:
+            stored_relax = (
+                GateRelaxation.from_dict(stored_relax_raw) if stored_relax_raw is not None else None
+            )
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ResumeStateError(
+                f"Checkpoint gate_relaxation is unreadable ({stored_relax_raw!r}): {exc}. "
+                "Start a new campaign in a fresh work directory."
+            ) from exc
+        if stored_relax != relax_obj:
             raise ResumeStateError(
                 f"Checkpoint gate_relaxation mismatch ({state.provenance.get('gate_relaxation')!r} != "
                 f"{provenance.get('gate_relaxation')!r}). Start a new campaign in a fresh work directory."
@@ -1823,7 +1834,9 @@ def run_campaign(
         }
         final_completed = max(state.completed_iterations, config.iterations)
         prior_tier2_completed = state.tier2_completed
+        _write_campaign_probe_provenance()
     else:
+        _write_campaign_probe_provenance()
         final_completed = config.iterations
         prior_tier2_completed = False
         if ledger_path.exists():
@@ -2467,7 +2480,11 @@ def run_campaign(
                 )
 
             cand_metrics = _metrics_from_dict(entry["metrics"])
-            seak_gate = evaluate_gates(cand_metrics, baseline, seakeeping=seak)
+            # A relaxed campaign keeps its relaxation through Tier 2: without it every hull that
+            # used the relaxation would fail here on the Tier 0/1 gate it was allowed to cross.
+            seak_gate = evaluate_gates(
+                cand_metrics, baseline, seakeeping=seak, gate_relaxation=relax_obj
+            )
             if not diagnostic_tier2 and (not seak.valid or not seak_gate.passed):
                 seak_diag = diagnose_candidate(
                     cand_metrics,
@@ -2516,7 +2533,9 @@ def run_campaign(
                     dry_run=config.cfd_dry_run,
                 )
 
-            t2_gate = evaluate_gates(cand_metrics, baseline, seakeeping=seak, cfd=cfd)
+            t2_gate = evaluate_gates(
+                cand_metrics, baseline, seakeeping=seak, cfd=cfd, gate_relaxation=relax_obj
+            )
             t2_diag = diagnose_candidate(
                 cand_metrics,
                 t2_gate,
