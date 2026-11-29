@@ -250,6 +250,9 @@ def test_compare_candidate_baseline_and_deltas(baseline_eval: tuple) -> None:
         for k in wl_keys
         if ref.fairness.cuts[k].max_signed_turn_forward_deg is not None
     )
+    # Measured v0.2.3 diff = 0.000025 deg; v0.2.4 diff = 0.001386 deg because inspect_fairness
+    # cuts the forward waterline over [0.701, 1.019] m while evaluator cuts [0.695, 1.023] m
+    # (+6 mm aft of the bow end adds the sharper turn near x_aft = 0.695 m).
     assert abs(fair_deltas["fwd_wl_max_turn_deg"]) < 2e-3
     assert fair_deltas["fwd_wl_max_turn_deg"] == pytest.approx(
         metrics.fwd_wl_max_turn_deg - base_fwd_wl_turn,

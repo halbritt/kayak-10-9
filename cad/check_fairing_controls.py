@@ -43,7 +43,8 @@ def measure(path):
     mesh = trimesh.load_mesh(path)
     if not mesh.is_volume:
         raise ValueError(f"Expected a closed oriented shell: {path}")
-    wl = trimesh.intersections.mesh_plane(mesh, [0, 0, 1], [0, 0, 0.1016]).reshape(-1, 3)
+    z0 = float(mesh.bounds[0, 2])
+    wl = trimesh.intersections.mesh_plane(mesh, [0, 0, 1], [0, 0, z0 + 0.1016]).reshape(-1, 3)
     dims = np.ptp(wl, axis=0)[:2]
     result = {
         "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -52,8 +53,7 @@ def measure(path):
         "loads": {},
     }
     upright = Rotation.identity()
-    result["mass_at_4in_kg"] = 1025 * immersed(mesh, upright, 0.1016)[0]
-    z0 = mesh.bounds[0, 2]
+    result["mass_at_4in_kg"] = 1025 * immersed(mesh, upright, z0 + 0.1016)[0]
     for lb in (225, 265, 300):
         volume = lb * 0.45359237 / 1025
         height = brentq(lambda h: immersed(mesh, upright, h)[0] - volume, z0 + 0.01, z0 + 0.20)

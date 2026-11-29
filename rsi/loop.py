@@ -43,6 +43,8 @@ from rsi.evaluator import (
     PANEL_WAVE_PRECISION,
     CandidateMetrics,
     LoadEvalMetrics,
+    check_fast_waterline_hollow,
+    check_geometric_proposal_gates,
     complete_deferred_panel_wave,
     evaluate_tier0_tier1,
     prepare_tier0_tier1_cpu,
@@ -380,6 +382,11 @@ def _metrics_from_dict(raw: dict[str, Any]) -> CandidateMetrics:
         usca_4in_pct_exact=raw.get("usca_4in_pct_exact"),
         usca_4in_pct=raw.get("usca_4in_pct"),
         catch_widths_mm=tuple(raw["catch_widths_mm"]) if raw.get("catch_widths_mm") is not None else None,
+        catch_widths_own_lcg_mm=(
+            tuple(raw["catch_widths_own_lcg_mm"])
+            if raw.get("catch_widths_own_lcg_mm") is not None
+            else None
+        ),
         catch_beams_225_cm=raw.get("catch_beams_225_cm"),
         transition_dB_per_20cm=(
             tuple(raw["transition_dB_per_20cm"]) if raw.get("transition_dB_per_20cm") is not None else None
@@ -528,12 +535,77 @@ def _prescreen_and_evaluate_cpu(
     )
 
 
+def parse_gpu_devices(raw: str | None) -> tuple[int, ...] | None:
+    """Parse a comma-separated list of CUDA device indices into a deduplicated tuple."""
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    devices: list[int] = []
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok:
+            raise ValueError(f"Empty GPU device entry in {raw!r}")
+        try:
+            dev = int(tok)
+        except ValueError as exc:
+            raise ValueError(f"Invalid GPU device index {tok!r} in {raw!r}") from exc
+        if dev < 0:
+            raise ValueError(f"GPU device index must be >= 0, got {dev}")
+        if dev in devices:
+            raise ValueError(f"Duplicate GPU device index {dev} in {raw!r}")
+        devices.append(dev)
+    return tuple(devices)
+
+
+def _init_gpu_worker(cuda_device_id: int) -> None:
+    """Pin one worker process to a single physical CUDA device for panel solves."""
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(int(cuda_device_id))
+    _set_blas_env_single_thread()
+
+
+def _complete_panel_wave_worker(
+    metrics: CandidateMetrics,
+    V: np.ndarray,
+    F: np.ndarray,
+    rf_map: dict[int, np.ndarray],
+    repo_root_str: str,
+    gpu_device: int | None,
+) -> CandidateMetrics:
+    baseline = _WORKER_BASELINES.get(repo_root_str)
+    if baseline is None:
+        baseline = load_baseline_reference(Path(repo_root_str))
+        _WORKER_BASELINES[repo_root_str] = baseline
+    return complete_deferred_panel_wave(
+        metrics,
+        V,
+        F,
+        rf_map,
+        baseline,
+        gpu_device=gpu_device,
+    )
+
+
+def _check_geometric_worker(
+    hull_json: str,
+    repo_root_str: str,
+) -> tuple[bool, tuple[str, ...], dict[str, Any]]:
+    hull = Hull.model_validate_json(hull_json)
+    baseline = _WORKER_BASELINES.get(repo_root_str)
+    if baseline is None:
+        baseline = load_baseline_reference(Path(repo_root_str))
+        _WORKER_BASELINES[repo_root_str] = baseline
+    return check_geometric_proposal_gates(hull, baseline)
+
+
 def _prescreen_and_evaluate(
     hull_json: str,
     cand_dir_str: str,
     repo_root_str: str,
     skip_resistance: bool,
     pre_screen: bool,
+    gpu_device: int | None = None,
 ) -> CandidateMetrics:
     """Worker-safe evaluation: fast single-pass Tier 0 gate + Tier 1."""
     hull = Hull.model_validate_json(hull_json)
@@ -550,6 +622,7 @@ def _prescreen_and_evaluate(
         baseline,
         skip_resistance=skip_resistance,
         fast_tier0=pre_screen,
+        gpu_device=gpu_device,
     )
 
 
@@ -579,6 +652,10 @@ class CampaignConfig:
     # "paired": candidate against the baseline on one mesh from one flow state (rsi.paired_cfd).
     # "cold": each hull meshed alone and run from rest (the earlier screen).
     cfd_mode: str = "paired"
+    gpu_devices: tuple[int, ...] | None = None
+    proposal_gate_repair: bool = False
+    stop_patience_iters: int = 0
+    stop_min_gain_kn: float = 0.0005
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -597,6 +674,10 @@ class CampaignConfig:
             "pre_screen": self.pre_screen,
             "frozen_groups": list(self.frozen_groups),
             "cfd_mode": self.cfd_mode,
+            "gpu_devices": list(self.gpu_devices) if self.gpu_devices is not None else None,
+            "proposal_gate_repair": self.proposal_gate_repair,
+            "stop_patience_iters": self.stop_patience_iters,
+            "stop_min_gain_kn": self.stop_min_gain_kn,
         }
 
 
@@ -674,6 +755,7 @@ class CampaignResult:
     provenance: dict[str, Any]
     artifacts: dict[str, str]
     wave_summary: dict[str, Any] = field(default_factory=dict)
+    proposal_summary: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1279,6 +1361,221 @@ def _write_pareto_and_best(
     return frontier, best_entry
 
 
+def _record_proposal_rejection(
+    it: int,
+    err_counter: int,
+    vec: list[float],
+    d_hash: str,
+    strategy: str,
+    reason: str,
+    ledger_path: Path,
+    ledger_entries: list[dict[str, Any]],
+    provenance: dict[str, Any],
+) -> None:
+    rep_entry = LedgerEntry(
+        candidate_id=f"iter{it:03d}_rej{err_counter:03d}",
+        iteration=it,
+        index=-err_counter,
+        timestamp_utc=_utc_now(),
+        status="proposal_rejected",
+        design_hash=d_hash,
+        hull_path=None,
+        vector=[round(float(x), 10) for x in vec],
+        metrics=None,
+        gate_report=None,
+        diagnosis=DiagnosticReport(
+            feasible=False,
+            failure_modes=tuple(reason.split(",")),
+            primary_groups=(),
+            items=(),
+            hints=AdaptationHints(),
+            summary=f"Proposal pre-check rejected before panel solve: {reason}",
+        ).to_dict(),
+        provenance={**provenance, "strategy": strategy},
+        utility_score=-1e6,
+        violation_deficit=5.0,
+    ).to_dict()
+    append_jsonl_atomic(ledger_path, rep_entry)
+    ledger_entries.append(rep_entry)
+
+
+def _contract_vector(
+    vec: Sequence[float],
+    anchor_vec: Sequence[float],
+    alpha: float,
+    space: DesignSpace,
+    frozen_anchor: dict[int, float],
+) -> list[float]:
+    raw = [(1.0 - alpha) * float(a) + alpha * float(v) for a, v in zip(anchor_vec, vec)]
+    clamped = space.clamp(raw)
+    for idx_f, val_f in frozen_anchor.items():
+        clamped[idx_f] = val_f
+    return clamped
+
+
+def _prepare_repaired_valid_batch(
+    *,
+    it: int,
+    rng: np.random.Generator,
+    population: int,
+    space: DesignSpace,
+    mu: list[float],
+    sigma: list[float],
+    current_hints: AdaptationHints,
+    pareto_vecs: list[list[float]],
+    best_near_vec: list[float] | None,
+    frozen_groups: tuple[str, ...],
+    frozen_anchor: dict[int, float],
+    baseline: BaselineReference,
+    evaluated_hashes: set[str],
+    eval_pool: ProcessPoolExecutor | None,
+    root: Path,
+    ledger_path: Path,
+    ledger_entries: list[dict[str, Any]],
+    provenance: dict[str, Any],
+    iter_diag_reports: list[DiagnosticReport],
+    proposal_stats: dict[str, int],
+    initial_proposals: list[tuple[list[float], str]],
+) -> list[tuple[int, str, list[float], Hull, str]]:
+    """Stage-1 waterline-hollow (~1 ms) + Stage-2 geometric pre-check & contraction repair."""
+    anchor_raw = list(pareto_vecs[0]) if pareto_vecs else hull_to_vector(baseline.hull, space)
+    anchor_vec = _contract_vector(anchor_raw, anchor_raw, 1.0, space, frozen_anchor)
+    extra_draws = _propose_candidate_vectors(
+        rng,
+        max(population * 2, 16),
+        space,
+        mu,
+        sigma,
+        current_hints,
+        pareto_vecs,
+        best_near_vec,
+        frozen_groups=frozen_groups,
+    )
+    stream = list(initial_proposals) + extra_draws
+    max_attempts = max(population * 3, population + 12) + len(initial_proposals)
+
+    valid_batch: list[tuple[int, str, list[float], Hull, str]] = []
+    err_counter = 0
+    seen_hashes: set[str] = set()
+
+    def _stage1_pass_or_repair(vec: list[float], strategy: str) -> tuple[list[float], Hull, str] | None:
+        nonlocal err_counter
+        try:
+            cand_hull = vector_to_hull(vec, baseline.hull, space, clamp=True)
+        except (ValidationError, ValueError) as exc:
+            err_counter += 1
+            diag_rep = diagnose_validation_error(exc, vector=vec, space=space)
+            iter_diag_reports.append(diag_rep)
+            _record_proposal_rejection(
+                it, err_counter, vec, "", strategy, "validation_error", ledger_path, ledger_entries, provenance
+            )
+            return None
+        d_hash = cand_hull.design_hash()
+        if d_hash in evaluated_hashes or d_hash in seen_hashes:
+            return None
+        seen_hashes.add(d_hash)
+        proposal_stats["stage1_checked"] += 1
+        wl_ok, _ = check_fast_waterline_hollow(cand_hull)
+        if wl_ok:
+            return vec, cand_hull, strategy
+        for alpha in (0.75, 0.5, 0.25, 0.125):
+            rep_vec = _contract_vector(vec, anchor_vec, alpha, space, frozen_anchor)
+            try:
+                rep_hull = vector_to_hull(rep_vec, baseline.hull, space, clamp=True)
+            except (ValidationError, ValueError):
+                continue
+            r_hash = rep_hull.design_hash()
+            if r_hash in evaluated_hashes or r_hash in seen_hashes:
+                continue
+            seen_hashes.add(r_hash)
+            rep_ok, _ = check_fast_waterline_hollow(rep_hull)
+            if rep_ok:
+                proposal_stats["stage1_repaired"] += 1
+                return rep_vec, rep_hull, f"{strategy}+wl_repair"
+        proposal_stats["stage1_rejected"] += 1
+        err_counter += 1
+        _record_proposal_rejection(
+            it, err_counter, vec, d_hash, strategy, "kayakgen_waterline_hollow", ledger_path, ledger_entries, provenance
+        )
+        return None
+
+    stage1_clean: list[tuple[list[float], Hull, str]] = []
+    for vec, strategy in stream[:max_attempts]:
+        res = _stage1_pass_or_repair(vec, strategy)
+        if res is not None:
+            stage1_clean.append(res)
+        if len(stage1_clean) >= max(population * 2, population + 6):
+            break
+
+    def _run_stage2_batch(items: list[tuple[list[float], Hull, str]]) -> list[tuple[bool, tuple[str, ...], dict[str, Any]]]:
+        if not items:
+            return []
+        proposal_stats["stage2_checked"] += len(items)
+        if eval_pool is not None:
+            futs = [eval_pool.submit(_check_geometric_worker, h.model_dump_json(), str(root)) for _, h, _ in items]
+            return [f.result() for f in futs]
+        return [check_geometric_proposal_gates(h, baseline) for _, h, _ in items]
+
+    cursor = 0
+    while len(valid_batch) < population and cursor < len(stage1_clean):
+        needed = population - len(valid_batch)
+        chunk = stage1_clean[cursor : cursor + max(needed * 2, 4)]
+        cursor += len(chunk)
+        verdicts = _run_stage2_batch(chunk)
+        failed_for_repair: list[tuple[list[float], str, str]] = []
+        for (c_vec, c_hull, c_strat), (ok, reasons, _) in zip(chunk, verdicts):
+            d_hash = c_hull.design_hash()
+            if ok and d_hash not in evaluated_hashes:
+                evaluated_hashes.add(d_hash)
+                idx_in_pop = len(valid_batch)
+                valid_batch.append((idx_in_pop, f"iter{it:03d}_cand{idx_in_pop:03d}", c_vec, c_hull, c_strat))
+                if len(valid_batch) >= population:
+                    break
+            elif not ok:
+                failed_for_repair.append((c_vec, c_strat, ",".join(reasons)))
+
+        if len(valid_batch) < population and failed_for_repair:
+            repair_candidates: list[tuple[list[float], Hull, str, str]] = []
+            for f_vec, f_strat, orig_reason in failed_for_repair:
+                for alpha in (0.5, 0.25):
+                    r_vec = _contract_vector(f_vec, anchor_vec, alpha, space, frozen_anchor)
+                    try:
+                        r_hull = vector_to_hull(r_vec, baseline.hull, space, clamp=True)
+                    except (ValidationError, ValueError):
+                        continue
+                    r_hash = r_hull.design_hash()
+                    if r_hash in evaluated_hashes or r_hash in seen_hashes:
+                        continue
+                    seen_hashes.add(r_hash)
+                    repair_candidates.append((r_vec, r_hull, f"{f_strat}+geom_repair", orig_reason))
+                    break
+            rep_verdicts = _run_stage2_batch([(rv, rh, rs) for rv, rh, rs, _ in repair_candidates])
+            for (r_vec, r_hull, r_strat, orig_reason), (ok, reasons, _) in zip(repair_candidates, rep_verdicts):
+                r_hash = r_hull.design_hash()
+                if ok and r_hash not in evaluated_hashes and len(valid_batch) < population:
+                    proposal_stats["stage2_repaired"] += 1
+                    evaluated_hashes.add(r_hash)
+                    idx_in_pop = len(valid_batch)
+                    valid_batch.append((idx_in_pop, f"iter{it:03d}_cand{idx_in_pop:03d}", r_vec, r_hull, r_strat))
+                elif not ok:
+                    proposal_stats["stage2_rejected"] += 1
+                    err_counter += 1
+                    _record_proposal_rejection(
+                        it,
+                        err_counter,
+                        r_vec,
+                        r_hash,
+                        r_strat,
+                        ",".join(reasons) or orig_reason,
+                        ledger_path,
+                        ledger_entries,
+                        provenance,
+                    )
+
+    proposal_stats["passed_to_full_eval"] += len(valid_batch)
+    return valid_batch
+
+
 def run_campaign(
     config: CampaignConfig,
     *,
@@ -1297,6 +1594,15 @@ def run_campaign(
     cfd_result_mode = expected_result_mode(config.cfd_mode, config.cfd_dry_run)
     if config.workers < 1:
         raise ValueError(f"workers must be >= 1, got {config.workers}")
+    if config.stop_patience_iters < 0:
+        raise ValueError(f"stop_patience_iters must be >= 0, got {config.stop_patience_iters}")
+    gpu_devices: tuple[int, ...] | None = None
+    if config.gpu_devices is not None:
+        gpu_devices = tuple(dict.fromkeys(int(d) for d in config.gpu_devices))
+        if any(d < 0 for d in gpu_devices):
+            raise ValueError(f"gpu_devices entries must be >= 0, got {gpu_devices}")
+        if not gpu_devices:
+            gpu_devices = None
     frozen_groups = tuple(dict.fromkeys(str(g) for g in config.frozen_groups))
     unknown_frozen = [g for g in frozen_groups if g not in PARAMETER_GROUPS]
     if unknown_frozen:
@@ -1316,6 +1622,10 @@ def run_campaign(
     provenance = {
         **_collect_provenance(root, space, baseline, config.seed),
         "frozen_groups": list(frozen_groups),
+        "gpu_devices": list(gpu_devices) if gpu_devices is not None else None,
+        "proposal_gate_repair": config.proposal_gate_repair,
+        "stop_patience_iters": config.stop_patience_iters,
+        "stop_min_gain_kn": config.stop_min_gain_kn,
     }
 
     def _eval_one(hull: Hull, c_dir: Path) -> CandidateMetrics:
@@ -1327,6 +1637,7 @@ def run_campaign(
             str(root),
             config.skip_resistance,
             config.pre_screen,
+            gpu_device=(gpu_devices[0] if gpu_devices else None),
         )
 
     ledger_entries: list[dict[str, Any]] = []
@@ -1531,7 +1842,7 @@ def run_campaign(
         i: float(mu[i]) for i, spec in enumerate(space.params) if spec.group in frozen_set
     }
 
-    # Track best utility and lowest deficit across history
+    # Track best utility, lowest deficit, speed gain stagnation, and proposal-repair counts across history
     best_utility = max(
         (
             float(e.get("utility_score", -1e6))
@@ -1541,6 +1852,48 @@ def run_campaign(
         default=-1e6,
     )
     stagnation_iters = 0
+    best_gain_kn = max(
+        (
+            float((e.get("gate_report") or {}).get("objectives", {}).get("speed_gain_kn", 0.0))
+            for e in ledger_entries
+            if e.get("status") == "evaluated"
+            and (e.get("gate_report") or {}).get("passed")
+            and int(e.get("iteration", 0)) == 0
+        ),
+        default=0.0,
+    )
+    no_gain_iters = 0
+    for prev_it in sorted(
+        {
+            int(e["iteration"])
+            for e in ledger_entries
+            if isinstance(e.get("iteration"), int) and 1 <= int(e["iteration"]) < start_iter
+        }
+    ):
+        prev_gains = [
+            float((e.get("gate_report") or {}).get("objectives", {}).get("speed_gain_kn", -1e9))
+            for e in ledger_entries
+            if int(e.get("iteration", -1)) == prev_it
+            and e.get("status") == "evaluated"
+            and (e.get("gate_report") or {}).get("passed")
+        ]
+        prev_max = max(prev_gains, default=None)
+        if prev_max is not None and prev_max > best_gain_kn + config.stop_min_gain_kn:
+            best_gain_kn = prev_max
+            no_gain_iters = 0
+        else:
+            no_gain_iters += 1
+
+    actual_completed = start_iter - 1
+    proposal_stats: dict[str, int] = {
+        "stage1_checked": 0,
+        "stage1_repaired": 0,
+        "stage1_rejected": 0,
+        "stage2_checked": 0,
+        "stage2_repaired": 0,
+        "stage2_rejected": 0,
+        "passed_to_full_eval": 0,
+    }
 
     with contextlib.ExitStack() as pool_stack:
         eval_pool: ProcessPoolExecutor | None = None
@@ -1553,6 +1906,27 @@ def run_campaign(
                     initializer=_init_eval_worker,
                 )
             )
+        gpu_executors: list[ProcessPoolExecutor] = []
+        if (
+            evaluator_fn is None
+            and not config.skip_resistance
+            and baseline.panel_wave is not None
+            and gpu_devices
+            and len(gpu_devices) >= 2
+            and start_iter <= config.iterations
+        ):
+            _set_blas_env_single_thread()
+            for dev_id in gpu_devices:
+                gpu_executors.append(
+                    pool_stack.enter_context(
+                        ProcessPoolExecutor(
+                            max_workers=1,
+                            mp_context=multiprocessing.get_context("spawn"),
+                            initializer=_init_gpu_worker,
+                            initargs=(int(dev_id),),
+                        )
+                    )
+                )
         for it in range(start_iter, config.iterations + 1):
             # Gather current Pareto vectors (preferring non-baseline feasible) and best near-feasible
             pareto_now = _update_pareto_frontier(ledger_entries)
@@ -1606,71 +1980,96 @@ def run_campaign(
             if lp_proposals:
                 raw_proposals = lp_proposals + raw_proposals
 
-            valid_batch: list[tuple[int, str, list[float], Hull, str]] = []
             iter_diag_reports: list[DiagnosticReport] = []
-            err_counter = 0
+            if config.proposal_gate_repair:
+                valid_batch = _prepare_repaired_valid_batch(
+                    it=it,
+                    rng=rng,
+                    population=config.population,
+                    space=space,
+                    mu=mu,
+                    sigma=sigma,
+                    current_hints=current_hints,
+                    pareto_vecs=pareto_vecs,
+                    best_near_vec=best_near_vec,
+                    frozen_groups=frozen_groups,
+                    frozen_anchor=frozen_anchor,
+                    baseline=baseline,
+                    evaluated_hashes=evaluated_hashes,
+                    eval_pool=eval_pool,
+                    root=root,
+                    ledger_path=ledger_path,
+                    ledger_entries=ledger_entries,
+                    provenance=provenance,
+                    iter_diag_reports=iter_diag_reports,
+                    proposal_stats=proposal_stats,
+                    initial_proposals=raw_proposals,
+                )
+            else:
+                valid_batch = []
+                err_counter = 0
 
-            for vec, strategy in raw_proposals:
-                if len(valid_batch) >= config.population:
-                    break
-                try:
-                    cand_hull = vector_to_hull(vec, baseline.hull, space, clamp=True)
-                except (ValidationError, ValueError) as exc:
-                    err_counter += 1
-                    diag_rep = diagnose_validation_error(exc, vector=vec, space=space)
-                    iter_diag_reports.append(diag_rep)
-                    err_entry = LedgerEntry(
-                        candidate_id=f"iter{it:03d}_err{err_counter:03d}",
-                        iteration=it,
-                        index=-err_counter,
-                        timestamp_utc=_utc_now(),
-                        status="validation_error",
-                        design_hash="",
-                        hull_path=None,
-                        vector=[float(x) for x in vec],
-                        metrics=None,
-                        gate_report=None,
-                        diagnosis=diag_rep.to_dict(),
-                        provenance={**provenance, "strategy": strategy},
-                        utility_score=-1e6,
-                        violation_deficit=10.0,
-                    ).to_dict()
-                    append_jsonl_atomic(ledger_path, err_entry)
-                    ledger_entries.append(err_entry)
-                    continue
+                for vec, strategy in raw_proposals:
+                    if len(valid_batch) >= config.population:
+                        break
+                    try:
+                        cand_hull = vector_to_hull(vec, baseline.hull, space, clamp=True)
+                    except (ValidationError, ValueError) as exc:
+                        err_counter += 1
+                        diag_rep = diagnose_validation_error(exc, vector=vec, space=space)
+                        iter_diag_reports.append(diag_rep)
+                        err_entry = LedgerEntry(
+                            candidate_id=f"iter{it:03d}_err{err_counter:03d}",
+                            iteration=it,
+                            index=-err_counter,
+                            timestamp_utc=_utc_now(),
+                            status="validation_error",
+                            design_hash="",
+                            hull_path=None,
+                            vector=[float(x) for x in vec],
+                            metrics=None,
+                            gate_report=None,
+                            diagnosis=diag_rep.to_dict(),
+                            provenance={**provenance, "strategy": strategy},
+                            utility_score=-1e6,
+                            violation_deficit=10.0,
+                        ).to_dict()
+                        append_jsonl_atomic(ledger_path, err_entry)
+                        ledger_entries.append(err_entry)
+                        continue
 
-                d_hash = cand_hull.design_hash()
-                if d_hash in evaluated_hashes:
-                    err_counter += 1
-                    dup_entry = LedgerEntry(
-                        candidate_id=f"iter{it:03d}_dup{err_counter:03d}",
-                        iteration=it,
-                        index=-err_counter,
-                        timestamp_utc=_utc_now(),
-                        status="duplicate_skipped",
-                        design_hash=d_hash,
-                        hull_path=None,
-                        vector=[float(x) for x in vec],
-                        metrics=None,
-                        gate_report=None,
-                        diagnosis=DiagnosticReport(
-                            feasible=False,
-                            failure_modes=(),
-                            primary_groups=(),
-                            items=(),
-                            hints=AdaptationHints(),
-                            summary="Duplicate design_hash skipped before geometry evaluation.",
-                        ).to_dict(),
-                        provenance={**provenance, "strategy": strategy},
-                    ).to_dict()
-                    append_jsonl_atomic(ledger_path, dup_entry)
-                    ledger_entries.append(dup_entry)
-                    continue
+                    d_hash = cand_hull.design_hash()
+                    if d_hash in evaluated_hashes:
+                        err_counter += 1
+                        dup_entry = LedgerEntry(
+                            candidate_id=f"iter{it:03d}_dup{err_counter:03d}",
+                            iteration=it,
+                            index=-err_counter,
+                            timestamp_utc=_utc_now(),
+                            status="duplicate_skipped",
+                            design_hash=d_hash,
+                            hull_path=None,
+                            vector=[float(x) for x in vec],
+                            metrics=None,
+                            gate_report=None,
+                            diagnosis=DiagnosticReport(
+                                feasible=False,
+                                failure_modes=(),
+                                primary_groups=(),
+                                items=(),
+                                hints=AdaptationHints(),
+                                summary="Duplicate design_hash skipped before geometry evaluation.",
+                            ).to_dict(),
+                            provenance={**provenance, "strategy": strategy},
+                        ).to_dict()
+                        append_jsonl_atomic(ledger_path, dup_entry)
+                        ledger_entries.append(dup_entry)
+                        continue
 
-                evaluated_hashes.add(d_hash)
-                idx_in_pop = len(valid_batch)
-                cand_id = f"iter{it:03d}_cand{idx_in_pop:03d}"
-                valid_batch.append((idx_in_pop, cand_id, vec, cand_hull, strategy))
+                    evaluated_hashes.add(d_hash)
+                    idx_in_pop = len(valid_batch)
+                    cand_id = f"iter{it:03d}_cand{idx_in_pop:03d}"
+                    valid_batch.append((idx_in_pop, cand_id, vec, cand_hull, strategy))
 
             # Step 2: Evaluate batch (using persistent worker pool when workers > 1)
             batch_metrics: list[CandidateMetrics] = []
@@ -1687,12 +2086,47 @@ def run_campaign(
                         )
                         for _, cand_id, _, cand_hull, _ in valid_batch
                     ]
-                    for f in futures:
-                        m, state = f.result()
-                        if state is not None:
-                            V_arr, F_arr, rf_map = state
-                            m = complete_deferred_panel_wave(m, V_arr, F_arr, rf_map, baseline)
-                        batch_metrics.append(m)
+                    cpu_results = [f.result() for f in futures]
+                    if gpu_executors:
+                        gpu_jobs: list[tuple[int, Any]] = []
+                        resolved: list[CandidateMetrics | None] = [None] * len(cpu_results)
+                        for idx_res, (m, state) in enumerate(cpu_results):
+                            if state is None:
+                                resolved[idx_res] = m
+                            else:
+                                V_arr, F_arr, rf_map = state
+                                g_exec = gpu_executors[len(gpu_jobs) % len(gpu_executors)]
+                                gpu_jobs.append(
+                                    (
+                                        idx_res,
+                                        g_exec.submit(
+                                            _complete_panel_wave_worker,
+                                            m,
+                                            V_arr,
+                                            F_arr,
+                                            rf_map,
+                                            str(root),
+                                            None,
+                                        ),
+                                    )
+                                )
+                        for idx_res, g_fut in gpu_jobs:
+                            resolved[idx_res] = g_fut.result()
+                        batch_metrics.extend(m for m in resolved if m is not None)
+                    else:
+                        single_gpu = gpu_devices[0] if gpu_devices else None
+                        for m, state in cpu_results:
+                            if state is not None:
+                                V_arr, F_arr, rf_map = state
+                                m = complete_deferred_panel_wave(
+                                    m,
+                                    V_arr,
+                                    F_arr,
+                                    rf_map,
+                                    baseline,
+                                    gpu_device=single_gpu,
+                                )
+                            batch_metrics.append(m)
                 else:
                     for _, cand_id, _, cand_hull, _ in valid_batch:
                         c_dir = cand_root / cand_id
@@ -1779,7 +2213,29 @@ def run_campaign(
                 sigma = [max(sigma[j], 0.16 * spec.scale) for j, spec in enumerate(space.params)]
                 stagnation_iters = 0
 
+            actual_completed = it
+            iter_best_gain = max(
+                (
+                    float((e.get("gate_report") or {}).get("objectives", {}).get("speed_gain_kn", -1e9))
+                    for e in iter_feasible
+                ),
+                default=None,
+            )
+            if iter_best_gain is not None and iter_best_gain > best_gain_kn + config.stop_min_gain_kn:
+                best_gain_kn = iter_best_gain
+                no_gain_iters = 0
+            else:
+                no_gain_iters += 1
+
             _write_pareto_and_best(work, ledger_entries, tier2_verified, provenance, baseline)
+            if config.stop_patience_iters > 0 and no_gain_iters >= config.stop_patience_iters:
+                provenance["stopped_early"] = True
+                provenance["stop_reason"] = (
+                    f"no speed_gain_kn improvement >= {config.stop_min_gain_kn:.6f} kn "
+                    f"for {no_gain_iters} consecutive iterations"
+                )
+                _save_checkpoint(it, "running", False)
+                break
             _save_checkpoint(it, "running", False)
 
     # Step 5: Optional Tier 2 top-K verification
@@ -1978,7 +2434,8 @@ def run_campaign(
     frontier, best_entry = _write_pareto_and_best(
         work, ledger_entries, tier2_verified, provenance, baseline
     )
-    _save_checkpoint(final_completed, "completed", final_tier2_done)
+    completed_out = actual_completed if ran_new_iterations else final_completed
+    _save_checkpoint(completed_out, "completed", final_tier2_done)
 
     eval_entries = [e for e in ledger_entries if e.get("status") == "evaluated"]
     feasible_entries = [e for e in eval_entries if (e.get("gate_report") or {}).get("passed")]
@@ -1989,7 +2446,7 @@ def run_campaign(
         work_dir=str(work),
         status="completed",
         seed=effective_seed,
-        completed_iterations=final_completed,
+        completed_iterations=completed_out,
         target_iterations=final_completed,
         total_evaluations=len(unique_eval_hashes),
         feasible_count=len(unique_feas_hashes),
@@ -2007,6 +2464,7 @@ def run_campaign(
             "best_candidate_hull_json": str(work / "best_candidate.hull.json"),
         },
         wave_summary=_summarize_wave_runs(eval_entries),
+        proposal_summary=dict(proposal_stats) if config.proposal_gate_repair else {},
     )
 
 

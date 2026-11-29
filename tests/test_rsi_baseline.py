@@ -26,7 +26,7 @@ def test_load_baseline_reference_exact_values() -> None:
     )
     assert ref.l_oa_m == 5.47
     assert ref.b_oa_cm == 56.12
-    assert abs(ref.sr_4in_exact - 10.887247699229732) < 1e-12
+    assert abs(ref.sr_4in_exact - 10.887492494934637) < 1e-12
     assert ref.sr_4in == 10.89
     assert ref.usca_4in_pct == 9.14
 

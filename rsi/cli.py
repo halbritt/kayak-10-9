@@ -21,6 +21,7 @@ from rsi.loop import (
     CampaignConfig,
     ResumeStateError,
     load_campaign_status,
+    parse_gpu_devices,
     run_campaign,
     run_smoke,
     write_json_atomic,
@@ -99,6 +100,7 @@ def evaluate(
     cfd_dry_run: Annotated[bool, typer.Option("--cfd-dry-run", help="Stage OpenFOAM without solving")] = False,
     cfd_mode: Annotated[str, typer.Option("--cfd-mode", help=CFD_MODE_HELP)] = "paired",
     tier2_n_jobs: Annotated[int, typer.Option("--tier2-n-jobs", help="Capytaine worker threads")] = 12,
+    gpu_device: Annotated[int | None, typer.Option("--gpu-device", help="CUDA device ID for Tier 1 panel solver")] = None,
 ) -> None:
     """Evaluate a hull JSON against Tier 0/1 (and optionally Tier 2) gates."""
     if tier not in (1, 2):
@@ -132,11 +134,14 @@ def evaluate(
 
     d_hash = cand_hull.design_hash()
     eval_dir = work / "evaluate" / d_hash.split(":")[-1][:16]
+    if gpu_device is not None and gpu_device < 0:
+        _err(f"--gpu-device must be >= 0, got {gpu_device}", code=2)
     metrics = evaluate_tier0_tier1(
         cand_hull,
         eval_dir,
         baseline,
         skip_resistance=skip_resistance,
+        gpu_device=gpu_device,
     )
 
     seakeeping = None
@@ -274,10 +279,30 @@ def run(
         list[str] | None,
         typer.Option("--freeze-group", help="Parameter group(s) to hold fixed at initial/seed values"),
     ] = None,
+    gpu_devices: Annotated[
+        str | None,
+        typer.Option("--gpu-devices", help="Comma-separated CUDA device IDs for panel solver (e.g. '0' or '0,1')"),
+    ] = None,
+    proposal_gate_repair: Annotated[
+        bool,
+        typer.Option("--proposal-gate-repair", help="Pre-screen and contract-repair geometrically invalid proposals before panel solve"),
+    ] = False,
+    stop_patience: Annotated[
+        int,
+        typer.Option("--stop-patience", help="Early-stop after this many iterations without --stop-min-gain-kn improvement (0 disables)"),
+    ] = 0,
+    stop_min_gain_kn: Annotated[
+        float,
+        typer.Option("--stop-min-gain-kn", help="Minimum speed_gain_kn improvement to reset --stop-patience"),
+    ] = 0.0005,
 ) -> None:
     """Execute or resume a multi-iteration recursive self-improvement campaign."""
-    if iterations < 1 or population < 1 or tier2_top < 0 or workers < 1:
+    if iterations < 1 or population < 1 or tier2_top < 0 or workers < 1 or stop_patience < 0:
         _err("Invalid numeric campaign bounds", code=2)
+    try:
+        parsed_gpu_devices = parse_gpu_devices(gpu_devices)
+    except ValueError as exc:
+        _err(str(exc), code=2)
     if cfd_mode not in CFD_MODES:
         _err(f"--cfd-mode must be one of {', '.join(CFD_MODES)}, got {cfd_mode}", code=2)
     if seed_hull is not None and not seed_hull.is_file():
@@ -299,6 +324,10 @@ def run(
         cfd_mode=cfd_mode,
         tier2_n_jobs=tier2_n_jobs,
         frozen_groups=tuple(freeze_group or ()),
+        gpu_devices=parsed_gpu_devices,
+        proposal_gate_repair=proposal_gate_repair,
+        stop_patience_iters=stop_patience,
+        stop_min_gain_kn=stop_min_gain_kn,
     )
     try:
         result = run_campaign(cfg)

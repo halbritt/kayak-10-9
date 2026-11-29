@@ -40,7 +40,7 @@ def test_tier0_tier1_baseline_exact_match(baseline_eval: tuple) -> None:
 
     assert metrics.sr_4in == 10.89
     assert metrics.sr_4in_exact is not None
-    assert abs(metrics.sr_4in_exact - ref.sr_4in_exact) < 5e-4
+    assert abs(metrics.sr_4in_exact - ref.sr_4in_exact) < 1e-4
     assert metrics.usca_4in_pct == 9.14
     assert metrics.l4_m is not None and metrics.l4_m >= 5.442
 
@@ -48,14 +48,15 @@ def test_tier0_tier1_baseline_exact_match(baseline_eval: tuple) -> None:
     assert metrics.kn_225_exact == pytest.approx(ref.kn_225_exact, abs=5e-5)
     assert metrics.michell_kn_225 == {40: 4.50, 60: 5.08, 90: 5.66, 120: 6.16}
     assert metrics.transition_dB_per_20cm is not None
-    assert len(metrics.transition_dB_per_20cm) == len(ref.transition_dB_per_20cm)
-    assert all(
-        abs(a - b) <= 0.25
-        for a, b in zip(metrics.transition_dB_per_20cm, ref.transition_dB_per_20cm)
-    )
+    assert metrics.transition_dB_per_20cm == ref.transition_dB_per_20cm
     assert metrics.catch_widths_mm is not None and len(metrics.catch_widths_mm) == 6
-    base_catch = ref.floors.catch_widths_mm if ref.floors is not None else ref.catch_widths_mm
-    assert abs(metrics.catch_widths_mm[5] - base_catch[5]) < 2.0
+    if ref.floors is not None:
+        assert max(a - b for a, b in zip(metrics.catch_widths_mm, ref.floors.catch_widths_mm)) < 2.0
+    assert metrics.catch_widths_own_lcg_mm is not None and len(metrics.catch_widths_own_lcg_mm) == 6
+    assert all(
+        abs(a - b) < 1e-3
+        for a, b in zip(metrics.catch_widths_own_lcg_mm, ref.catch_widths_mm)
+    )
 
     assert metrics.loads is not None
     for lb, base_load in ref.loads.items():

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+import contextlib
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import math
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -70,6 +73,15 @@ PANEL_WAVE_PRECISION = "single"
 PANEL_WAVE_LINEARISATION = "dawson"
 PANEL_WAVE_MAX_GRID_REL_SPREAD = 0.50
 PANEL_WAVE_MAX_GRID_ABS_FLOOR_N = 0.25
+PANEL_WAVE_7GRID_FAMILY: tuple[tuple[int, int, int], ...] = (
+    (40, 24, 8),
+    (45, 27, 8),
+    (50, 30, 8),
+    (55, 33, 8),
+    (60, 36, 8),
+    (65, 39, 8),
+    (70, 42, 8),
+)
 
 
 def _ensure_cad_on_path() -> None:
@@ -134,6 +146,7 @@ class CandidateMetrics:
     usca_4in_pct_exact: float | None = None
     usca_4in_pct: float | None = None
     catch_widths_mm: tuple[float, ...] | None = None
+    catch_widths_own_lcg_mm: tuple[float, ...] | None = None
     catch_beams_225_cm: dict[str, float] | None = None
     transition_dB_per_20cm: tuple[float, ...] | None = None
     has_surface_fairing: bool = False
@@ -380,30 +393,47 @@ def _evaluate_mesh_fairness(
     )
 
 
-_CUPY_USABLE_CACHE: bool | None = None
+_CUPY_USABLE_BY_DEVICE: dict[int, bool] = {}
 
 
-def _cupy_usable() -> bool:
-    global _CUPY_USABLE_CACHE
+def _cupy_usable(gpu_device: int = 0) -> bool:
     if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
         return False
-    if _CUPY_USABLE_CACHE is not None:
-        return _CUPY_USABLE_CACHE
+    dev = int(gpu_device)
+    cached = _CUPY_USABLE_BY_DEVICE.get(dev)
+    if cached is not None:
+        return cached
     try:
         import cupy as cp
 
-        cp.cuda.Device(0).compute_capability
-        _CUPY_USABLE_CACHE = True
+        with cp.cuda.Device(dev):
+            _ = cp.cuda.Device(dev).compute_capability
+        _CUPY_USABLE_BY_DEVICE[dev] = True
     except Exception:  # noqa: BLE001
-        _CUPY_USABLE_CACHE = False
-    return _CUPY_USABLE_CACHE
+        _CUPY_USABLE_BY_DEVICE[dev] = False
+    return _CUPY_USABLE_BY_DEVICE[dev]
 
 
-def _free_cupy_pool() -> None:
+@contextlib.contextmanager
+def _cupy_device_scope(gpu_device: int | None) -> Iterator[None]:
+    if gpu_device is None:
+        yield
+        return
+    import cupy as cp
+
+    with cp.cuda.Device(int(gpu_device)):
+        yield
+
+
+def _free_cupy_pool(gpu_device: int | None = None) -> None:
     try:
         import cupy as cp
 
-        cp.get_default_memory_pool().free_all_blocks()
+        if gpu_device is None:
+            cp.get_default_memory_pool().free_all_blocks()
+        else:
+            with cp.cuda.Device(int(gpu_device)):
+                cp.get_default_memory_pool().free_all_blocks()
     except Exception:  # noqa: BLE001
         pass
 
@@ -418,6 +448,7 @@ def solve_panel_wave_curve(
     precision: str = PANEL_WAVE_PRECISION,
     linearisation: str = PANEL_WAVE_LINEARISATION,
     backend: str = "auto",
+    gpu_device: int | None = None,
 ) -> tuple[np.ndarray, set[str]]:
     """Level static-pose Dawson panel wave resistance averaged over ``grid_family``."""
     volume = load_lb * LB_TO_KG / RHO_SEAWATER
@@ -429,8 +460,9 @@ def solve_panel_wave_curve(
 
     if backend not in ("auto", "cupy", "numpy"):
         raise ValueError(f"Unknown panel wave backend: {backend!r}")
+    dev_idx = 0 if gpu_device is None else int(gpu_device)
     if backend == "auto":
-        order = ("cupy", "numpy") if _cupy_usable() else ("numpy",)
+        order = ("cupy", "numpy") if _cupy_usable(dev_idx) else ("numpy",)
     else:
         order = (backend,)
 
@@ -448,25 +480,33 @@ def solve_panel_wave_curve(
         last_gpu_exc: Exception | None = None
         for bk in order:
             if bk == "cupy":
-                _free_cupy_pool()
+                _free_cupy_pool(gpu_device)
             try:
-                res = ps.solve_fixed(tris, u_arr, cfg, rho=RHO_SEAWATER, backend=bk, h=h0, trim=0.0)
+                if bk == "cupy":
+                    with _cupy_device_scope(gpu_device):
+                        res = ps.solve_fixed(
+                            tris, u_arr, cfg, rho=RHO_SEAWATER, backend=bk, h=h0, trim=0.0
+                        )
+                else:
+                    res = ps.solve_fixed(
+                        tris, u_arr, cfg, rho=RHO_SEAWATER, backend=bk, h=h0, trim=0.0
+                    )
                 used_backends.add(bk)
                 break
             except ValueError as exc:
                 if bk == "cupy":
-                    _free_cupy_pool()
+                    _free_cupy_pool(gpu_device)
                 raise ValueError(f"panel_wave_refused (lb={int(load_lb)}, nx={nx}): {exc}") from exc
             except Exception as exc:  # noqa: BLE001 - OOM/CUDA runtime falls back to numpy in auto mode
                 if bk == "cupy":
-                    _free_cupy_pool()
+                    _free_cupy_pool(gpu_device)
                     last_gpu_exc = exc
                     if "numpy" in order:
                         continue
                 raise ValueError(f"panel_wave_refused (lb={int(load_lb)}, nx={nx}): {exc}") from exc
             finally:
                 if bk == "cupy":
-                    _free_cupy_pool()
+                    _free_cupy_pool(gpu_device)
         if res is None:
             raise ValueError(f"panel_wave_failed (lb={int(load_lb)}, nx={nx}): {last_gpu_exc}")
         vals = [float(r.rw_N) for r in res]
@@ -512,6 +552,7 @@ def prepare_tier0_tier1_cpu(
     fast_tier0: bool = False,
     defer_panel_wave: bool = False,
     panel_backend: str = "auto",
+    gpu_device: int | None = None,
 ) -> tuple[CandidateMetrics, tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]] | None]:
     """Run CPU Tier 0/1 geometry, hydrostatics, stability, friction, and Michell evaluation.
 
@@ -521,14 +562,15 @@ def prepare_tier0_tier1_cpu(
     """
     base_floors = getattr(baseline, "floors", None) if baseline is not None else None
     base_225 = baseline.loads.get(225) if baseline is not None else None
+    active_seat_lcg_m = (
+        float(base_225.lcg_m)
+        if base_225 is not None and base_225.lcg_m is not None
+        else None
+    )
     fixed_catch_lcg_m = (
         float(base_floors.lcg_225_m)
         if base_floors is not None
-        else (
-            float(base_225.lcg_m)
-            if base_225 is not None and base_225.lcg_m is not None
-            else None
-        )
+        else active_seat_lcg_m
     )
     t0 = time.monotonic()
     work = Path(work_dir)
@@ -743,6 +785,7 @@ def prepare_tier0_tier1_cpu(
 
     loads_eval: dict[int, LoadEvalMetrics] = {}
     catch_widths_mm: tuple[float, ...] | None = None
+    catch_widths_own_lcg_mm: tuple[float, ...] | None = None
     catch_beams_225_cm: dict[str, float] | None = None
     transition_dB: tuple[float, ...] | None = None
     kn_225: dict[int, float] | None = None
@@ -813,16 +856,21 @@ def prepare_tier0_tier1_cpu(
             )
 
             if lb == 225:
-                # Fixed cockpit frame relative to baseline 225 lb LCG, sliced 100 mm above this hull's 225 lb WL.
+                # Gate 3b uses the frozen v0.2.3 225 lb LCG frame; active-baseline control and
+                # transition slices use the active baseline 225 lb LCG frame, all 100 mm above this hull's 225 lb WL.
                 catch_ref_x = fixed_catch_lcg_m if fixed_catch_lcg_m is not None else lcg
+                seat_ref_x = active_seat_lcg_m if active_seat_lcg_m is not None else catch_ref_x
                 catch_widths_mm = tuple(
                     float(x) for x in controls_catch_widths(closed, catch_ref_x, upright_height)
                 )
+                catch_widths_own_lcg_mm = tuple(
+                    float(x) for x in controls_catch_widths(closed, seat_ref_x, upright_height)
+                )
                 catch_beams_225_cm = _station_beams_ge_10cm(
-                    V, F, catch_ref_x, upright_height, -1, CATCH_OFFSETS_M
+                    V, F, seat_ref_x, upright_height, -1, CATCH_OFFSETS_M
                 )
                 grid_b = _station_beams_ge_10cm(
-                    V, F, catch_ref_x, upright_height, -1, TRANSITION_OFFSETS_M
+                    V, F, seat_ref_x, upright_height, -1, TRANSITION_OFFSETS_M
                 )
                 vals = [grid_b[f"{o:+.1f}"] for o in TRANSITION_OFFSETS_M]
                 transition_dB = tuple(round(vals[i + 1] - vals[i], 1) for i in range(len(vals) - 1))
@@ -880,6 +928,7 @@ def prepare_tier0_tier1_cpu(
         usca_4in_pct_exact=usca_4in_pct_exact,
         usca_4in_pct=usca_4in_pct,
         catch_widths_mm=catch_widths_mm,
+        catch_widths_own_lcg_mm=catch_widths_own_lcg_mm,
         catch_beams_225_cm=catch_beams_225_cm,
         transition_dB_per_20cm=transition_dB,
         has_surface_fairing=has_sf,
@@ -913,7 +962,15 @@ def prepare_tier0_tier1_cpu(
     state = (V, F, rf_by_load)
     if defer_panel_wave:
         return partial, state
-    return complete_deferred_panel_wave(partial, V, F, rf_by_load, baseline, panel_backend=panel_backend), None
+    return complete_deferred_panel_wave(
+        partial,
+        V,
+        F,
+        rf_by_load,
+        baseline,
+        panel_backend=panel_backend,
+        gpu_device=gpu_device,
+    ), None
 
 
 def complete_deferred_panel_wave(
@@ -924,6 +981,7 @@ def complete_deferred_panel_wave(
     baseline: BaselineReference,
     *,
     panel_backend: str = "auto",
+    gpu_device: int | None = None,
 ) -> CandidateMetrics:
     """Finish panel-solver wave drag and speed tables on a CPU-prepared candidate."""
     if not metrics.valid or metrics.skip_resistance or baseline.panel_wave is None:
@@ -950,6 +1008,7 @@ def complete_deferred_panel_wave(
                 precision=pw_ref.precision,
                 linearisation=pw_ref.linearisation,
                 backend=panel_backend,
+                gpu_device=gpu_device,
             )
             used_backends.update(bk)
             tables[lb] = _speed_tables_from_waves(rf_arr, rw_panel, u_arr, lb)
@@ -993,6 +1052,7 @@ def evaluate_tier0_tier1(
     mesh_resolution: tuple[int, int] = (441, 129),
     fast_tier0: bool = False,
     panel_backend: str = "auto",
+    gpu_device: int | None = None,
 ) -> CandidateMetrics:
     """Evaluate a candidate Hull using kayakgen (Tier 0) and SculptedKayakSurface (Tier 1)."""
     metrics, state = prepare_tier0_tier1_cpu(
@@ -1004,8 +1064,188 @@ def evaluate_tier0_tier1(
         fast_tier0=fast_tier0,
         defer_panel_wave=True,
         panel_backend=panel_backend,
+        gpu_device=gpu_device,
     )
     if state is None:
         return metrics
     V, F, rf_by_load = state
-    return complete_deferred_panel_wave(metrics, V, F, rf_by_load, baseline, panel_backend=panel_backend)
+    return complete_deferred_panel_wave(
+        metrics,
+        V,
+        F,
+        rf_by_load,
+        baseline,
+        panel_backend=panel_backend,
+        gpu_device=gpu_device,
+    )
+
+
+def check_fast_waterline_hollow(hull: Hull) -> tuple[bool, dict[str, Any]]:
+    """Cheap ~1 ms check of ``waterline_hollow_max_deg`` matching ``evaluate_form_metrics``."""
+    from kayakgen.eval.form_metrics import (
+        DEFAULT_CLASS_RATIO_DRAFT_M,
+        DEFAULT_KNUCKLE_SPAN_XI,
+        _STATIONS,
+        _waterline_hollow,
+    )
+    from rsi.gates import WATERLINE_HOLLOW_MAX_DEG
+
+    geom = hull.to_geometry()
+    half_length = float(hull.length_m) / 2.0
+    xs = np.linspace(-half_length, half_length, _STATIONS)
+    fine_outline = getattr(geom, "half_section_outline", None)
+    hull_rings = [np.asarray(geom.section(float(x), "hull"), dtype=float) for x in xs]
+    keel_min_z = float(min(ring[:, 1].min() if ring.shape[0] else 0.0 for ring in hull_rings))
+    wl_rings: list[list[np.ndarray]] = []
+    span_lim = float(DEFAULT_KNUCKLE_SPAN_XI) * half_length
+    for x, h in zip(xs, hull_rings):
+        if abs(float(x)) > span_lim:
+            d = np.asarray(geom.section(float(x), "deck"), dtype=float)
+            wl_rings.append([h, d])
+        elif callable(fine_outline):
+            lower, above_joint = fine_outline(float(x))
+            wl_rings.append([np.asarray(lower, dtype=float), np.asarray(above_joint, dtype=float)])
+        else:
+            d = np.asarray(geom.section(float(x), "deck"), dtype=float)
+            if h.shape[0] >= 3 and d.shape[0] >= 3:
+                wl_rings.append([h[h.shape[0] // 2 :], d[d.shape[0] // 2 :][::-1]])
+            else:
+                wl_rings.append([h, d])
+    wl_deg, wl_x = _waterline_hollow(
+        xs,
+        wl_rings,
+        keel_min_z,
+        float(DEFAULT_CLASS_RATIO_DRAFT_M),
+        float(DEFAULT_KNUCKLE_SPAN_XI),
+    )
+    ok = bool(math.isfinite(wl_deg) and wl_deg < WATERLINE_HOLLOW_MAX_DEG)
+    return ok, {"waterline_hollow_max_deg": float(wl_deg), "waterline_hollow_x_m": float(wl_x)}
+
+
+def check_geometric_proposal_gates(
+    hull: Hull,
+    baseline: BaselineReference,
+    *,
+    mesh_resolution: tuple[int, int] = (441, 129),
+) -> tuple[bool, tuple[str, ...], dict[str, Any]]:
+    """Pre-evaluation geometric & upright-225 lb gate screen (no GZ heel or panel wave solves)."""
+    from rsi.gates import (
+        CATCH_WIDTH_TOL_MM,
+        L4_MIN_M,
+        L_OA_MAX_M,
+        LCB_225_TOL_MM,
+        USCA_4IN_MIN_PCT,
+        Z_MIN_ABS_TOL_M,
+    )
+
+    wl_ok, wl_info = check_fast_waterline_hollow(hull)
+    if not wl_ok:
+        return False, ("kayakgen_waterline_hollow",), wl_info
+
+    failures: list[str] = []
+    if hull.distribution_v2 is None or hull.distribution_v2.surface_fairing is None:
+        failures.append("has_surface_fairing")
+
+    _ensure_cad_on_path()
+    from build_specs_and_ga import _station_beams_ge_10cm
+    from check_fairing_controls import catch_widths as controls_catch_widths
+    from deck_geometry import SculptedKayakSurface
+    from hydro import float_at
+    from inspect_fairness import cut_line, section_curve, turns
+
+    with tempfile.TemporaryDirectory(prefix="k109_prop_") as tmp_str:
+        h_path = Path(tmp_str) / "candidate.hull.json"
+        h_path.write_text(hull.model_dump_json(), encoding="utf-8")
+        try:
+            surf = SculptedKayakSurface(
+                h_path, n_stations=mesh_resolution[0], n_hull_half=mesh_resolution[1]
+            )
+            hull_shell = surf.build_hull_shell()
+            deck_shell = surf.build_deck_shell(cut_openings=False)
+            closed = trimesh.util.concatenate((hull_shell, deck_shell))
+            closed.merge_vertices(merge_tex=True, merge_norm=True)
+        except Exception as exc:  # noqa: BLE001
+            return False, ("shell_build_failed",), {"error": str(exc), **wl_info}
+
+    if not (bool(closed.is_watertight) and bool(closed.is_volume) and len(closed.faces) > 0):
+        return False, ("shell_valid",), {**wl_info}
+
+    V = np.asarray(closed.vertices, dtype=float)
+    F = np.asarray(closed.faces, dtype=int)
+    z_min_m = float(closed.bounds[0, 2])
+    l_oa_m = float(np.ptp(V[:, 0]))
+    if abs(z_min_m) > Z_MIN_ABS_TOL_M:
+        failures.append("z_min_m")
+    if l_oa_m > L_OA_MAX_M:
+        failures.append("l_oa_m_max")
+
+    r4 = trimesh.intersections.mesh_plane(
+        closed, [0.0, 0.0, 1.0], [0.0, 0.0, z_min_m + 0.1016]
+    ).reshape(-1, 3)
+    if len(r4) < 4:
+        failures.append("waterline_4in_valid")
+    else:
+        l4_m = float(np.ptp(r4[:, 0]))
+        b4_m = float(np.ptp(r4[:, 1]))
+        if not (math.isfinite(l4_m) and math.isfinite(b4_m) and b4_m > 1e-6):
+            failures.append("waterline_4in_valid")
+        else:
+            if l4_m < L4_MIN_M:
+                failures.append("l4_m")
+            if round(100.0 * b4_m / l_oa_m, 2) < USCA_4IN_MIN_PCT:
+                failures.append("usca_4in_pct")
+
+    try:
+        fwd_wl, entry_turn, b75_peak, groove_mm, k_min, dk_max = _evaluate_mesh_fairness(
+            closed, surf.L, z_min_m, cut_line, turns, section_curve
+        )
+        fair = baseline.fairness
+        if not (math.isfinite(fwd_wl) and fwd_wl < fair.fwd_wl_turn_max_deg):
+            failures.append("fwd_wl_turn_deg")
+        if not (math.isfinite(entry_turn) and entry_turn < fair.entry_zone_turn_max_deg):
+            failures.append("entry_zone_turn_deg")
+        if not (math.isfinite(b75_peak) and b75_peak < fair.buttock_0075_peak_max_deg):
+            failures.append("buttock_0075_peak_deg")
+        if not (math.isfinite(groove_mm) and groove_mm < fair.forebody_keel_groove_max_mm):
+            failures.append("forebody_keel_groove_mm")
+        if not (math.isfinite(k_min) and k_min > fair.forebody_k_min_per_m):
+            failures.append("forebody_k_min")
+        if not (math.isfinite(dk_max) and dk_max < fair.forebody_dk_ds_max_per_m2):
+            failures.append("forebody_dk_ds_max")
+    except Exception:  # noqa: BLE001
+        failures.append("mesh_fairness_failed")
+
+    try:
+        mass_225_kg = 225.0 * LB_TO_KG
+        r_up = float_at(
+            V, F, mass_225_kg, RHO_SEAWATER, np.array([0.0, 0.0, z_min_m + KG_M]), free_trim=False
+        )
+        lcg = float(r_up["B"][0])
+        upright_height = float(r_up["h"])
+        base_225 = baseline.loads.get(225)
+        if base_225 is not None and abs(lcg - base_225.lcg_m) * 1000.0 > LCB_225_TOL_MM:
+            failures.append("lcb_225_mm")
+        floors = getattr(baseline, "floors", None)
+        fixed_lcg = (
+            float(floors.lcg_225_m)
+            if floors is not None
+            else (float(base_225.lcg_m) if base_225 is not None else lcg)
+        )
+        seat_lcg = float(base_225.lcg_m) if base_225 is not None else fixed_lcg
+        grid_b = _station_beams_ge_10cm(
+            V, F, seat_lcg, upright_height, -1, TRANSITION_OFFSETS_M
+        )
+        vals = [grid_b[f"{o:+.1f}"] for o in TRANSITION_OFFSETS_M]
+        t_db = [round(vals[i + 1] - vals[i], 1) for i in range(len(vals) - 1)]
+        if min(t_db) <= 0.0:
+            failures.append("transition_monotonic")
+        base_catch = tuple((floors.catch_widths_mm if floors is not None else baseline.catch_widths_mm) or ())
+        if base_catch:
+            cand_catch = [float(x) for x in controls_catch_widths(closed, fixed_lcg, upright_height)]
+            if max(c - float(b) for c, b in zip(cand_catch, base_catch)) > CATCH_WIDTH_TOL_MM:
+                failures.append("catch_width_mm")
+    except Exception:  # noqa: BLE001
+        failures.append("float_225_failed")
+
+    unique_failures = tuple(dict.fromkeys(failures))
+    return len(unique_failures) == 0, unique_failures, {**wl_info, "z_min_m": z_min_m, "l_oa_m": l_oa_m}

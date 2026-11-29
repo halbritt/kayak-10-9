@@ -67,7 +67,8 @@ def _crown_drop_10cm_mm(hull: Hull, x: float = -1.0) -> float:
 
 def full_eval_3load(label: str, V: np.ndarray, F: np.ndarray, bowsign: int, hull: Hull) -> dict:
     tm = trimesh.Trimesh(V, F, process=False)
-    r4 = trimesh.intersections.mesh_plane(tm, [0, 0, 1], [0, 0, 0.1016]).reshape(-1, 3)
+    z0 = float(V[:, 2].min())
+    r4 = trimesh.intersections.mesh_plane(tm, [0, 0, 1], [0, 0, z0 + 0.1016]).reshape(-1, 3)
     l4, b4 = float(np.ptp(r4[:, 0])), float(np.ptp(r4[:, 1]))
     loa = float(np.ptp(V[:, 0]))
     fm = evaluate_form_metrics(hull, catch_zone_forward_m=(0.8, 1.2), foot_box_width_m=0.28, foot_box_height_m=0.25)
@@ -303,7 +304,8 @@ def main() -> None:
 
     V_out, F_out = np.asarray(outer_closed.vertices), np.asarray(outer_closed.faces)
     ev3 = full_eval_3load("fsk-d10-finished", V_out, F_out, -1, surf.hull)
-    r4 = trimesh.intersections.mesh_plane(outer_closed, [0, 0, 1], [0, 0, 0.1016]).reshape(-1, 3)
+    z0_out = float(V_out[:, 2].min())
+    r4 = trimesh.intersections.mesh_plane(outer_closed, [0, 0, 1], [0, 0, z0_out + 0.1016]).reshape(-1, 3)
     vols = compute_compartment_volumes_liters(outer_closed)
     specs = {
         "model": "sporty-tourer-fsk-d10-finished",
