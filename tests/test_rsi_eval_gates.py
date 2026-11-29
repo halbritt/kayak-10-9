@@ -46,7 +46,10 @@ def test_tier0_tier1_baseline_exact_match(baseline_eval: tuple) -> None:
 
     assert metrics.kn_225 == ref.kn_225
     assert metrics.kn_225_exact == pytest.approx(ref.kn_225_exact, abs=5e-5)
-    assert metrics.michell_kn_225 == {40: 4.50, 60: 5.08, 90: 5.66, 120: 6.16}
+    # Michell stays as published in data/kayak-10-9-specs.json (the table pinned in
+    # tests/test_rsi_baseline.py), whichever hull is the active baseline.
+    published_michell = load_baseline_reference(with_panel_wave_reference=False).kn_225
+    assert metrics.michell_kn_225 == published_michell
     assert metrics.transition_dB_per_20cm is not None
     assert metrics.transition_dB_per_20cm == ref.transition_dB_per_20cm
     assert metrics.catch_widths_mm is not None and len(metrics.catch_widths_mm) == 6
@@ -163,8 +166,8 @@ def test_tier2_capytaine_quick_smoke_on_baseline(baseline_eval: tuple) -> None:
     seak = evaluate_tier2_seakeeping(ref.hull, work_dir, ref, quick=True, n_jobs=1)
 
     assert seak.valid is True, seak.error
-    assert seak.roll_period_s is not None and abs(seak.roll_period_s - 2.07) <= 0.05
-    assert seak.gm_t_cm is not None and abs(seak.gm_t_cm - 4.09) <= 0.05
+    assert seak.roll_period_s is not None and abs(seak.roll_period_s - ref.capytaine.roll_period_s) <= 0.05
+    assert seak.gm_t_cm is not None and abs(seak.gm_t_cm - ref.capytaine.gm_t_cm) <= 0.05
     assert Path(seak.output_json_path).is_file()
     assert len(seak.rows) > 0
 
@@ -221,6 +224,10 @@ def test_openfoam_staging_dry_run_and_synthetic_parse(monkeypatch: pytest.Monkey
     assert r_dry.passed is False
     assert any(v.gate == "cfd_dry_run" for v in r_dry.violations)
 
+    # The parsed 20.2 N above only checks the parser. For the gate, both speeds are placed 0.1 N
+    # below the active baseline's published drag: 20.2 N was below v0.2.4's 20.523 N at 5.5 kn and
+    # is 0.267 N above v0.2.5's 19.933 N, outside the 0.25 N tolerance.
+    parsed_55 = {**parsed, "drag_total_N": ref.openfoam.speed_5_5kn.drag_total_N - 0.1}
     parsed_62 = {
         **parsed,
         "speed_kn": 6.2,
@@ -235,7 +242,7 @@ def test_openfoam_staging_dry_run_and_synthetic_parse(monkeypatch: pytest.Monkey
         bashrc_exists=True,
         staging_dir=str(work_dir),
         posed=cfd_dry.posed,
-        speeds={"5.5kn": parsed, "6.2kn": parsed_62},
+        speeds={"5.5kn": parsed_55, "6.2kn": parsed_62},
     )
     assert evaluate_gates(metrics_dummy, ref, cfd=cfd_ok).passed is True
 
@@ -591,8 +598,12 @@ def test_baseline_tolerated_gate_margins_nonnegative_and_foot_clearances_match_s
     ref, metrics = baseline_eval
     assert metrics.foot_clear_height_m is not None
     assert metrics.foot_clear_width_m is not None
-    assert abs(metrics.foot_clear_height_m * 100.0 - 26.08) < 0.05
-    assert abs(metrics.foot_clear_width_m * 100.0 - 29.68) < 0.05
+    # The published values of the active baseline (v0.2.5: 25.87 and 29.34 cm; v0.2.4: 26.08 and
+    # 29.68 cm), read from the specs so a promotion does not leave another hull's numbers here.
+    specs = json.loads((Path(__file__).resolve().parents[1] / "data" / "kayak-10-9-specs.json").read_text())
+    hydro = specs["hydro_3load"]
+    assert abs(metrics.foot_clear_height_m * 100.0 - hydro["foot_clear_height_cm"]) < 0.05
+    assert abs(metrics.foot_clear_width_m * 100.0 - hydro["foot_clear_width_at_25cm"]) < 0.05
 
     rep = evaluate_gates(metrics, ref)
     assert rep.passed is True, rep.violations
@@ -804,10 +815,21 @@ def test_buttock_reading_does_not_jump_when_the_cut_grows_by_one_sample(baseline
     from rsi.evaluator import BUTTOCK_0075_WINDOW_AFT_M, _buttock_peak_turn_change
 
     ref, metrics = baseline_eval
-    # v0.2.4 reads within STL float32 quantization (~2e-4 deg) of docs/surface-fairing/fairness.json.
+    # The gate reads every hull over BUTTOCK_0075_WINDOW_AFT_M (0.651 to 5.075 m aft of the bow),
+    # the stretch fixed when v0.2.4 was promoted, and it is not moved for v0.2.5. v0.2.5 reads
+    # 3.1575 deg there (v0.2.4 read 3.3758 deg).
+    # docs/surface-fairing/fairness.json reads each hull from its own cut ends instead. v0.2.5's
+    # cut at this buttock is one 2 mm sample longer at the stern than v0.2.4's (finite from 0.501
+    # to 5.227 m against 0.501 to 5.225 m), so its own-ends stretch is 0.651 to 5.077 m and
+    # fairness.json gives 3.2759 deg. The 0.1184 deg between the two readings is that one sample,
+    # measured 2026-11-29: cad/inspect_fairness.py's cut of the v0.2.5 STL gives 3.2759 deg from
+    # its own ends and 3.1577 deg over the fixed stretch. This is the jump the fixed stretch
+    # exists to keep out of the gate. The 1e-3 deg agreement with the published file is kept,
+    # about that measured offset.
     expected_b75 = ref.fairness.cuts["Buttocks 0.075"].peak_turn_change_deg
-    assert abs(metrics.buttock_0075_peak_deg - 3.3758158853295193) < 1e-9
-    assert abs(metrics.buttock_0075_peak_deg - expected_b75) < 1e-3
+    one_sample_at_stern_deg = 0.1184
+    assert abs(metrics.buttock_0075_peak_deg - 3.1575223132437626) < 1e-9
+    assert abs(expected_b75 - metrics.buttock_0075_peak_deg - one_sample_at_stern_deg) < 1e-3
 
     def own_ends(ang: np.ndarray) -> float:
         it = np.flatnonzero(np.isfinite(ang))

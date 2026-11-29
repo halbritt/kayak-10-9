@@ -36,7 +36,10 @@ def test_panel_wave_reference_and_baseline_self_consistency(tmp_path: Path) -> N
     assert base.wave_model == "panel_dawson_3grid"
     assert base.wave_backend in ("cupy", "numpy")
     assert base.kn_225 == ref.kn_225
-    assert base.michell_kn_225 == {40: 4.50, 60: 5.08, 90: 5.66, 120: 6.16}
+    # Michell stays as published in data/kayak-10-9-specs.json (the table pinned in
+    # tests/test_rsi_baseline.py), whichever hull is the active baseline.
+    published_michell = load_baseline_reference(with_panel_wave_reference=False).kn_225
+    assert base.michell_kn_225 == published_michell
     assert base.kn_225_exact is not None and ref.kn_225_exact is not None
     for pw in (40, 60, 90, 120):
         assert base.kn_225_exact[pw] == pytest.approx(ref.kn_225_exact[pw], abs=5e-5)

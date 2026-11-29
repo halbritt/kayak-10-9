@@ -942,5 +942,241 @@
         "peak_abs_dk_ds_per_m2": 317.4943941946777
       }
     ]
+  },
+  "v0.2.5": {
+    "sha256": "a28ee6a1dc90fb5aa26346b1b93d5d3efc70c980ba8336e1d722da74c0d9c722",
+    "cuts": {
+      "Waterlines 0.04": {
+        "peak_turn_change_deg": 0.7808057125526149,
+        "distance_aft_m": 4.787999999999476,
+        "rms_turn_change_deg": 0.06441826300309542,
+        "max_signed_turn_forward_deg": -0.07191527673832648
+      },
+      "Waterlines 0.05": {
+        "peak_turn_change_deg": 0.6072726732263178,
+        "distance_aft_m": 5.043999999999448,
+        "rms_turn_change_deg": 0.04999407122156557,
+        "max_signed_turn_forward_deg": -0.0026226082623028286
+      },
+      "Waterlines 0.06": {
+        "peak_turn_change_deg": 0.8467951568680769,
+        "distance_aft_m": 5.1859999999994315,
+        "rms_turn_change_deg": 0.04804971702799056,
+        "max_signed_turn_forward_deg": -0.01336513269597707
+      },
+      "Waterlines 0.07": {
+        "peak_turn_change_deg": 1.510262746763188,
+        "distance_aft_m": 5.225999999999427,
+        "rms_turn_change_deg": 0.13787615056266797,
+        "max_signed_turn_forward_deg": -0.029663015252031796
+      },
+      "Waterlines 0.08": {
+        "peak_turn_change_deg": 0.945344812795595,
+        "distance_aft_m": 5.219999999999429,
+        "rms_turn_change_deg": 0.1116387822007169,
+        "max_signed_turn_forward_deg": -0.04572157567547051
+      },
+      "Waterlines 0.09": {
+        "peak_turn_change_deg": 1.2134554216900926,
+        "distance_aft_m": 5.29999999999942,
+        "rms_turn_change_deg": 0.1464723890350265,
+        "max_signed_turn_forward_deg": -0.06273365462251813
+      },
+      "Waterlines 0.1016": {
+        "peak_turn_change_deg": 1.1870035299707296,
+        "distance_aft_m": 5.333999999999415,
+        "rms_turn_change_deg": 0.14187836990060343,
+        "max_signed_turn_forward_deg": -0.07837063802251741
+      },
+      "Waterlines 0.13": {
+        "peak_turn_change_deg": 0.3874891911664082,
+        "distance_aft_m": 5.29999999999942,
+        "rms_turn_change_deg": 0.06802328441217075,
+        "max_signed_turn_forward_deg": -0.10927329837656945
+      },
+      "Waterlines 0.16": {
+        "peak_turn_change_deg": 0.2916380126816067,
+        "distance_aft_m": 0.23599999999997676,
+        "rms_turn_change_deg": 0.04422448089194729,
+        "max_signed_turn_forward_deg": -0.12042940159068294
+      },
+      "Buttocks 0.025": {
+        "peak_turn_change_deg": 6.937224985850899,
+        "distance_aft_m": 5.269999999999422,
+        "rms_turn_change_deg": 0.6351561392048363,
+        "max_signed_turn_forward_deg": -0.05670336720284981
+      },
+      "Buttocks 0.075": {
+        "peak_turn_change_deg": 3.2759355728433217,
+        "distance_aft_m": 5.101999999999441,
+        "rms_turn_change_deg": 0.3113061064062264,
+        "max_signed_turn_forward_deg": -0.21050849165832877
+      },
+      "Buttocks 0.125": {
+        "peak_turn_change_deg": 1.9473813206864805,
+        "distance_aft_m": 4.9039999999994635,
+        "rms_turn_change_deg": 0.21266035201812983,
+        "max_signed_turn_forward_deg": -3.8015025671469913
+      },
+      "Buttocks 0.175": {
+        "peak_turn_change_deg": 1.2981576694470722,
+        "distance_aft_m": 4.6679999999994894,
+        "rms_turn_change_deg": 0.17420312923341758,
+        "max_signed_turn_forward_deg": null
+      },
+      "Buttocks 0.225": {
+        "peak_turn_change_deg": 0.7189728161954267,
+        "distance_aft_m": 2.211999999999759,
+        "rms_turn_change_deg": 0.13546676457405835,
+        "max_signed_turn_forward_deg": null
+      },
+      "Diagonals 0.075": {
+        "peak_turn_change_deg": 2.0856009960497417,
+        "distance_aft_m": 5.223999999999428,
+        "rms_turn_change_deg": 0.19622826174408586,
+        "max_signed_turn_forward_deg": -0.05181631909583319
+      },
+      "Diagonals 0.125": {
+        "peak_turn_change_deg": 1.1270132491937128,
+        "distance_aft_m": 5.219999999999429,
+        "rms_turn_change_deg": 0.15275301075512607,
+        "max_signed_turn_forward_deg": -0.11201295162247635
+      },
+      "Diagonals 0.175": {
+        "peak_turn_change_deg": 0.7762409570771889,
+        "distance_aft_m": 5.219999999999429,
+        "rms_turn_change_deg": 0.10184620961635857,
+        "max_signed_turn_forward_deg": -0.18975124747498162
+      },
+      "Diagonals 0.225": {
+        "peak_turn_change_deg": 0.5172082504068984,
+        "distance_aft_m": 0.18399999999998248,
+        "rms_turn_change_deg": 0.08814172797887401,
+        "max_signed_turn_forward_deg": -0.3230281765864294
+      },
+      "Diagonals 0.275": {
+        "peak_turn_change_deg": 2.0472744872681434,
+        "distance_aft_m": 5.123999999999439,
+        "rms_turn_change_deg": 0.18773171917410092,
+        "max_signed_turn_forward_deg": -0.22424173019383983
+      }
+    },
+    "sections": [
+      {
+        "fraction": 0.06,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 250.53029135714294
+      },
+      {
+        "fraction": 0.10888888888888888,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 174.0734774580539
+      },
+      {
+        "fraction": 0.11608775137111518,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 164.47025219219222
+      },
+      {
+        "fraction": 0.15777777777777777,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 122.1337522203208
+      },
+      {
+        "fraction": 0.1983546617915905,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 107.10190347606695
+      },
+      {
+        "fraction": 0.20666666666666667,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 103.68546010181191
+      },
+      {
+        "fraction": 0.25319926873857407,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 93.38472419352979
+      },
+      {
+        "fraction": 0.25555555555555554,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 93.58492057092309
+      },
+      {
+        "fraction": 0.3044444444444444,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 98.01590743693221
+      },
+      {
+        "fraction": 0.3263254113345521,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 97.66483606550685
+      },
+      {
+        "fraction": 0.35333333333333333,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 96.37634365165638
+      },
+      {
+        "fraction": 0.4022222222222222,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 104.14876700684161
+      },
+      {
+        "fraction": 0.4511111111111111,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 99.85154685031215
+      },
+      {
+        "fraction": 0.49999999999999994,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 90.15104576362408
+      },
+      {
+        "fraction": 0.5488888888888888,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 64.92788367116124
+      },
+      {
+        "fraction": 0.5977777777777777,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 62.55344215451834
+      },
+      {
+        "fraction": 0.6466666666666667,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 55.821095027767655
+      },
+      {
+        "fraction": 0.6955555555555555,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 43.3638003186649
+      },
+      {
+        "fraction": 0.7444444444444445,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 50.30794558638609
+      },
+      {
+        "fraction": 0.7933333333333332,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 79.9390113796687
+      },
+      {
+        "fraction": 0.8422222222222222,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 131.4577094976957
+      },
+      {
+        "fraction": 0.891111111111111,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 222.4479097547199
+      },
+      {
+        "fraction": 0.94,
+        "keel_groove_mm": 0.0,
+        "peak_abs_dk_ds_per_m2": 407.2665896091799
+      }
+    ]
   }
 }

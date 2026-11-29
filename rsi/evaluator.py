@@ -59,7 +59,10 @@ FOREBODY_STATIONS_M = (-2.10, -1.65, -1.35, -0.95)
 # Stretch of the 0.075 m buttock over which its turn change is judged, in metres aft of the bow. It is
 # v0.2.4's own interior (finite cut 0.501 to 5.225 m; cad/inspect_fairness.py allows 100 mm inside
 # finite 50 mm turns: 0.651 to 5.075 m; previously v0.2.3's 0.639 to 5.069 m). Every candidate is read
-# over this same stretch.
+# over this same stretch. It was not moved when v0.2.5 was promoted: that hull's cut is one 2 mm
+# sample longer at the stern (0.501 to 5.227 m), it reads 3.1575 deg over this stretch and 3.2759 deg
+# from its own ends (docs/surface-fairing/fairness.json), and moving the stretch would raise every
+# candidate's reading by about that 0.118 deg, which is a change of the gate.
 BUTTOCK_0075_WINDOW_AFT_M = (0.651, 5.075)
 BUTTOCK_0075_STEP_M = 0.002
 BUTTOCK_0075_SPAN_SAMPLES = 25  # turn change over 50 mm

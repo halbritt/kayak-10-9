@@ -173,6 +173,15 @@ def test_speed_gate_compares_unrounded_against_unrounded() -> None:
     ref = load_baseline_reference()
     uncal_ref = load_baseline_reference(with_panel_wave_reference=False)
     assert ref.kn_225_exact is not None and uncal_ref.kn_225_exact is not None
+    # The case below needs a 40 W speed whose two-decimal rounding survives a 0.0056 kn loss.
+    # v0.2.4's Michell 4.5011 kn did by chance; v0.2.5's 4.5169 kn does not (4.5113 rounds to
+    # 4.51). Put the uncalibrated reference 0.004 kn above a rounded value, so the case does not
+    # depend on where the active baseline's table falls inside its rounding interval.
+    placed = dict(uncal_ref.kn_225_exact)
+    placed[40] = round(placed[40], 2) + 0.004
+    uncal_ref = replace(
+        uncal_ref, kn_225_exact=placed, kn_225={k: round(v, 2) for k, v in placed.items()}
+    )
 
     def with_speed(p_w: int, delta: float, base_ref: BaselineReference = ref) -> CandidateMetrics:
         base_ex = base_ref.kn_225_exact or base_ref.kn_225
@@ -667,7 +676,8 @@ def test_v023_stability_and_catch_floors_stay_frozen_across_spec_regeneration() 
     work = Path.home() / ".cache" / "kayak-10-9" / "test-work" / "v023_frozen_floors"
     real_base = evaluate_tier0_tier1(ref.hull, work, ref, skip_resistance=True)
     assert real_base.valid and real_base.catch_widths_mm is not None and real_base.loads is not None
-    # Active v0.2.4 uses ~1.786 mm of the frozen v0.2.3 + 2 mm catch budget at +1.2 m (NOT full 2.0 mm).
+    # Active v0.2.5 uses 1.853 mm of the frozen v0.2.3 + 2 mm catch budget at +1.0 m (v0.2.4 used
+    # 1.786 mm at +1.2 m), not the full 2.0 mm.
     base_rep = evaluate_gates(real_base, ref)
     assert base_rep.passed is True, base_rep.violations
     assert base_rep.margins["catch_width_mm"] < 0.30

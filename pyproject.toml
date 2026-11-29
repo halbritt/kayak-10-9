@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kayak-10-9"
-version = "0.2.4"
+version = "0.2.5"
 description = "Kayak 10.9 naval architecture, CAD/tooling, and recursive self-improvement environment"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

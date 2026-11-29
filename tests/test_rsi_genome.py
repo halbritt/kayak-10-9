@@ -46,19 +46,48 @@ def test_design_space_bounds_clamping() -> None:
 
 
 def test_single_parameter_bounds_validity_and_recovery() -> None:
+    """Each bound either builds and round-trips, or is refused by kayak-gen's sheer-plan rule.
+
+    The sheer plan must stay within 1.5 times the waterline half-breadth, a joint rule on the
+    waterline and sheer parameters that the box of single-parameter bounds cannot express. From
+    v0.2.4 (ratio 1.423 at xi = 0.9) every bound was valid; from v0.2.5 (1.475) five are refused
+    (wl_a0 and wl_a1 lower, sheer_max_hb_m, sheer_max_xi and sheer_aft_exp upper). The search
+    rejects such proposals, so a refused bound is accepted here only with that rule's message and
+    only for a waterline or topsides parameter, and the round trip is then checked at the last
+    buildable value toward the bound.
+    """
     ref = load_baseline_reference()
     space = DesignSpace.default()
     base_vec = space.baseline_vector()
 
+    def build(idx: int, value: float):
+        vec = list(base_vec)
+        vec[idx] = value
+        return vector_to_hull(vec, ref.hull, space)
+
     for idx, spec in enumerate(space.params):
         for bound in (spec.lower, spec.upper):
-            vec = list(base_vec)
-            vec[idx] = bound
-            candidate = vector_to_hull(vec, ref.hull, space)
+            value = bound
+            try:
+                candidate = build(idx, value)
+            except ValidationError as exc:
+                assert "sheer_plan must stay within" in str(exc), (spec.name, bound)
+                assert spec.group in ("waterline", "topsides"), (spec.name, bound)
+                ok, bad = base_vec[idx], bound
+                for _ in range(40):
+                    mid = 0.5 * (ok + bad)
+                    try:
+                        build(idx, mid)
+                        ok = mid
+                    except ValidationError:
+                        bad = mid
+                assert ok != base_vec[idx], (spec.name, bound)
+                value = ok
+                candidate = build(idx, value)
             assert candidate.bow_rake == 1.0
             assert candidate.stern_rake == 1.0
             recovered = hull_to_vector(candidate, space)
-            assert abs(recovered[idx] - bound) < 1e-12
+            assert abs(recovered[idx] - value) < 1e-12
 
 
 def test_vector_to_hull_rejects_invalid_inputs() -> None:

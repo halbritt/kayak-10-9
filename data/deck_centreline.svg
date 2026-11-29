@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="no"?>
 <!--   kayakgen build-export artifact (RFC 0051) -->
 <!--   kayakgen_version: 0.1.0 -->
-<!--   hull_sha256: 8382f49120d695c4c1e0e83af5e0b07c6eacd4e37b08aacaf5f74ab153ba07f3 -->
+<!--   hull_sha256: 59dfbbb21a97b8c514c09eb39114122320c5051e8649d987ccd75117cc78b8e3 -->
 <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="5570.000mm" height="259.000mm" viewBox="0 0 5570.000 259.000">
   <title>deck_centreline</title>
   <g stroke="#cccccc" stroke-width="0.2" fill="none">

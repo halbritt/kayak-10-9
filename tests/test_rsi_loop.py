@@ -11,6 +11,7 @@ import tempfile
 
 from kayakgen.model.hull import Hull
 import numpy as np
+from pydantic import ValidationError
 import pytest
 
 from rsi.baseline import load_baseline_reference
@@ -166,9 +167,23 @@ def test_validation_error_and_duplicate_hash_handling() -> None:
     idx = space.index_by_name()
 
     # Start from a near-boundary sheer_max_hb_m so some proposals trigger ValidationError
+    # The edge is kayak-gen's sheer-plan rule (1.5 times the waterline half-breadth). Where it
+    # lies depends on the baseline (above 0.2915 from v0.2.4, near 0.2899 from v0.2.5), so the
+    # seed is found, not typed in: the largest buildable value up to 0.2915.
     bad_seed_vec = space.baseline_vector()
-    bad_seed_vec[idx["sheer_max_hb_m"]] = 0.2915
-    bad_seed_hull = vector_to_hull(bad_seed_vec, ref.hull, space)
+    ok, bad = bad_seed_vec[idx["sheer_max_hb_m"]], 0.2915
+    bad_seed_hull = None
+    for value in [bad] + [0.0] * 30:
+        trial = list(bad_seed_vec)
+        trial[idx["sheer_max_hb_m"]] = value or 0.5 * (ok + bad)
+        try:
+            bad_seed_hull = vector_to_hull(trial, ref.hull, space)
+            ok = trial[idx["sheer_max_hb_m"]]
+            if value:
+                break
+        except ValidationError:
+            bad = trial[idx["sheer_max_hb_m"]]
+    assert bad_seed_hull is not None
     seed_path = work / "near_edge_seed.hull.json"
     seed_path.write_text(bad_seed_hull.model_dump_json(indent=2) + "\n")
 
