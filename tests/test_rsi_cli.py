@@ -356,6 +356,20 @@ def test_cli_compare_and_promote_gating() -> None:
         ["promote", "--candidate", "hull/kayak-10-9.hull.json", "--dry-run", "--refresh-references"],
     )
     assert res_refresh.exit_code == 2 and "requires --apply" in res_refresh.output
+    # the skip belongs to --apply, and a verification file that is named must exist
+    res_skip = RUNNER.invoke(
+        app, ["promote", "--candidate", "hull/kayak-10-9.hull.json", "--dry-run", "--skip-unseen-grid-check"]
+    )
+    assert res_skip.exit_code == 2 and "--skip-unseen-grid-check requires --apply" in res_skip.output
+    res_verif = RUNNER.invoke(
+        app,
+        ["promote", "--candidate", "hull/kayak-10-9.hull.json", "--dry-run", "--finalist-verification", str(work / "none.json")],
+    )
+    assert res_verif.exit_code == 2 and "--finalist-verification file not found" in res_verif.output
+    # a dry run states where the unseen-grid drag check stands, in the JSON and in the text
+    dry_data = json.loads(prom_dry_out.read_text())
+    assert dry_data["unseen_grid_check"]["status"] == "missing" and dry_data["unseen_grid_check_skipped"] is False
+    assert "unseen-grid drag check: MISSING" in res_dry.output
     assert Path("hull/kayak-10-9.hull.json").read_bytes() == base_bytes
 
     # Failing hull should exit non-zero on promote --dry-run

@@ -658,9 +658,16 @@ class PromotionReport:
     follow_up: list[dict[str, Any]] = field(default_factory=list)
     # After --apply --refresh-references: one entry per reference builder that was run.
     reference_refresh: list[dict[str, Any]] = field(default_factory=list)
+    # Whether verify-finalists showed this hull faster than the current baseline on panel grids
+    # the search never used (unseen_grid_check). --apply needs it, or an explicit, recorded skip.
+    unseen_grid_check: dict[str, Any] = field(default_factory=dict)
 
     def follow_up_lines(self) -> list[str]:
         return follow_up_lines(self.follow_up, self.reference_refresh)
+
+    def unseen_grid_line(self) -> str:
+        chk = self.unseen_grid_check
+        return f"unseen-grid drag check: {str(chk.get('status', 'unknown')).upper()}: {chk.get('detail', '')}"
 
     def to_dict(self) -> dict[str, Any]:
         comp_dict = self.comparison.to_dict()
@@ -677,6 +684,8 @@ class PromotionReport:
             "preview_diff": self.preview_diff,
             "follow_up": self.follow_up,
             "reference_refresh": self.reference_refresh,
+            "unseen_grid_check": self.unseen_grid_check,
+            "unseen_grid_check_skipped": bool(self.unseen_grid_check.get("skipped")),
             "comparison": comp_dict,
             "gates": comp_dict["gates"],
             "deltas": comp_dict["deltas"],
@@ -1118,6 +1127,120 @@ def _detect_probe_provenance(candidate_path: Path, work_dir: Path, design_hash: 
     return None
 
 
+UNSEEN_GRID_HOW = (
+    "run `kayak109-rsi verify-finalists` for this hull against the current repository baseline and "
+    "pass its finalist_verification.json with --finalist-verification, or pass "
+    "--skip-unseen-grid-check to apply without the check (recorded in the summary)"
+)
+
+
+def unseen_grid_check(
+    verification_path: Path | None,
+    candidate_design_hash: str,
+    baseline_design_hash: str,
+    *,
+    skip: bool = False,
+) -> dict[str, Any]:
+    """Whether a verify-finalists result shows this hull cleared the unseen-grid drag bar.
+
+    ``verification_path`` is a ``finalist_verification.json`` or ``panel_finalist_ranking.json``
+    written by ``kayak109-rsi verify-finalists``. ``ok`` is True only when that file was made
+    against ``baseline_design_hash`` (the hull now in the repository), under the bar this code
+    defines, and lists ``candidate_design_hash`` as clearing it in the level and the running pose
+    on every bar family. ``skip`` never turns ``ok`` True: it is recorded as ``skipped`` and
+    ``may_apply`` says whether --apply may go ahead.
+    """
+    from rsi import finalists as fin
+
+    out: dict[str, Any] = {
+        "required_for_apply": True,
+        "verification_path": str(verification_path) if verification_path is not None else None,
+        "candidate_design_hash": candidate_design_hash,
+        "repository_baseline_design_hash": baseline_design_hash,
+        "verification_baseline_design_hash": None,
+        "candidate_id": None,
+        "worst_dnet_at_gain_speed_N": None,
+        "drag_bar_N": fin.DRAG_BAR_N,
+        "ok": False,
+        "skipped": bool(skip),
+        "status": "missing",
+        "detail": "",
+    }
+
+    def done(status: str, detail: str, ok: bool = False) -> dict[str, Any]:
+        out["ok"] = ok
+        out["may_apply"] = bool(ok or skip)
+        if skip and not ok:
+            out["status"] = "skipped"
+            out["detail"] = (
+                "--skip-unseen-grid-check: the hull is not shown to be faster on panel grids the search "
+                f"never used. State without the skip: {status}: {detail}"
+            )
+            out["status_without_skip"] = status
+        else:
+            out["status"] = status
+            out["detail"] = detail
+        return out
+
+    if verification_path is None:
+        return done("missing", f"no verify-finalists result was given; --apply refuses. To proceed: {UNSEEN_GRID_HOW}")
+    path = Path(verification_path)
+    try:
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+        entries = data.get("finalists") if isinstance(data.get("finalists"), list) else data.get("hulls")
+        if not isinstance(entries, list):
+            raise ValueError("neither a 'finalists' nor a 'hulls' list")
+        base = data.get("baseline") or {}
+        bar = data.get("bar") or {}
+    except (OSError, ValueError, AttributeError) as exc:
+        return done("unreadable", f"{path} is not a verify-finalists result: {exc}")
+
+    out["verification_baseline_design_hash"] = base.get("design_hash")
+    if base.get("design_hash") != baseline_design_hash:
+        return done(
+            "baseline_mismatch",
+            f"{path} was measured against baseline {base.get('design_hash')}, but the repository "
+            f"baseline is {baseline_design_hash}; run verify-finalists against the current baseline",
+        )
+    if bar != fin.bar_definition():
+        return done(
+            "bar_mismatch", f"{path} was judged against another bar ({bar}); the bar is {fin.bar_definition()}"
+        )
+    hits = [e for e in entries if isinstance(e, dict) and e.get("design_hash") == candidate_design_hash]
+    if not hits:
+        if not any(isinstance(e, dict) and e.get("design_hash") for e in entries):
+            return done(
+                "candidate_not_found",
+                f"{path} lists no design hashes (written by an earlier version); pass the "
+                "panel_finalist_ranking.json beside it or run verify-finalists again",
+            )
+        return done("candidate_not_found", f"{path} does not list design hash {candidate_design_hash}")
+    entry = hits[0]
+    out["candidate_id"] = entry.get("candidate_id")
+    out["worst_dnet_at_gain_speed_N"] = entry.get("worst_dnet_at_gain_speed_N")
+    by_family = entry.get("clears_by_family")
+    if not isinstance(by_family, dict) or not all(isinstance(by_family.get(f), dict) for f in fin.BAR_FAMILIES):
+        return done("incomplete", f"{path} does not show the result per pose for {entry.get('candidate_id')}")
+    out["clears_by_family"] = {f: by_family[f] for f in fin.BAR_FAMILIES}
+    failed = [
+        f"{fam}: {key}"
+        for fam in fin.BAR_FAMILIES
+        for key in ("gain_level", "gain_running_common", "no_loss_at_5kn", "clears")
+        if by_family[fam].get(key) is not True
+    ]
+    if entry.get("clears_bar") is not True or failed:
+        why = "; ".join(entry.get("bar_failures") or failed) or "clears_bar is not true"
+        return done("not_cleared", f"{entry.get('candidate_id')} did not clear the drag bar in {path}: {why}")
+    return done(
+        "cleared",
+        f"{entry.get('candidate_id')} cleared the {fin.DRAG_BAR_N} N drag bar in both poses against the "
+        f"current baseline in {path}",
+        ok=True,
+    )
+
+
 def promote_candidate(
     candidate_path: Path,
     work_dir: Path,
@@ -1135,12 +1258,20 @@ def promote_candidate(
     cfd: CfdMetrics | None = None,
     refresh_reference_files: bool = False,
     reference_runner: ReferenceRunner | None = None,
+    finalist_verification: Path | None = None,
+    skip_unseen_grid_check: bool = False,
 ) -> PromotionReport:
     """Safely check and optionally apply a verified candidate hull to hull/kayak-10-9.hull.json.
 
     Applying replaces the hull file only. The report's ``follow_up`` lists what else is derived
     from the baseline hull and how to regenerate it; ``refresh_reference_files`` also runs the
     friction and panel-wave reference builders after the hull is in place.
+
+    The Tier 0/1/2 gates do not include the drag check on panel grids the search never used, so
+    applying also needs ``finalist_verification``: a verify-finalists result that shows this
+    design hash cleared the drag bar in both poses against the hull now in the repository (see
+    ``unseen_grid_check``). ``skip_unseen_grid_check`` applies without it and is recorded in the
+    report. A dry run reports the state of the check and refuses nothing.
     """
     if apply and dry_run:
         raise ValueError("Cannot pass both dry_run=True and apply=True")
@@ -1155,6 +1286,9 @@ def promote_candidate(
     work.mkdir(parents=True, exist_ok=True)
     probe_info = _detect_probe_provenance(Path(candidate_path), work, cand_hull.design_hash())
     preview = _build_preview_diff(cand_hull, baseline)
+    grid_check = unseen_grid_check(
+        finalist_verification, cand_hull.design_hash(), baseline.design_hash, skip=skip_unseen_grid_check
+    )
 
     eff_seak = seakeeping
     eff_cfd = cfd
@@ -1216,6 +1350,7 @@ def promote_candidate(
             reason=reason,
             comparison=comp,
             preview_diff=preview,
+            unseen_grid_check=grid_check,
         )
 
     if not comp.passed:
@@ -1238,6 +1373,24 @@ def promote_candidate(
             reason=reason,
             comparison=comp,
             preview_diff=preview,
+            unseen_grid_check=grid_check,
+        )
+
+    if not grid_check["may_apply"]:
+        return PromotionReport(
+            candidate_path=str(candidate_path),
+            target_hull_path=str(target_hull_path),
+            dry_run=False,
+            applied=False,
+            passed=False,
+            promotion_eligible=comp.promotion_eligible,
+            reason=(
+                "All promotion gates passed, but the unseen-grid drag check is not satisfied "
+                f"({grid_check['status']}): {grid_check['detail']}"
+            ),
+            comparison=comp,
+            preview_diff=preview,
+            unseen_grid_check=grid_check,
         )
 
     backup_path = work / "backup.kayak-10-9.hull.json"
@@ -1258,6 +1411,31 @@ def promote_candidate(
 
     refreshed = refresh_references(root, reference_runner) if refresh_reference_files else []
     follow_up = post_promotion_follow_up(root, reloaded)
+    if grid_check["skipped"]:
+        follow_up.insert(
+            0,
+            {
+                "item": "unseen-grid drag check",
+                "paths": [str(target_hull_path)],
+                "status": "skipped",
+                "why": (
+                    "the hull was applied with --skip-unseen-grid-check: nothing shows it is faster than "
+                    "the previous baseline on panel grids the search never used. The previous baseline "
+                    "is the backup file; check the new hull against it"
+                ),
+                "commands": [
+                    f"python -m rsi verify-finalists --baseline-hull {backup_path} "
+                    f"--candidate {target_hull_path} --out-dir {work / 'unseen_grid_check'}"
+                ],
+            },
+        )
+
+    applied_reason = "Candidate verified across Tier 0/1 + full Tier 2 and promoted atomically."
+    applied_reason += (
+        " The unseen-grid drag check was SKIPPED (--skip-unseen-grid-check)."
+        if grid_check["skipped"]
+        else " It cleared the unseen-grid drag bar in both poses against the previous baseline."
+    )
 
     return PromotionReport(
         candidate_path=str(candidate_path),
@@ -1266,13 +1444,14 @@ def promote_candidate(
         applied=True,
         passed=True,
         promotion_eligible=True,
-        reason="Candidate verified across Tier 0/1 + full Tier 2 and promoted atomically.",
+        reason=applied_reason,
         comparison=comp,
         backup_path=str(backup_path),
         verified_design_hash=reloaded.design_hash(),
         preview_diff=preview,
         follow_up=follow_up,
         reference_refresh=refreshed,
+        unseen_grid_check=grid_check,
     )
 
 
@@ -1288,4 +1467,5 @@ __all__ = [
     "post_promotion_follow_up",
     "promote_candidate",
     "refresh_references",
+    "unseen_grid_check",
 ]

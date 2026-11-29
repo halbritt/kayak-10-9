@@ -2,12 +2,18 @@
 
 Two stages, always in this order:
 
-1. Drag on panel grids the search never used (``run_stage1``). Each finalist and the repository's
-   baseline hull are solved on twelve grids in two poses (level, and the baseline's computed
+1. Drag on panel grids the search never used (``run_stage1``). Each finalist and the comparison
+   baseline are solved on twelve grids in two poses (level, and the baseline's computed
    running pose), the Tier 1 friction difference is added, and each finalist gets a verdict
    against ``DRAG_BAR_N``. This stage decides "faster" and reads no seakeeping result.
 2. Seakeeping gates (``run_stage2``), 18 to 40 minutes per hull, only for the hulls that cleared
-   the bar in stage 1, in stage-1 ranking order.
+   the bar in stage 1, in stage-1 ranking order. Beside the gate verdict each hull gets its change
+   against the comparison baseline in every gated seakeeping measure. That change is reported and
+   never fails a hull (owner, 2026-11-29: the bar is the gates against the Epic 18X).
+
+The comparison baseline is the repository's baseline hull, or the hull file given as
+``baseline_hull`` (for example the previous baseline after a promotion). The finalists are the
+top of a campaign ledger, or the hull files given as ``candidates``.
 
 ``verify_finalists`` runs both and writes a summary that names, per hull, what was checked and
 what was not. A hull whose seakeeping was not run is never reported as verified.
@@ -159,19 +165,117 @@ def _campaign_baseline_hash(rows: Iterable[dict[str, Any]]) -> str | None:
     return None
 
 
-def _resolve_hull_path(campaign_dir: Path, row: dict[str, Any]) -> Path:
+def _resolve_hull_path(campaign_dir: Path | None, row: dict[str, Any]) -> Path:
     listed = Path(str(row.get("hull_path") or ""))
     if listed.is_file():
         return listed
+    if campaign_dir is None:
+        raise FileNotFoundError(f"Hull file of {row['candidate_id']} not found: {listed}")
     local = Path(campaign_dir) / "candidates" / str(row["candidate_id"]) / "candidate.hull.json"
     if local.is_file():
         return local
     raise FileNotFoundError(f"Hull file of {row['candidate_id']} not found: {listed} or {local}")
 
 
+def hull_design_hash(path: Path) -> str:
+    """Design hash of a hull file."""
+    from kayakgen.model.hull import Hull
+
+    return Hull.model_validate_json(Path(path).read_text()).design_hash()
+
+
+def _ledger_for_hull_file(path: Path) -> Path | None:
+    """The ledger of the campaign a hull file lies in (``candidates/<id>/candidate.hull.json`` or
+    a file in the campaign directory itself), or None."""
+    for parent in list(Path(path).resolve().parents)[:3]:
+        if (parent / "ledger.jsonl").is_file():
+            return parent / "ledger.jsonl"
+    return None
+
+
+def _file_candidate_id(path: Path) -> str:
+    name = Path(path).name
+    for suffix in (".hull.json", ".json"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    if name in ("candidate", "best_candidate", ""):
+        name = f"{Path(path).resolve().parent.name}_{name}".strip("_")
+    return "".join(c if c.isalnum() or c in "-_." else "_" for c in name) or "candidate"
+
+
+def explicit_finalists(
+    paths: Sequence[Path], campaign_rows: Sequence[dict[str, Any]] = ()
+) -> list[dict[str, Any]]:
+    """Finalist rows for hull files named on the command line, in the order given.
+
+    A file whose design hash is in ``campaign_rows`` or in the ledger of the campaign directory it
+    lies in takes that row's candidate id, iteration and ledger speed gain, and records which
+    hull that campaign searched from. Any other file is named after the file. A design hash given
+    twice counts once.
+    """
+    out: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    used_ids: set[str] = set()
+    for raw in paths:
+        path = Path(raw)
+        if not path.is_file():
+            raise FileNotFoundError(f"Candidate hull file not found: {path}")
+        try:
+            d_hash = hull_design_hash(path)
+        except Exception as exc:  # noqa: BLE001 - pydantic and JSON errors alike
+            raise ValueError(f"Invalid candidate hull JSON {path}: {exc}") from exc
+        if d_hash in seen_hashes:
+            continue
+        seen_hashes.add(d_hash)
+        sources: list[tuple[str | None, Sequence[dict[str, Any]]]] = [(None, campaign_rows)]
+        own_ledger = _ledger_for_hull_file(path)
+        if own_ledger is not None:
+            sources.append((str(own_ledger), read_ledger(own_ledger.parent)))
+        match: dict[str, Any] | None = None
+        ledger_path: str | None = None
+        ledger_base: str | None = None
+        for src, rows in sources:
+            hits = [r for r in rows if r.get("status") == "evaluated" and r.get("design_hash") == d_hash]
+            if hits:
+                match, ledger_path, ledger_base = hits[-1], src, _campaign_baseline_hash(rows)
+                break
+        cid = str(match["candidate_id"]) if match and match.get("candidate_id") else _file_candidate_id(path)
+        base_cid, n = cid, 1
+        while cid in used_ids or cid == "baseline":
+            n += 1
+            cid = f"{base_cid}_{n}"
+        used_ids.add(cid)
+        out.append(
+            {
+                "candidate_id": cid,
+                "design_hash": d_hash,
+                "hull_path": str(path),
+                "iteration": int(match["iteration"]) if match and match.get("iteration") is not None else None,
+                "ledger_speed_gain_kn": _speed_gain(match) if match else None,
+                "ledger_path": ledger_path,
+                "ledger_baseline_design_hash": ledger_base,
+                "in_ledger": match is not None,
+            }
+        )
+    return out
+
+
 # --------------------------------------------------------------------------------------------
 # Verdict against the bar (pure)
 # --------------------------------------------------------------------------------------------
+
+
+def bar_definition() -> dict[str, Any]:
+    """The bar as it is written into every result (promote compares a result's bar with this)."""
+    return {
+        "drag_bar_N": DRAG_BAR_N,
+        "gain_speed_kn": SPEEDS_KN[IDX_GAIN],
+        "no_loss_speed_kn": SPEEDS_KN[IDX_NO_LOSS],
+        "no_loss_scatter_factor": NO_LOSS_SCATTER_FACTOR,
+        "poses": list(POSES),
+        "families": list(BAR_FAMILIES),
+    }
 
 
 def family_stats(
@@ -601,7 +705,7 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def run_stage1(
-    campaign_dir: Path,
+    campaign_dir: Path | None,
     out_dir: Path,
     *,
     top: int = 10,
@@ -609,28 +713,62 @@ def run_stage1(
     cpu_workers: int = 3,
     cpu_threads: int = 3,
     repo_root: Path | None = None,
+    baseline_hull: Path | None = None,
+    candidates: Sequence[Path] = (),
     log: Log = _print,
 ) -> dict[str, Any]:
-    """Rank the campaign's finalists on unseen grids and write ``panel_finalist_ranking.json``."""
-    from rsi.baseline import DEFAULT_REPO_ROOT, load_baseline_reference
+    """Rank the finalists on unseen grids and write ``panel_finalist_ranking.json``.
+
+    The finalists are the ``top`` of the campaign ledger, or the hull files in ``candidates``
+    when any are given. They are compared with the repository baseline, or with ``baseline_hull``
+    when it is given; the running pose is then that hull's.
+    """
+    from rsi.baseline import DEFAULT_REPO_ROOT
     from rsi.evaluator import KG_M, LB_TO_KG, RHO_SEAWATER
     from rsi.panel_hull import tier1_parts
 
-    campaign_dir, out_dir = Path(campaign_dir), Path(out_dir)
+    campaign_dir = Path(campaign_dir) if campaign_dir is not None else None
+    out_dir = Path(out_dir)
     root = DEFAULT_REPO_ROOT if repo_root is None else Path(repo_root).resolve()
-    rows = read_ledger(campaign_dir)
-    finalists = select_finalists(rows, top)
-    if not finalists:
-        raise ValueError(f"No feasible hull with iteration >= 1 in {campaign_dir / 'ledger.jsonl'}")
-    baseline = load_baseline_reference(root)
-    base_path = root / "hull" / "kayak-10-9.hull.json"
-    campaign_base_hash = _campaign_baseline_hash(rows)
-    same_baseline = campaign_base_hash == baseline.design_hash
-    if not same_baseline:
+    if campaign_dir is None and not candidates:
+        raise ValueError("Give a campaign directory or at least one candidate hull file")
+    has_ledger = campaign_dir is not None and (not candidates or (campaign_dir / "ledger.jsonl").is_file())
+    rows = read_ledger(campaign_dir) if has_ledger else []  # type: ignore[arg-type]
+    if candidates:
+        finalists = explicit_finalists(candidates, rows)
+    else:
+        finalists = [
+            {**r, "ledger_speed_gain_kn": _speed_gain(r), "in_ledger": True}
+            for r in select_finalists(rows, top)
+        ]
+        if not finalists:
+            raise ValueError(f"No feasible hull with iteration >= 1 in {campaign_dir / 'ledger.jsonl'}")
+
+    repo_hull_path = root / "hull" / "kayak-10-9.hull.json"
+    repo_hash = hull_design_hash(repo_hull_path)
+    if baseline_hull is not None:
+        base_path = Path(baseline_hull)
+        if not base_path.is_file():
+            raise FileNotFoundError(f"Baseline hull file not found: {base_path}")
+        try:
+            base_hash = hull_design_hash(base_path)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"Invalid baseline hull JSON {base_path}: {exc}") from exc
         log(
-            "NOTE: the repository baseline is not the hull this campaign searched from; the ledger "
+            f"stage 1: comparison baseline is {base_path} ({base_hash}), "
+            + ("the same design as the repository baseline" if base_hash == repo_hash else "NOT the repository baseline")
+        )
+    else:
+        base_path, base_hash = repo_hull_path, repo_hash
+    campaign_base_hash = _campaign_baseline_hash(rows)
+    # Whether the ledger speed gains are against the hull the drag differences are taken against.
+    # None: no campaign ledger was read, or it has no baseline row.
+    same_baseline = None if campaign_base_hash is None else campaign_base_hash == base_hash
+    if same_baseline is False:
+        log(
+            "NOTE: the comparison baseline is not the hull this campaign searched from; the ledger "
             "speed gains are against the campaign's baseline, the drag differences below are "
-            "against the repository's."
+            f"against {base_path}."
         )
 
     cupy_ok = backend != "numpy" and _cupy_importable()
@@ -650,7 +788,7 @@ def run_stage1(
     solver_sha = _versions()["panel_solver_sha256"]
 
     pose_cache = out_dir / "baseline_running_pose.json"
-    pose_key = f"{baseline.design_hash}|{solver_sha}|{RUNNING_POSE_GRID}|{SPEEDS_KN}"
+    pose_key = f"{base_hash}|{solver_sha}|{RUNNING_POSE_GRID}|{SPEEDS_KN}"
     running: list[dict[str, float]] | None = None
     if pose_cache.is_file():
         cached = json.loads(pose_cache.read_text())
@@ -674,21 +812,31 @@ def run_stage1(
 
     t1_base = tier1_parts(*base_mesh, LOAD_LB, u_arr, baseline=base_mesh)
     hulls: list[dict[str, Any]] = [
-        {"candidate_id": "baseline", "design_hash": baseline.design_hash, "hull_path": str(base_path), "h0": base_h0}
+        {"candidate_id": "baseline", "design_hash": base_hash, "hull_path": str(base_path), "h0": base_h0}
     ]
     for rank, row in enumerate(finalists, start=1):
         path = _resolve_hull_path(campaign_dir, row)
         mesh = _mesh(str(path))
         t1 = tier1_parts(*mesh, LOAD_LB, u_arr, baseline=base_mesh)
+        gain = row.get("ledger_speed_gain_kn")
+        ledger_base = row.get("ledger_baseline_design_hash", campaign_base_hash) if row.get("in_ledger") else None
         hulls.append(
             {
                 "candidate_id": str(row["candidate_id"]),
                 "design_hash": str(row.get("design_hash")),
                 "hull_path": str(path),
                 "h0": float(ps.static_pose(*mesh, volume, 0.0)),
-                "iteration": int(row["iteration"]),
+                "iteration": int(row["iteration"]) if row.get("iteration") is not None else None,
                 "search_rank": rank,
-                "ledger_speed_gain_kn": float(_speed_gain(row)),  # type: ignore[arg-type]
+                "ledger_speed_gain_kn": float(gain) if gain is not None else None,
+                "in_ledger": bool(row.get("in_ledger")),
+                "ledger_path": row.get("ledger_path")
+                or (str(campaign_dir / "ledger.jsonl") if row.get("in_ledger") and has_ledger else None),
+                # The hull the ledger speed gain was measured against, where a ledger names it.
+                "ledger_baseline_design_hash": ledger_base,
+                "ledger_gain_is_against_comparison_baseline": (
+                    None if ledger_base is None else ledger_base == base_hash
+                ),
                 "friction_delta_N": [
                     float(a - b) for a, b in zip(t1["friction_by_position_N"], t1_base["friction_by_position_N"])
                 ],
@@ -736,7 +884,8 @@ def run_stage1(
         ranked.append(
             {
                 **{k: v for k, v in h.items() if k != "h0"},
-                "is_repository_baseline": h["design_hash"] == baseline.design_hash,
+                "is_repository_baseline": h["design_hash"] == repo_hash,
+                "is_comparison_baseline": h["design_hash"] == base_hash,
                 **verdict,
                 "stage1_verdict": "clears the drag bar" if verdict["clears_bar"] else "not resolved",
             }
@@ -754,24 +903,30 @@ def run_stage1(
     payload = {
         "stage": 1,
         "what": "net drag (panel wave + Tier 1 friction), finalist minus baseline, on grids the search never used",
-        "campaign_dir": str(campaign_dir),
-        "top": top,
+        "campaign_dir": str(campaign_dir) if campaign_dir is not None else None,
+        "top": None if candidates else top,
+        "selection": {
+            "mode": "candidate_files" if candidates else "ledger_top",
+            "top": None if candidates else top,
+            "candidate_files": [str(Path(c)) for c in candidates],
+        },
         "load_lb": LOAD_LB,
         "speeds_kn": list(SPEEDS_KN),
-        "bar": {
-            "drag_bar_N": DRAG_BAR_N,
-            "gain_speed_kn": SPEEDS_KN[IDX_GAIN],
-            "no_loss_speed_kn": SPEEDS_KN[IDX_NO_LOSS],
-            "no_loss_scatter_factor": NO_LOSS_SCATTER_FACTOR,
-            "poses": list(POSES),
-            "families": list(BAR_FAMILIES),
-        },
+        "bar": bar_definition(),
         "grids": {g: {"nx_hull": s[0], "ny_fs": s[1], "end_cluster": s[2]} for g, s in GRID_SPECS.items()},
         "families": {k: list(v) for k, v in FAMILIES.items()},
         "baseline": {
-            "design_hash": baseline.design_hash,
+            # The hull every drag difference (and stage-2 seakeeping change) is taken against.
+            "design_hash": base_hash,
             "hull_path": str(base_path),
+            "source": "baseline_hull" if baseline_hull is not None else "repository",
+            "repository_baseline_design_hash": repo_hash,
+            "is_repository_baseline": base_hash == repo_hash,
             "campaign_baseline_design_hash": campaign_base_hash,
+            # True: this comparison baseline is the hull the campaign in campaign_dir searched
+            # from, so its ledger gains and these differences share a baseline. False: they do
+            # not. None: no campaign ledger with a baseline row was read. Finalists given as
+            # files carry their own ledger's answer in ledger_gain_is_against_comparison_baseline.
             "is_campaign_baseline": same_baseline,
         },
         "baseline_running_pose": running,
@@ -809,10 +964,21 @@ def stage1_line(row: dict[str, Any]) -> str:
 
 
 def _default_gate_fn(entry: dict[str, Any], baseline: Any, seakeeping: Any) -> Any:
+    """The repository's gates for one hull. Tier 0/1 metrics come from the hull's ledger row; a
+    hull given as a file that is in no ledger has them computed here."""
     from rsi.gates import evaluate_gates
     from rsi.loop import _metrics_from_dict
 
-    return evaluate_gates(_metrics_from_dict(entry["metrics"]), baseline, seakeeping=seakeeping)
+    if entry.get("metrics") is not None:
+        metrics = _metrics_from_dict(entry["metrics"])
+    else:
+        from kayakgen.model.hull import Hull
+
+        from rsi.evaluator import evaluate_tier0_tier1
+
+        hull = Hull.model_validate_json(Path(entry["hull_path"]).read_text())
+        metrics = evaluate_tier0_tier1(hull, Path(entry["tier01_work_dir"]), baseline)
+    return evaluate_gates(metrics, baseline, seakeeping=seakeeping)
 
 
 def _default_seakeeping_fn(hull_path: Path, work_dir: Path, baseline: Any, n_jobs: int) -> Any:
@@ -822,6 +988,185 @@ def _default_seakeeping_fn(hull_path: Path, work_dir: Path, baseline: Any, n_job
 
     hull = Hull.model_validate_json(Path(hull_path).read_text())
     return evaluate_tier2_seakeeping(hull, work_dir, baseline, quick=False, n_jobs=n_jobs)
+
+
+# Gated seakeeping measures, all lower-is-better: field -> (label, unit, decimals of the value).
+SEAKEEPING_MEASURES: dict[str, tuple[str, str, int]] = {
+    "bow_dips_per_min": ("bow dips", "/min", 2),
+    "seat_acc_rms_ms2": ("seat accel", " m/s2", 3),
+    "roll_sig_deg": ("roll", " deg", 2),
+    "pitch_sig_deg": ("pitch", " deg", 2),
+}
+SEAKEEPING_CHANGE_RULE = (
+    "reported only: the bar is the seakeeping gates against the Epic 18X; a loss against the "
+    "comparison baseline never fails a hull (owner, 2026-11-29)"
+)
+# rsi.gates names its seakeeping gates seakeeping_valid, seakeeping_gm_t_cm and seak_<measure>_<condition>.
+SEAKEEPING_GATE_PREFIX = "seak"
+PUBLISHED_SEAKEEPING_SOURCE = "published_reference"
+COMPUTED_SEAKEEPING_SOURCE = "computed"
+
+
+def gated_seakeeping_fields(heading: str) -> tuple[str, ...]:
+    """The measures rsi.gates limits in a condition with this heading (see its seak_* gates)."""
+    from rsi.gates import SEAKEEPING_ASTERN_HEADINGS
+
+    if heading in SEAKEEPING_ASTERN_HEADINGS:
+        return ("pitch_sig_deg", "bow_dips_per_min", "seat_acc_rms_ms2", "roll_sig_deg")
+    return ("bow_dips_per_min", "seat_acc_rms_ms2")
+
+
+def gated_seakeeping_conditions() -> list[tuple[float, str, str]]:
+    """The (speed, heading, sea) conditions the Tier 2 seakeeping gates read, at 225 lb."""
+    from rsi.baseline import TARGET_CAPYTAINE_HEADINGS, TARGET_CAPYTAINE_SEAS, TARGET_CAPYTAINE_SPEEDS_KN
+
+    return [
+        (float(speed), heading, sea)
+        for speed in TARGET_CAPYTAINE_SPEEDS_KN
+        for heading in TARGET_CAPYTAINE_HEADINGS
+        for sea in TARGET_CAPYTAINE_SEAS
+    ]
+
+
+def _finite(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _row_map(rows: Iterable[Any]) -> dict[tuple[float, str, str], dict[str, Any]]:
+    out: dict[tuple[float, str, str], dict[str, Any]] = {}
+    for r in rows or ():
+        if isinstance(r, dict) and _finite(r.get("speed_kn")) is not None:
+            out[(float(r["speed_kn"]), str(r.get("heading")), str(r.get("sea")))] = r
+    return out
+
+
+def seakeeping_changes(hull_rows: Iterable[Any], baseline_rows: Iterable[Any]) -> dict[str, Any]:
+    """Hull minus baseline in every gated seakeeping measure of every gated condition.
+
+    ``pct`` is the change as a percentage of the baseline's value, None where that value is zero.
+    ``worst`` names, per measure, the condition with the largest percentage increase and the one
+    with the largest absolute increase (a negative number is an improvement everywhere).
+    """
+    hull_map, base_map = _row_map(hull_rows), _row_map(baseline_rows)
+    conditions: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    for key in gated_seakeeping_conditions():
+        cond = {"speed_kn": key[0], "heading": key[1], "sea": key[2]}
+        h_row, b_row = hull_map.get(key), base_map.get(key)
+        measures: dict[str, Any] = {}
+        for name in gated_seakeeping_fields(key[1]):
+            h = _finite(h_row.get(name)) if h_row is not None else None
+            b = _finite(b_row.get(name)) if b_row is not None else None
+            if h is None or b is None:
+                missing.append({**cond, "measure": name, "missing": "hull" if h is None else "baseline"})
+                continue
+            measures[name] = {
+                "hull": h,
+                "baseline": b,
+                "delta": round(h - b, 6),
+                "pct": round((h / b - 1.0) * 100.0, 3) if b > 0 else None,
+            }
+        conditions.append({**cond, "measures": measures})
+    worst: dict[str, Any] = {}
+    for name in SEAKEEPING_MEASURES:
+        items = [{**{k: c[k] for k in ("speed_kn", "heading", "sea")}, **c["measures"][name]} for c in conditions if name in c["measures"]]
+        if not items:
+            continue
+        with_pct = [i for i in items if i["pct"] is not None]
+        worst[name] = {
+            "by_pct": max(with_pct, key=lambda i: i["pct"]) if with_pct else None,
+            "by_delta": max(items, key=lambda i: i["delta"]),
+            "conditions_compared": len(items),
+        }
+    return {"conditions": conditions, "worst": worst, "missing": missing}
+
+
+def _sea_name(sea: str) -> str:
+    return sea.split(" (")[0]
+
+
+def _change_text(name: str, item: dict[str, Any]) -> str:
+    label, unit, nd = SEAKEEPING_MEASURES[name]
+    pct = f"{item['pct']:+.1f} %" if item["pct"] is not None else "n/a %"
+    return (
+        f"{label} {pct} ({item['delta']:+.{nd}f}{unit}: {item['hull']:.{nd}f} against {item['baseline']:.{nd}f}"
+        f" at {item['speed_kn']:g} kn {item['heading']}, {_sea_name(item['sea'])})"
+    )
+
+
+def worst_changes_text(worst: dict[str, Any]) -> str:
+    """One line: per gated measure, the worst change against the comparison baseline."""
+    parts = []
+    for name in SEAKEEPING_MEASURES:
+        w = worst.get(name)
+        if w:
+            parts.append(_change_text(name, w["by_pct"] or w["by_delta"]))
+    return "; ".join(parts)
+
+
+def seakeeping_change_lines(changes: dict[str, Any]) -> list[str]:
+    """One line per gated condition: every gated measure as value and percent."""
+    lines = []
+    for c in changes["conditions"]:
+        cells = []
+        for name, m in c["measures"].items():
+            label, unit, nd = SEAKEEPING_MEASURES[name]
+            pct = f"{m['pct']:+.1f} %" if m["pct"] is not None else "n/a %"
+            cells.append(f"{label} {m['hull']:.{nd}f} ({m['delta']:+.{nd}f}{unit}, {pct})")
+        lines.append(f"{c['speed_kn']:g} kn {c['heading']}, {_sea_name(c['sea'])}: " + ("; ".join(cells) or "no values"))
+    return lines
+
+
+def baseline_seakeeping(
+    stage1_baseline: dict[str, Any],
+    baseline: Any,
+    out_dir: Path,
+    *,
+    n_jobs: int = 8,
+    seakeeping_fn: Callable[[Path, Path, Any, int], Any] = _default_seakeeping_fn,
+    log: Log = _print,
+) -> dict[str, Any]:
+    """Seakeeping rows of the comparison baseline at 225 lb, and where they came from.
+
+    For the repository baseline they are the published reference that ``load_baseline_reference``
+    reads (``data/rsi-seakeeping-reference.json``). For any other hull they are computed by
+    ``seakeeping_fn`` (Capytaine; ``rsi.fidelity`` keeps the result in the Tier 2 cache under the
+    hull's design hash, so a second run reads it back).
+    """
+    d_hash = stage1_baseline.get("design_hash")
+    out: dict[str, Any] = {"design_hash": d_hash, "source": None, "detail": None, "rows": None, "error": None}
+    # A ranking written before the comparison baseline could be chosen is against the repository's.
+    if stage1_baseline.get("is_repository_baseline", True):
+        from rsi.baseline import SEAKEEPING_REFERENCE_FILE
+
+        out["source"] = PUBLISHED_SEAKEEPING_SOURCE
+        out["detail"] = f"data/{SEAKEEPING_REFERENCE_FILE} (k10_9_225), as load_baseline_reference reads it"
+        cap = getattr(baseline, "capytaine", None)
+        if cap is None:
+            out["error"] = "the baseline reference carries no seakeeping rows"
+        else:
+            out["rows"] = [r.to_dict() for r in cap.rows_225]
+            # The file names the hull it was computed for only by this STL checksum.
+            out["outer_stl_sha256"] = cap.outer_stl_sha256
+        return out
+    out["source"] = COMPUTED_SEAKEEPING_SOURCE
+    out["detail"] = "Capytaine, same model and settings as the finalists (Tier 2 cache, keyed by design hash)"
+    work = Path(out_dir) / "seakeeping" / f"comparison_baseline_{str(d_hash).split(':')[-1][:16]}"
+    log(f"stage 2: seakeeping of the comparison baseline {stage1_baseline.get('hull_path')}")
+    seak = seakeeping_fn(Path(str(stage1_baseline["hull_path"])), work, baseline, n_jobs)
+    out["elapsed_s"] = seak.elapsed_s
+    if not seak.valid:
+        out["error"] = f"seakeeping of the comparison baseline failed: {seak.error}"
+        return out
+    out["rows"] = [dict(r) for r in seak.rows or ()]
+    out["irregular_points_repaired"] = list((seak.info or {}).get("irregular_points_repaired") or [])
+    return out
 
 
 def run_stage2(
@@ -836,31 +1181,75 @@ def run_stage2(
     gate_fn: Callable[[dict[str, Any], Any, Any], Any] = _default_gate_fn,
     log: Log = _print,
 ) -> dict[str, Any]:
-    """Seakeeping gates for the hulls that cleared the stage-1 bar, in stage-1 ranking order."""
+    """Seakeeping gates for the hulls that cleared the stage-1 bar, in stage-1 ranking order.
+
+    ``baseline`` is the repository's baseline reference: the gates are the repository's (the Epic
+    18X floor). Each checked hull also gets its change against the comparison baseline of stage 1
+    in every gated measure; that change is reported and decides nothing.
+    """
     if stop_after_passes is not None and stop_after_passes < 1:
         raise ValueError("stop_after_passes must be at least 1")
     survivors = [r for r in stage1["finalists"] if r["clears_bar"]]
     checked: list[dict[str, Any]] = []
     not_run: list[dict[str, str]] = []
     passes = 0
+    comparison: dict[str, Any] | None = None
+    against_repo = bool(stage1["baseline"].get("is_repository_baseline", True))
     for row in survivors:
         cid = row["candidate_id"]
         if stop_after_passes is not None and passes >= stop_after_passes:
             not_run.append({"candidate_id": cid, "reason": f"stopped after {stop_after_passes} seakeeping pass(es)"})
             continue
+        if comparison is None:
+            comparison = baseline_seakeeping(
+                stage1["baseline"], baseline, Path(out_dir), n_jobs=n_jobs, seakeeping_fn=seakeeping_fn, log=log
+            )
+            if comparison["error"]:
+                log(f"  NOTE: no seakeeping change against the comparison baseline: {comparison['error']}")
         log(f"stage 2: seakeeping gates for {cid}")
         seak = seakeeping_fn(Path(row["hull_path"]), Path(out_dir) / "seakeeping" / cid, baseline, n_jobs)
-        report = gate_fn(ledger_by_cid[cid], baseline, seak)
-        passed = bool(seak.valid and report.passed)
+        entry = ledger_by_cid.get(cid)
+        metrics_source = "ledger"
+        if entry is None or entry.get("metrics") is None:
+            # A hull given as a file that is in no ledger: its Tier 0/1 metrics are computed.
+            metrics_source = "computed"
+            entry = {
+                "candidate_id": cid,
+                "hull_path": row["hull_path"],
+                "metrics": None,
+                "tier01_work_dir": str(Path(out_dir) / "tier01" / cid),
+            }
+        report = gate_fn(entry, baseline, seak)
+        violations = [v.to_dict() for v in report.violations]
+        if against_repo:
+            passed = bool(seak.valid and report.passed)
+            not_deciding: list[str] = []
+        else:
+            # The other gates read the repository baseline's reference (its speeds, stability and
+            # so on), which is not the hull this run compares with: after a promotion a hull is
+            # slower than the new baseline by construction. They are reported and do not decide.
+            deciding = [v for v in violations if str(v.get("gate", "")).startswith(SEAKEEPING_GATE_PREFIX)]
+            not_deciding = [str(v.get("gate")) for v in violations if v not in deciding]
+            passed = bool(seak.valid and not deciding)
+        changes = (
+            seakeeping_changes(getattr(seak, "rows", None) or (), comparison["rows"])
+            if seak.valid and comparison["rows"] is not None
+            else None
+        )
         rec = {
             "candidate_id": cid,
             "seakeeping_valid": bool(seak.valid),
             "seakeeping_error": seak.error,
             "passed": passed,
             "gm_t_cm": seak.gm_t_cm,
-            "violations": [v.to_dict() for v in report.violations],
+            "violations": violations,
+            "judged_on": "all repository gates" if against_repo else "seakeeping gates only",
+            "violations_not_deciding": not_deciding,
+            "tier01_metrics_source": metrics_source,
             "irregular_points_repaired": list((seak.info or {}).get("irregular_points_repaired") or []),
             "elapsed_s": seak.elapsed_s,
+            # Reported only; "passed" above does not read it.
+            "seakeeping_vs_baseline": changes,
         }
         checked.append(rec)
         passes += int(passed)
@@ -869,10 +1258,25 @@ def run_stage2(
             f" violations={[v['gate'] for v in rec['violations']]}"
             f" irregular_points_repaired={len(rec['irregular_points_repaired'])}"
         )
+        if changes is not None:
+            log(f"  {cid}: change against the comparison baseline ({str(comparison['design_hash'])[:19]}), reported, not a gate:")
+            for line in seakeeping_change_lines(changes):
+                log(f"    {line}")
+            log(f"  {cid}: worst per measure: {worst_changes_text(changes['worst']) or 'nothing to compare'}")
     return {
         "stage": 2,
         "order": [r["candidate_id"] for r in survivors],
         "stop_after_passes": stop_after_passes,
+        "gates_reference": {
+            "design_hash": getattr(baseline, "design_hash", None),
+            "what": "the repository's gates: Epic 18X seakeeping floor and the repository baseline reference",
+        },
+        "seakeeping_comparison": (
+            None
+            if comparison is None
+            else {**{k: v for k, v in comparison.items() if k != "rows"}, "rule": SEAKEEPING_CHANGE_RULE}
+        ),
+        "baseline_seakeeping_rows": None if comparison is None else comparison["rows"],
         "checked": checked,
         "passed": [c["candidate_id"] for c in checked if c["passed"]],
         "failed": [c["candidate_id"] for c in checked if not c["passed"]],
@@ -897,15 +1301,20 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None) -> dict
         cid = row["candidate_id"]
         item: dict[str, Any] = {
             "candidate_id": cid,
+            "design_hash": row.get("design_hash"),
+            "hull_path": row.get("hull_path"),
             "unseen_rank": row.get("unseen_rank"),
             "search_rank": row.get("search_rank"),
             "clears_bar": bool(row["clears_bar"]),
+            "clears_by_family": row.get("clears_by_family"),
             "worst_dnet_at_gain_speed_N": row.get("worst_dnet_at_gain_speed_N"),
             "bar_failures": row.get("bar_failures", []),
             "seakeeping": "not_run",
             "seakeeping_not_run_reason": None,
             "seakeeping_violations": [],
             "irregular_points_repaired": [],
+            # Worst change per gated measure against the comparison baseline. Reported only.
+            "seakeeping_worst_vs_baseline": None,
         }
         if not row["clears_bar"]:
             item["seakeeping_not_run_reason"] = NOT_CLEARED_REASON
@@ -913,10 +1322,18 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None) -> dict
         elif cid in checked:
             c = checked[cid]
             item["seakeeping"] = "passed" if c["passed"] else "failed"
-            item["seakeeping_violations"] = [v["gate"] for v in c["violations"]]
+            not_deciding = list(c.get("violations_not_deciding") or [])
+            item["seakeeping_violations"] = [v["gate"] for v in c["violations"] if v["gate"] not in not_deciding]
+            item["violations_not_deciding"] = not_deciding
             item["irregular_points_repaired"] = c["irregular_points_repaired"]
+            item["seakeeping_worst_vs_baseline"] = (c.get("seakeeping_vs_baseline") or {}).get("worst")
             if c["passed"]:
                 item["verdict"] = "clears the drag bar in both poses; seakeeping gates passed"
+                if not_deciding:
+                    item["verdict"] += (
+                        f"; other repository gates not met ({', '.join(not_deciding)}): they read the "
+                        "repository baseline, not this comparison baseline, and do not decide here"
+                    )
             else:
                 why = c["seakeeping_error"] or ", ".join(item["seakeeping_violations"]) or "invalid"
                 item["verdict"] = f"clears the drag bar in both poses; REJECTED by the seakeeping gates ({why})"
@@ -930,7 +1347,9 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None) -> dict
         "campaign_dir": stage1["campaign_dir"],
         "stages_run": [1] + ([2] if stage2 is not None else []),
         "baseline": stage1["baseline"],
+        "selection": stage1.get("selection"),
         "bar": stage1["bar"],
+        "seakeeping_comparison": (stage2 or {}).get("seakeeping_comparison"),
         "cleared_bar": [h["candidate_id"] for h in hulls if h["clears_bar"]],
         "not_cleared": [h["candidate_id"] for h in hulls if not h["clears_bar"]],
         "seakeeping_passed": [h["candidate_id"] for h in hulls if h["seakeeping"] == "passed"],
@@ -948,7 +1367,25 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None) -> dict
 
 
 def summary_lines(summary: dict[str, Any]) -> list[str]:
-    lines = [f"{h['candidate_id']}: {h['verdict']}" for h in summary["hulls"]]
+    base = summary.get("baseline") or {}
+    lines = []
+    if base.get("design_hash"):
+        which = "repository baseline" if base.get("is_repository_baseline", True) else "NOT the repository baseline"
+        lines.append(f"comparison baseline: {base.get('hull_path', '?')} ({base['design_hash']}; {which})")
+    comp = summary.get("seakeeping_comparison")
+    if comp:
+        lines.append(
+            f"baseline seakeeping: {comp['source']} ({comp['detail']})"
+            + (f"; UNAVAILABLE: {comp['error']}" if comp.get("error") else "")
+        )
+    for h in summary["hulls"]:
+        line = f"{h['candidate_id']}: {h['verdict']}"
+        worst = h.get("seakeeping_worst_vs_baseline")
+        if worst:
+            line += f" | worst against the baseline (reported, not a gate): {worst_changes_text(worst)}"
+        elif h.get("seakeeping") in ("passed", "failed"):
+            line += " | change against the baseline: not available"
+        lines.append(line)
     lines.append(
         f"cleared bar: {len(summary['cleared_bar'])}/{len(summary['hulls'])}; "
         f"seakeeping passed: {len(summary['seakeeping_passed'])}, failed: {len(summary['seakeeping_failed'])}, "
@@ -957,10 +1394,47 @@ def summary_lines(summary: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _ledger_rows_for(stage1: dict[str, Any], campaign_dir: Path | None) -> dict[str, dict[str, Any]]:
+    """The ledger row (Tier 0/1 metrics) of each stage-1 finalist, by candidate id.
+
+    A finalist is matched by design hash in the ledger stage 1 found it in; a finalist chosen
+    from the campaign ledger by rank is matched by candidate id, as before.
+    """
+    cache: dict[str, list[dict[str, Any]]] = {}
+
+    def rows_of(ledger: Path) -> list[dict[str, Any]]:
+        if str(ledger) not in cache:
+            cache[str(ledger)] = (
+                [r for r in read_ledger(ledger.parent) if r.get("status") == "evaluated"] if ledger.is_file() else []
+            )
+        return cache[str(ledger)]
+
+    campaign_ledger = Path(campaign_dir) / "ledger.jsonl" if campaign_dir is not None else None
+    by_file = (stage1.get("selection") or {}).get("mode") == "candidate_files"
+    out: dict[str, dict[str, Any]] = {}
+    if campaign_ledger is not None and not by_file:
+        out = {str(r["candidate_id"]): r for r in rows_of(campaign_ledger)}
+    for fin_row in stage1["finalists"]:
+        cid = fin_row["candidate_id"]
+        if cid in out:
+            continue
+        ledgers = [Path(p) for p in (fin_row.get("ledger_path"),) if p]
+        if campaign_ledger is not None:
+            ledgers.append(campaign_ledger)
+        for ledger in ledgers:
+            hits = [r for r in rows_of(ledger) if r.get("design_hash") == fin_row.get("design_hash")]
+            if hits:
+                out[cid] = hits[-1]
+                break
+    return out
+
+
 def verify_finalists(
-    campaign_dir: Path,
+    campaign_dir: Path | None,
     out_dir: Path | None = None,
     *,
+    baseline_hull: Path | None = None,
+    candidates: Sequence[Path] = (),
     top: int = 10,
     stage: str = "all",
     stop_after_passes: int | None = None,
@@ -977,12 +1451,18 @@ def verify_finalists(
     """Stage 1, then stage 2 for its survivors; writes and returns the summary.
 
     ``stage="1"`` stops after the ranking. ``stage="2"`` reuses the ranking already in
-    ``out_dir`` and runs only the seakeeping gates.
+    ``out_dir`` and runs only the seakeeping gates. ``baseline_hull`` replaces the repository
+    baseline as the hull the finalists are compared with; ``candidates`` are hull files to verify
+    instead of the ledger's top (``campaign_dir`` may then be None, with ``out_dir`` given).
     """
     if stage not in STAGES:
         raise ValueError(f"stage must be one of {', '.join(STAGES)}, got {stage!r}")
-    campaign_dir = Path(campaign_dir)
-    out = Path(out_dir) if out_dir is not None else campaign_dir / "finalist_verification"
+    if campaign_dir is None and not candidates:
+        raise ValueError("Give a campaign directory or at least one candidate hull file")
+    if campaign_dir is None and out_dir is None:
+        raise ValueError("An output directory is needed when no campaign directory is given")
+    campaign_dir = Path(campaign_dir) if campaign_dir is not None else None
+    out = Path(out_dir) if out_dir is not None else campaign_dir / "finalist_verification"  # type: ignore[operator]
     out.mkdir(parents=True, exist_ok=True)
 
     if stage == "2":
@@ -999,6 +1479,8 @@ def verify_finalists(
             cpu_workers=cpu_workers,
             cpu_threads=cpu_threads,
             repo_root=repo_root,
+            baseline_hull=baseline_hull,
+            candidates=candidates,
             log=log,
         )
 
@@ -1007,13 +1489,14 @@ def verify_finalists(
         from rsi.baseline import load_baseline_reference
 
         baseline = load_baseline_reference(repo_root)
-        if stage1["baseline"]["design_hash"] != baseline.design_hash:
+        expected = hull_design_hash(baseline_hull) if baseline_hull is not None else baseline.design_hash
+        if stage1["baseline"]["design_hash"] != expected:
             raise ValueError(
-                f"The ranking in {out / STAGE1_FILE} was made against another baseline hull; run stage 1 again"
+                f"The ranking in {out / STAGE1_FILE} was made against another baseline hull "
+                f"({stage1['baseline']['design_hash']}, not {expected}); run stage 1 again, or pass "
+                "the --baseline-hull it was made with"
             )
-        ledger_by_cid = {
-            str(r["candidate_id"]): r for r in read_ledger(campaign_dir) if r.get("status") == "evaluated"
-        }
+        ledger_by_cid = _ledger_rows_for(stage1, campaign_dir)
         stage2 = run_stage2(
             stage1,
             ledger_by_cid,
@@ -1033,6 +1516,12 @@ def verify_finalists(
 
 
 __all__ = [
+    "SEAKEEPING_MEASURES",
+    "baseline_seakeeping",
+    "explicit_finalists",
+    "gated_seakeeping_fields",
+    "hull_design_hash",
+    "seakeeping_changes",
     "BAR_FAMILIES",
     "DRAG_BAR_N",
     "FAMILIES",

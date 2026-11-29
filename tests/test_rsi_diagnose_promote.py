@@ -14,6 +14,7 @@ from pydantic import ValidationError
 import pytest
 
 from rsi.baseline import load_baseline_reference
+from rsi import finalists as fin
 from rsi.diagnose import (
     aggregate_diagnostics,
     diagnose_candidate,
@@ -29,6 +30,7 @@ from rsi.promote import (
     post_promotion_follow_up,
     promote_candidate,
     refresh_references,
+    unseen_grid_check,
 )
 
 _TEST_WORK_PARENT = Path.home() / ".cache" / "kayak-10-9" / "test-work"
@@ -83,6 +85,97 @@ def _synthetic_full_tier2(ref) -> tuple[SeakeepingMetrics, CfdMetrics]:
         },
     )
     return seak, cfd
+
+
+def _write_verification(
+    path: Path, cand_hash: str, base_hash: str, *, gain_running_N: float = -0.08, ranking: bool = False
+) -> Path:
+    """A verify-finalists result for one hull, built by the code that writes the real one.
+
+    The hull gains 0.08 N at 5.5 kn in the level pose and ``-gain_running_N`` in the running pose
+    on every grid; the bar verdict comes from ``fin.judge_hull``.
+    """
+    base = {pose: {g: [3.0, 4.0, 6.0] for g in fin.GRID_SPECS} for pose in fin.POSES}
+    hull = {
+        "level": {g: [3.0, 4.0 - 0.08, 6.0] for g in fin.GRID_SPECS},
+        "running_common": {g: [3.0, 4.0 + gain_running_N, 6.0] for g in fin.GRID_SPECS},
+    }
+    stage1 = {
+        "campaign_dir": None,
+        "baseline": {"design_hash": base_hash, "hull_path": "hull/kayak-10-9.hull.json", "is_repository_baseline": True},
+        "bar": fin.bar_definition(),
+        "finalists": [
+            {"candidate_id": "other", "design_hash": "sha256:" + "0" * 64, "hull_path": "o", "unseen_rank": 2, **fin.judge_hull(base, base, [0.0] * 3)},
+            {"candidate_id": "cand", "design_hash": cand_hash, "hull_path": "c", "unseen_rank": 1, **fin.judge_hull(hull, base, [0.0] * 3)},
+        ],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(stage1 if ranking else fin.build_summary(stage1, None), allow_nan=False))
+    return path
+
+
+def test_unseen_grid_check_reads_a_verify_finalists_result(tmp_path: Path) -> None:
+    cand, base = "sha256:" + "c" * 64, "sha256:" + "b" * 64
+
+    none = unseen_grid_check(None, cand, base)
+    assert (none["ok"], none["may_apply"], none["status"], none["skipped"]) == (False, False, "missing", False)
+    assert "--finalist-verification" in none["detail"] and "--skip-unseen-grid-check" in none["detail"]
+
+    for ranking in (False, True):  # the summary and the stage-1 ranking are both accepted
+        ok = unseen_grid_check(_write_verification(tmp_path / f"ok{ranking}.json", cand, base, ranking=ranking), cand, base)
+        assert (ok["ok"], ok["may_apply"], ok["status"], ok["skipped"]) == (True, True, "cleared", False)
+        assert ok["candidate_id"] == "cand" and ok["verification_baseline_design_hash"] == base
+        assert ok["worst_dnet_at_gain_speed_N"] == pytest.approx(-0.08)
+        assert ok["clears_by_family"]["unseen_4grid"] == {"gain_level": True, "gain_running_common": True, "no_loss_at_5kn": True, "clears": True}
+    good = tmp_path / "okFalse.json"
+
+    # Cleared in the level pose only.
+    one_pose = unseen_grid_check(_write_verification(tmp_path / "one.json", cand, base, gain_running_N=-0.04), cand, base)
+    assert (one_pose["ok"], one_pose["may_apply"], one_pose["status"]) == (False, False, "not_cleared")
+    assert "running pose" in one_pose["detail"]
+    # Measured against a hull that is not the one in the repository now.
+    stale = unseen_grid_check(good, cand, "sha256:" + "d" * 64)
+    assert (stale["ok"], stale["status"]) == (False, "baseline_mismatch") and base in stale["detail"]
+    # Another hull's result does not count for this one.
+    other = unseen_grid_check(good, "sha256:" + "e" * 64, base)
+    assert (other["ok"], other["status"]) == (False, "candidate_not_found")
+
+    raw = json.loads(good.read_text())
+    # A file that says "clears" without the result per pose, or that contradicts itself, is not enough.
+    for tag, edit in (
+        ("incomplete", lambda h: h.pop("clears_by_family")),
+        ("not_cleared", lambda h: h["clears_by_family"]["shifted_5grid"].update(gain_running_common=False)),
+        ("not_cleared", lambda h: h.update(clears_bar=False)),
+    ):
+        doc = json.loads(json.dumps(raw))
+        edit(next(h for h in doc["hulls"] if h["candidate_id"] == "cand"))
+        (tmp_path / "edit.json").write_text(json.dumps(doc))
+        res = unseen_grid_check(tmp_path / "edit.json", cand, base)
+        assert (res["ok"], res["status"]) == (False, tag), tag
+    # Judged against a lower bar.
+    doc = json.loads(json.dumps(raw))
+    doc["bar"]["drag_bar_N"] = 0.01
+    (tmp_path / "bar.json").write_text(json.dumps(doc))
+    assert unseen_grid_check(tmp_path / "bar.json", cand, base)["status"] == "bar_mismatch"
+    # A summary from before design hashes were written, and files that are not results at all.
+    doc = json.loads(json.dumps(raw))
+    for h in doc["hulls"]:
+        del h["design_hash"]
+    (tmp_path / "old.json").write_text(json.dumps(doc))
+    old = unseen_grid_check(tmp_path / "old.json", cand, base)
+    assert old["status"] == "candidate_not_found" and "panel_finalist_ranking.json" in old["detail"]
+    (tmp_path / "junk.json").write_text("[1, 2")
+    assert unseen_grid_check(tmp_path / "junk.json", cand, base)["status"] == "unreadable"
+    (tmp_path / "list.json").write_text("{}")
+    assert unseen_grid_check(tmp_path / "list.json", cand, base)["status"] == "unreadable"
+    assert unseen_grid_check(tmp_path / "absent.json", cand, base)["status"] == "unreadable"
+
+    # The skip lets --apply go ahead, is recorded, and never reads as a cleared check.
+    skipped = unseen_grid_check(None, cand, base, skip=True)
+    assert (skipped["ok"], skipped["may_apply"], skipped["status"], skipped["skipped"]) == (False, True, "skipped", True)
+    assert skipped["status_without_skip"] == "missing"
+    both = unseen_grid_check(good, cand, base, skip=True)
+    assert (both["ok"], both["status"], both["skipped"]) == (True, "cleared", True)
 
 
 def test_diagnose_validation_error_sheer_plan_and_ramp_order() -> None:
@@ -414,6 +507,70 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
             refresh_reference_files=True,
         )
 
+    # 4b. Every Tier 0/1/2 gate passes, and --apply still refuses without the unseen-grid drag check.
+    base_hash, cand_hash = ref.design_hash, cand_hull.design_hash()
+    verification = _write_verification(TEST_WORK_ROOT / "verif" / "finalist_verification.json", cand_hash, base_hash)
+    refusals = {
+        "missing": None,
+        "not_cleared": _write_verification(TEST_WORK_ROOT / "verif" / "one_pose.json", cand_hash, base_hash, gain_running_N=-0.04),
+        "baseline_mismatch": _write_verification(TEST_WORK_ROOT / "verif" / "old_base.json", cand_hash, "sha256:" + "a" * 64),
+        "candidate_not_found": _write_verification(TEST_WORK_ROOT / "verif" / "other.json", "sha256:" + "a" * 64, base_hash),
+    }
+    for status, verif in refusals.items():
+        rep_no_check = promote_candidate(
+            cand_path,
+            TEST_WORK_ROOT / f"prom_unseen_{status}",
+            repo_root=staged_repo,
+            dry_run=False,
+            apply=True,
+            metrics=metrics,
+            seakeeping=seak,
+            cfd=_paired_cfd(0.0, 0.0),
+            finalist_verification=verif,
+        )
+        assert rep_no_check.applied is False and rep_no_check.passed is False, status
+        assert rep_no_check.promotion_eligible is True, status  # the gates themselves passed
+        assert rep_no_check.unseen_grid_check["status"] == status and "unseen-grid drag check" in rep_no_check.reason
+        assert target_hull.read_bytes() == original_bytes, status
+        assert rep_no_check.to_dict()["unseen_grid_check_skipped"] is False
+    # A dry run reports the state and refuses nothing.
+    rep_dry_state = promote_candidate(
+        cand_path, TEST_WORK_ROOT / "prom_unseen_dry", repo_root=staged_repo, dry_run=True,
+        metrics=metrics, seakeeping=seak, cfd=_paired_cfd(0.0, 0.0),
+    )
+    assert rep_dry_state.passed is True and rep_dry_state.promotion_eligible is True
+    assert rep_dry_state.unseen_grid_check["status"] == "missing" and rep_dry_state.unseen_grid_check["ok"] is False
+    assert rep_dry_state.unseen_grid_line().startswith("unseen-grid drag check: MISSING: ")
+    assert rep_dry_state.to_dict()["unseen_grid_check"]["required_for_apply"] is True
+    rep_dry_ok = promote_candidate(
+        cand_path, TEST_WORK_ROOT / "prom_unseen_dry", repo_root=staged_repo, dry_run=True,
+        metrics=metrics, seakeeping=seak, cfd=_paired_cfd(0.0, 0.0), finalist_verification=verification,
+    )
+    assert rep_dry_ok.unseen_grid_check["status"] == "cleared" and rep_dry_ok.applied is False
+    assert target_hull.read_bytes() == original_bytes
+
+    # 4c. The explicit skip applies the hull and is recorded in the summary and the follow-up.
+    skip_work = TEST_WORK_ROOT / "prom_unseen_skip"
+    rep_skip = promote_candidate(
+        cand_path, skip_work, repo_root=staged_repo, dry_run=False, apply=True,
+        metrics=metrics, seakeeping=seak, cfd=_paired_cfd(0.0, 0.0), skip_unseen_grid_check=True,
+    )
+    assert rep_skip.applied is True and "SKIPPED" in rep_skip.reason
+    skip_dict = rep_skip.to_dict()
+    assert skip_dict["unseen_grid_check_skipped"] is True
+    assert skip_dict["unseen_grid_check"]["status"] == "skipped" and skip_dict["unseen_grid_check"]["ok"] is False
+    assert skip_dict["unseen_grid_check"]["status_without_skip"] == "missing"
+    first = rep_skip.follow_up[0]
+    assert first["item"] == "unseen-grid drag check" and first["status"] == "skipped"
+    backup = skip_work / "backup.kayak-10-9.hull.json"
+    assert backup.read_bytes() == original_bytes
+    assert first["commands"] == [
+        f"python -m rsi verify-finalists --baseline-hull {backup} --candidate {target_hull.resolve()} "
+        f"--out-dir {skip_work / 'unseen_grid_check'}"
+    ]
+    assert "[SKIPPED] unseen-grid drag check" in "\n".join(rep_skip.follow_up_lines())
+    target_hull.write_bytes(original_bytes)  # put the staged repository back for the next case
+
     # 5. Only executed paired CFD can qualify a passing candidate for promotion.
     builder_calls: list[str] = []
 
@@ -437,7 +594,11 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
         cfd=_paired_cfd(0.0, 0.0),
         refresh_reference_files=True,
         reference_runner=failing_builder,
+        finalist_verification=verification,
     )
+    assert rep_applied.unseen_grid_check["status"] == "cleared" and rep_applied.unseen_grid_check["ok"] is True
+    assert rep_applied.to_dict()["unseen_grid_check_skipped"] is False
+    assert "cleared the unseen-grid drag bar" in rep_applied.reason
     assert rep_applied.applied is True
     assert rep_applied.passed is True
     assert rep_applied.promotion_eligible is True

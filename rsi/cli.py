@@ -492,7 +492,31 @@ def promote(
     candidate: Annotated[Path, typer.Option("--candidate", help="Candidate *.hull.json path")],
     work_dir: Annotated[Path | None, typer.Option("--work-dir", help="SSD3 scratch work directory")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Check gates and preview without modifying repo")] = False,
-    apply: Annotated[bool, typer.Option("--apply", help="Atomically update hull/kayak-10-9.hull.json if all Tier 0/1+2 gates pass")] = False,
+    apply: Annotated[
+        bool,
+        typer.Option(
+            "--apply",
+            help="Atomically update hull/kayak-10-9.hull.json if all Tier 0/1+2 gates pass and "
+            "--finalist-verification shows the unseen-grid drag check cleared",
+        ),
+    ] = False,
+    finalist_verification: Annotated[
+        Path | None,
+        typer.Option(
+            "--finalist-verification",
+            help="finalist_verification.json (or panel_finalist_ranking.json) written by verify-finalists. "
+            "--apply refuses unless it shows this candidate's design hash cleared the drag bar in both "
+            "poses against the baseline now in the repository",
+        ),
+    ] = None,
+    skip_unseen_grid_check: Annotated[
+        bool,
+        typer.Option(
+            "--skip-unseen-grid-check",
+            help="With --apply: apply without the unseen-grid drag check. Recorded in the summary JSON "
+            "and in the follow-up list",
+        ),
+    ] = False,
     tier2: Annotated[bool, typer.Option("--tier2", help="Run/verify Tier 2 Capytaine & OpenFOAM")] = False,
     quick_tier2: Annotated[bool, typer.Option("--quick-tier2", help="Use quick Capytaine subset (disallowed for --apply)")] = False,
     cfd_dry_run: Annotated[bool, typer.Option("--cfd-dry-run", help="Stage OpenFOAM only (disallowed for --apply)")] = False,
@@ -514,9 +538,17 @@ def promote(
 
     --apply replaces the hull file only; the summary then lists everything else that is derived
     from the baseline hull and the commands that regenerate it.
+
+    The gates here do not measure drag on panel grids the search never used. --apply therefore
+    also needs --finalist-verification (from verify-finalists, against the current baseline), or
+    --skip-unseen-grid-check, which is recorded. A dry run reports the state of that check.
     """
     if dry_run and apply:
         _err("Cannot pass both --dry-run and --apply", code=2)
+    if skip_unseen_grid_check and not apply:
+        _err("--skip-unseen-grid-check requires --apply", code=2)
+    if finalist_verification is not None and not finalist_verification.is_file():
+        _err(f"--finalist-verification file not found: {finalist_verification}", code=2)
     if refresh_references and not apply:
         _err("--refresh-references requires --apply", code=2)
     if not candidate.is_file():
@@ -538,12 +570,14 @@ def promote(
             cfd_mode=cfd_mode,
             tier2_n_jobs=tier2_n_jobs,
             refresh_reference_files=refresh_references,
+            finalist_verification=finalist_verification,
+            skip_unseen_grid_check=skip_unseen_grid_check,
         )
     except Exception as exc:  # noqa: BLE001
         _err(f"Promotion check failed: {exc}", code=1)
 
     payload = {"command": "promote", **report.to_dict()}
-    follow_up = report.follow_up_lines()
+    follow_up = [report.unseen_grid_line(), *report.follow_up_lines()]
     json_on_stdout = emit_json or (out is None and json_out is None)
     _emit_output(
         payload,
@@ -648,8 +682,34 @@ def panel_wave(
 
 @app.command("verify-finalists")
 def verify_finalists_cmd(
-    campaign_dir: Annotated[Path, typer.Option("--campaign-dir", help="Campaign directory holding ledger.jsonl")],
-    top: Annotated[int, typer.Option("--top", help="Feasible hulls with the highest ledger speed gain to verify")] = 10,
+    campaign_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--campaign-dir",
+            help="Campaign directory holding ledger.jsonl. Optional when --candidate and --out-dir are given",
+        ),
+    ] = None,
+    top: Annotated[
+        int,
+        typer.Option("--top", help="Feasible hulls with the highest ledger speed gain to verify (not used with --candidate)"),
+    ] = 10,
+    baseline_hull: Annotated[
+        Path | None,
+        typer.Option(
+            "--baseline-hull",
+            help="Compare with this *.hull.json instead of the repository baseline, for example the "
+            "previous baseline after a promotion. The running pose is this hull's, and its seakeeping "
+            "is computed (Tier 2 cache) for the stage-2 changes. The summary records its design hash",
+        ),
+    ] = None,
+    candidate: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--candidate",
+            help="A *.hull.json to verify (repeatable). With it the ledger's top hulls are not used; "
+            "a file found in a campaign ledger keeps its candidate id and Tier 0/1 metrics",
+        ),
+    ] = None,
     out_dir: Annotated[
         Path | None,
         typer.Option("--out-dir", help="Output directory (default: <campaign-dir>/finalist_verification)"),
@@ -681,13 +741,26 @@ def verify_finalists_cmd(
 ) -> None:
     """Re-measure a campaign's best hulls: drag on unseen panel grids first, then seakeeping.
 
-    Stage 1 decides whether a hull is faster than the repository baseline and reads no seakeeping
-    result. Stage 2 runs the seakeeping gates only for the hulls that cleared the stage-1 bar.
+    Stage 1 decides whether a hull is faster than the comparison baseline (the repository
+    baseline, or --baseline-hull) and reads no seakeeping result. Stage 2 runs the seakeeping
+    gates (Epic 18X floor) only for the hulls that cleared the stage-1 bar, and reports each
+    hull's change against the comparison baseline in every gated seakeeping measure. That change
+    is reported only: it never fails a hull.
+
+    promote --apply reads the result: pass it the finalist_verification.json written here.
     """
     from rsi import finalists as fin
 
-    if not (campaign_dir / "ledger.jsonl").is_file():
+    candidates = list(candidate or [])
+    if campaign_dir is None and not candidates:
+        _err("Give --campaign-dir, or --candidate with --out-dir", code=2)
+    if campaign_dir is None and out_dir is None:
+        _err("--out-dir is required when --campaign-dir is not given", code=2)
+    if not candidates and not (campaign_dir / "ledger.jsonl").is_file():  # type: ignore[operator]
         _err(f"No ledger.jsonl in campaign directory {campaign_dir}", code=2)
+    for label, path in [("--baseline-hull", baseline_hull), *(("--candidate", c) for c in candidates)]:
+        if path is not None and not path.is_file():
+            _err(f"{label} file not found: {path}", code=2)
     if stage not in fin.STAGES:
         _err(f"--stage must be one of {', '.join(fin.STAGES)}, got {stage}", code=2)
     if backend not in fin.BACKENDS:
@@ -700,6 +773,8 @@ def verify_finalists_cmd(
         summary = fin.verify_finalists(
             campaign_dir,
             out_dir,
+            baseline_hull=baseline_hull,
+            candidates=candidates,
             top=top,
             stage=stage,
             stop_after_passes=stop_after_passes,

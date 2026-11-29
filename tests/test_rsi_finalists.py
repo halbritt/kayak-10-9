@@ -147,7 +147,7 @@ def _stage1(rows: list[tuple[str, bool]]) -> dict[str, Any]:
     return {
         "campaign_dir": "/nonexistent/campaign",
         "baseline": {"design_hash": "hash:base"},
-        "bar": {"drag_bar_N": fin.DRAG_BAR_N},
+        "bar": fin.bar_definition(),
         "finalists": [
             {
                 "candidate_id": cid,
@@ -274,3 +274,393 @@ def test_solves_already_on_disk_are_reused_and_a_cut_line_is_ignored(tmp_path: P
     )
     assert set(out) == {"k0", "k1"} and out["k1"]["rw_N"] == [1.0, 2.0, 3.0]
     assert notes == [f"stage 1: 2 of 2 panel solves reused from {cache}"]
+
+
+# --------------------------------------------------------------------------------------------
+# Comparison baseline (--baseline-hull), hull files (--candidate), seakeeping changes
+# --------------------------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_HULL = REPO_ROOT / "hull" / "kayak-10-9.hull.json"
+
+
+def _variant_hull(tmp_path: Path, name: str, sheer_aft_exp: float) -> tuple[Path, str]:
+    """A hull file that differs from the repository baseline in one parameter; (path, design hash)."""
+    from kayakgen.model.hull import Hull
+
+    from rsi.genome import DesignSpace, vector_to_hull
+
+    space = DesignSpace.default()
+    base = Hull.model_validate_json(REPO_HULL.read_text())
+    vec = space.baseline_vector()
+    vec[space.index_by_name()["sheer_aft_exp"]] = sheer_aft_exp
+    hull = vector_to_hull(vec, base, space)
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(hull.model_dump_json(indent=2) + "\n")
+    return path, hull.design_hash()
+
+
+def _fake_stage1_solvers(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any]) -> None:
+    """Replace every solver stage 1 calls; the drag of a hull depends on its file alone."""
+    import numpy as np
+
+    from rsi import panel_hull
+
+    def gain_of(hull_path: str) -> float:
+        return -0.08 if "fast" in Path(hull_path).name else 0.0
+
+    monkeypatch.setattr(fin, "_cupy_importable", lambda: False)
+    monkeypatch.setattr(fin, "_mesh", lambda p: (np.array([[0.0, 0.0, -0.1]]), np.zeros((0, 3), dtype=int)))
+    monkeypatch.setattr(fin.ps, "static_pose", lambda *a, **k: 0.1)
+    monkeypatch.setattr(fin, "_versions", lambda: {"panel_solver_sha256": "f" * 64})
+    monkeypatch.setattr(
+        panel_hull,
+        "tier1_parts",
+        lambda *a, **k: {"friction_by_position_N": [1.0, 1.0, 1.0], "michell_N": [1.0, 1.0, 1.0]},
+    )
+
+    def running_pose(hull_path: Path, *a: Any, **k: Any) -> list[dict[str, float]]:
+        seen["pose_hull"] = str(hull_path)
+        return [{"speed_kn": kn, "sinkage_m": 0.001, "trim_rad": 0.0} for kn in fin.SPEEDS_KN]
+
+    def run_solves(tasks: list[dict[str, Any]], devices: dict[str, str], **k: Any) -> dict[str, dict[str, Any]]:
+        seen["solved_hulls"] = sorted({t["hull_path"] for t in tasks})
+        return {
+            t["key"]: {"key": t["key"], "rw_N": [3.0, 4.0 + gain_of(t["hull_path"]), 6.0], "backend": "numpy"}
+            for t in tasks
+        }
+
+    monkeypatch.setattr(fin, "baseline_running_pose", running_pose)
+    monkeypatch.setattr(fin, "run_solves", run_solves)
+
+
+
+def test_stage1_compares_hull_files_with_a_given_baseline_hull(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+    _fake_stage1_solvers(monkeypatch, seen)
+    old_base, old_hash = _variant_hull(tmp_path, "previous_baseline.hull.json", 2.004)
+    fast, fast_hash = _variant_hull(tmp_path, "stage_best_fast.hull.json", 2.006)
+    # A hull inside another campaign's directory, known to that campaign's ledger.
+    slow, slow_hash = _variant_hull(tmp_path, "old_campaign/candidates/iter007_cand001/candidate.hull.json", 2.008)
+    ledger_rows = [
+        {**_row("baseline", 0, 0.0, design_hash=old_hash)},
+        {**_row("iter007_cand001", 7, 0.031, design_hash=slow_hash), "hull_path": str(slow)},
+    ]
+    (tmp_path / "old_campaign" / "ledger.jsonl").write_text("".join(json.dumps(r) + "\n" for r in ledger_rows))
+
+    out = tmp_path / "out"
+    stage1 = fin.run_stage1(
+        None, out, backend="numpy", baseline_hull=old_base, candidates=[fast, slow, fast], log=lambda _: None
+    )
+
+    repo_hash = fin.hull_design_hash(REPO_HULL)
+    base = stage1["baseline"]
+    assert base["design_hash"] == old_hash != repo_hash
+    assert base["hull_path"] == str(old_base) and base["source"] == "baseline_hull"
+    assert base["repository_baseline_design_hash"] == repo_hash and base["is_repository_baseline"] is False
+    # No campaign directory was read, so nothing can be said about "the campaign's baseline".
+    assert base["campaign_baseline_design_hash"] is None and base["is_campaign_baseline"] is None
+    # The running pose is the given baseline's, and the repository hull was never solved.
+    assert seen["pose_hull"] == str(old_base)
+    assert seen["solved_hulls"] == sorted([str(old_base), str(fast), str(slow)])
+    assert json.loads((out / "baseline_running_pose.json").read_text())["key"].startswith(old_hash)
+
+    assert stage1["selection"] == {"mode": "candidate_files", "top": None, "candidate_files": [str(fast), str(slow), str(fast)]}
+    by_cid = {r["candidate_id"]: r for r in stage1["finalists"]}
+    assert set(by_cid) == {"stage_best_fast", "iter007_cand001"}  # the repeated file counts once
+    f, s = by_cid["stage_best_fast"], by_cid["iter007_cand001"]
+    assert f["design_hash"] == fast_hash and f["clears_bar"] is True and f["unseen_rank"] == 1
+    assert f["in_ledger"] is False and f["ledger_speed_gain_kn"] is None and f["iteration"] is None
+    assert f["ledger_gain_is_against_comparison_baseline"] is None
+    assert s["clears_bar"] is False and s["iteration"] == 7 and s["ledger_speed_gain_kn"] == pytest.approx(0.031)
+    assert s["ledger_path"] == str((tmp_path / "old_campaign" / "ledger.jsonl").resolve())
+    assert s["ledger_baseline_design_hash"] == old_hash and s["ledger_gain_is_against_comparison_baseline"] is True
+    assert json.loads((out / fin.STAGE1_FILE).read_text())["baseline"] == base
+
+    # Stage 2 finds the ledger row of the hull that has one, by design hash.
+    assert set(fin._ledger_rows_for(stage1, None)) == {"iter007_cand001"}
+    summary = fin.build_summary(stage1, None)
+    assert summary["baseline"] == base and summary["selection"]["mode"] == "candidate_files"
+    assert summary["hulls"][0]["design_hash"] == fast_hash
+    assert summary["hulls"][0]["clears_by_family"]["unseen_4grid"]["gain_running_common"] is True
+    text = "\n".join(fin.summary_lines(summary))
+    assert old_hash in text and "NOT the repository baseline" in text
+
+    with pytest.raises(FileNotFoundError):
+        fin.run_stage1(None, out, backend="numpy", candidates=[tmp_path / "missing.hull.json"], log=lambda _: None)
+    with pytest.raises(ValueError):
+        fin.run_stage1(None, out, backend="numpy", log=lambda _: None)
+
+
+def test_is_campaign_baseline_is_about_the_comparison_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+    _fake_stage1_solvers(monkeypatch, seen)
+    old_base, old_hash = _variant_hull(tmp_path, "previous_baseline.hull.json", 2.004)
+    cand, cand_hash = _variant_hull(tmp_path, "camp/candidates/c1/candidate.hull.json", 2.006)
+    camp = tmp_path / "camp"
+    rows = [_row("baseline", 0, 0.0, design_hash=old_hash), {**_row("c1", 1, 0.02, design_hash=cand_hash), "hull_path": str(cand)}]
+    (camp / "ledger.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    # Against the repository baseline, which this campaign did not search from.
+    notes: list[str] = []
+    repo = fin.run_stage1(camp, tmp_path / "o1", top=1, backend="numpy", log=notes.append)["baseline"]
+    assert repo["source"] == "repository" and repo["is_repository_baseline"] is True
+    assert repo["design_hash"] == repo["repository_baseline_design_hash"] == fin.hull_design_hash(REPO_HULL)
+    assert repo["campaign_baseline_design_hash"] == old_hash and repo["is_campaign_baseline"] is False
+    assert any("not the hull this campaign searched from" in n for n in notes)
+    assert seen["pose_hull"] == str(REPO_HULL)
+
+    # Against the hull the campaign did search from.
+    notes.clear()
+    stage1 = fin.run_stage1(camp, tmp_path / "o2", top=1, backend="numpy", baseline_hull=old_base, log=notes.append)
+    assert stage1["baseline"]["is_campaign_baseline"] is True and stage1["baseline"]["is_repository_baseline"] is False
+    assert not any("not the hull this campaign searched from" in n for n in notes)
+    assert stage1["finalists"][0]["ledger_gain_is_against_comparison_baseline"] is True
+    assert stage1["selection"] == {"mode": "ledger_top", "top": 1, "candidate_files": []}
+
+
+def test_stage2_refuses_a_ranking_made_against_another_baseline(tmp_path: Path) -> None:
+    old_base, old_hash = _variant_hull(tmp_path, "previous_baseline.hull.json", 2.004)
+    out = tmp_path / "out"
+    out.mkdir()
+    stage1 = _stage1([("s1", True)])
+    stage1["baseline"] = {"design_hash": old_hash, "hull_path": str(old_base), "is_repository_baseline": False}
+    (out / fin.STAGE1_FILE).write_text(json.dumps(stage1))
+    calls: list[str] = []
+    seak_fn, gate_fn = _stage2_stubs(set(), calls)
+
+    def seak_any(hull_path: Path, work_dir: Path, baseline: Any, n_jobs: int) -> _Seak:
+        return _SeakRows() if "comparison_baseline" in work_dir.name else seak_fn(hull_path, work_dir, baseline, n_jobs)
+
+    with pytest.raises(ValueError, match="another baseline hull"):  # no --baseline-hull: the repository's
+        fin.verify_finalists(None, out, stage="2", candidates=[old_base], seakeeping_fn=seak_any, gate_fn=gate_fn, log=lambda _: None)
+    summary = fin.verify_finalists(
+        None, out, stage="2", baseline_hull=old_base, candidates=[old_base], seakeeping_fn=seak_any, gate_fn=gate_fn, log=lambda _: None
+    )
+    assert calls == ["s1"] and summary["verified"] == ["s1"] and summary["baseline"]["design_hash"] == old_hash
+    with pytest.raises(ValueError):
+        fin.verify_finalists(None, None, candidates=[old_base])
+
+
+def _seak_rows(scale: dict[tuple[float, str], dict[str, float]] | None = None) -> list[dict[str, Any]]:
+    """One row per gated condition with round baseline values, scaled per (speed, heading)."""
+    rows = []
+    for speed, heading, sea in fin.gated_seakeeping_conditions():
+        vals = {"bow_dips_per_min": 4.0, "seat_acc_rms_ms2": 0.5, "roll_sig_deg": 2.0, "pitch_sig_deg": 5.0, "heave_sig_cm": 9.0}
+        for name, factor in ((scale or {}).get((speed, heading)) or {}).items():
+            vals[name] *= factor
+        rows.append({"speed_kn": speed, "heading": heading, "sea": sea, **vals})
+    return rows
+
+
+def test_seakeeping_changes_cover_the_gated_measures_as_value_and_percent() -> None:
+    base = _seak_rows()
+    hull = _seak_rows(
+        {
+            (5.7, "head"): {"bow_dips_per_min": 1.063, "seat_acc_rms_ms2": 0.98},
+            (4.5, "head"): {"bow_dips_per_min": 1.02, "roll_sig_deg": 3.0},  # roll is not gated in head seas
+            (4.5, "following"): {"roll_sig_deg": 1.10, "pitch_sig_deg": 0.9},
+        }
+    )
+    ch = fin.seakeeping_changes(hull, base)
+    assert len(ch["conditions"]) == 16 and ch["missing"] == []
+    head = next(c for c in ch["conditions"] if c["speed_kn"] == 5.7 and c["heading"] == "head")
+    assert set(head["measures"]) == {"bow_dips_per_min", "seat_acc_rms_ms2"}
+    assert head["measures"]["bow_dips_per_min"] == {"hull": pytest.approx(4.252), "baseline": 4.0, "delta": pytest.approx(0.252), "pct": pytest.approx(6.3)}
+    astern = next(c for c in ch["conditions"] if c["heading"] == "stern_quarter")
+    assert set(astern["measures"]) == {"pitch_sig_deg", "bow_dips_per_min", "seat_acc_rms_ms2", "roll_sig_deg"}
+
+    worst = ch["worst"]
+    assert set(worst) == set(fin.SEAKEEPING_MEASURES)
+    assert worst["bow_dips_per_min"]["by_pct"]["pct"] == pytest.approx(6.3)
+    assert (worst["bow_dips_per_min"]["by_pct"]["speed_kn"], worst["bow_dips_per_min"]["by_pct"]["heading"]) == (5.7, "head")
+    assert worst["seat_acc_rms_ms2"]["by_pct"]["pct"] == pytest.approx(0.0)  # the worst is "no change"
+    assert worst["roll_sig_deg"]["by_pct"]["pct"] == pytest.approx(10.0)  # the ungated head-sea roll is not read
+    assert worst["roll_sig_deg"]["conditions_compared"] == 8 and worst["bow_dips_per_min"]["conditions_compared"] == 16
+    assert worst["pitch_sig_deg"]["by_pct"]["pct"] == pytest.approx(0.0)
+    line = fin.worst_changes_text(worst)
+    assert "bow dips +6.3 % (+0.25/min: 4.25 against 4.00 at 5.7 kn head, " in line
+    assert "roll +10.0 % (+0.20 deg" in line and "pitch +0.0 %" in line and "seat accel +0.0 %" in line
+    assert len(fin.seakeeping_change_lines(ch)) == 16
+
+    # A zero baseline value has no percentage; the absolute change still shows. A missing row is named.
+    zero = [dict(r, bow_dips_per_min=0.0) for r in base]
+    ch0 = fin.seakeeping_changes(hull, zero)
+    assert ch0["worst"]["bow_dips_per_min"]["by_pct"] is None
+    assert ch0["worst"]["bow_dips_per_min"]["by_delta"]["delta"] == pytest.approx(4.252)
+    assert "bow dips n/a % (+4.25/min" in fin.worst_changes_text(ch0["worst"])
+    cut = fin.seakeeping_changes(hull[1:], base)
+    assert {m["missing"] for m in cut["missing"]} == {"hull"} and len(cut["missing"]) == 2
+    json.dumps(ch0, allow_nan=False)
+
+
+def test_gated_measures_are_the_ones_the_gates_limit() -> None:
+    """Every seak_<measure>_<condition> gate rsi.gates writes has a reported change, and no other."""
+    import inspect
+
+    from rsi import gates
+
+    src = inspect.getsource(gates.evaluate_gates)
+    gate_field = {"pitch": "pitch_sig_deg", "bow_dips": "bow_dips_per_min", "seat_acc": "seat_acc_rms_ms2", "roll": "roll_sig_deg"}
+    for short, name in gate_field.items():
+        assert f'f"seak_{short}_{{tag}}"' in src and name in fin.SEAKEEPING_MEASURES
+    assert src.count('f"seak_') - src.count('f"seak_missing_') - src.count('f"seak_floor_missing_') == 6  # 4 astern + 2 ahead
+    for heading in gates.SEAKEEPING_ASTERN_HEADINGS:
+        assert set(fin.gated_seakeeping_fields(heading)) == set(gate_field.values())
+    for heading in ("head", "bow_quarter"):
+        assert set(fin.gated_seakeeping_fields(heading)) == {"bow_dips_per_min", "seat_acc_rms_ms2"}
+    assert {c[1] for c in fin.gated_seakeeping_conditions()} == {"head", "bow_quarter", *gates.SEAKEEPING_ASTERN_HEADINGS}
+
+
+@dataclass
+class _SeakRows(_Seak):
+    rows: tuple[dict[str, Any], ...] = ()
+
+
+def test_stage2_reports_the_change_against_the_published_reference_and_never_fails_on_it(tmp_path: Path) -> None:
+    from rsi.baseline import load_baseline_reference
+
+    ref = load_baseline_reference()
+    stage1 = _stage1([("worse", True), ("gatefail", True)])
+    stage1["baseline"] = {"design_hash": ref.design_hash, "hull_path": str(REPO_HULL), "is_repository_baseline": True, "source": "repository"}
+    published = {(r.speed_kn, r.heading, r.sea): r.to_dict() for r in ref.capytaine.rows_225}
+    calls: list[str] = []
+
+    def seak_fn(hull_path: Path, work_dir: Path, baseline: Any, n_jobs: int) -> _SeakRows:
+        calls.append(work_dir.name)
+        rows = []
+        for key in fin.gated_seakeeping_conditions():
+            row = dict(published[key])
+            row["bow_dips_per_min"] *= 1.5  # far worse than our own baseline in every condition
+            rows.append(row)
+        return _SeakRows(rows=tuple(rows))
+
+    def gate_fn(entry: dict[str, Any], baseline: Any, seak: Any) -> _Gate:
+        bad = entry["candidate_id"] == "gatefail"
+        return _Gate(passed=not bad, violations=[_Violation("seak_bow_dips_5.7kn_head_steep")] if bad else [])
+
+    notes: list[str] = []
+    stage2 = fin.run_stage2(stage1, {}, tmp_path, ref, seakeeping_fn=seak_fn, gate_fn=gate_fn, log=notes.append)
+    # The published reference is read; the baseline's seakeeping is not computed.
+    assert calls == ["worse", "gatefail"]
+    comp = stage2["seakeeping_comparison"]
+    assert comp["source"] == fin.PUBLISHED_SEAKEEPING_SOURCE and "rsi-seakeeping-reference.json" in comp["detail"]
+    assert comp["design_hash"] == ref.design_hash and comp["error"] is None and "reported only" in comp["rule"]
+    assert comp["outer_stl_sha256"] == ref.capytaine.outer_stl_sha256
+    # +50 % bow dips against our own baseline is reported and does not fail the hull.
+    assert stage2["passed"] == ["worse"] and stage2["failed"] == ["gatefail"]
+    worse = stage2["checked"][0]
+    assert worse["passed"] is True and worse["judged_on"] == "all repository gates"
+    assert worse["seakeeping_vs_baseline"]["worst"]["bow_dips_per_min"]["by_pct"]["pct"] == pytest.approx(50.0)
+    assert worse["seakeeping_vs_baseline"]["worst"]["seat_acc_rms_ms2"]["by_pct"]["pct"] == pytest.approx(0.0)
+    assert any("worst per measure: bow dips +50.0 %" in n for n in notes)
+    assert sum("kn head, " in n or "kn following, " in n for n in notes) >= 8  # the per-condition lines
+
+    summary = fin.build_summary(stage1, stage2)
+    assert summary["verified"] == ["worse"] and summary["seakeeping_comparison"] == comp
+    h = summary["hulls"][0]
+    assert h["seakeeping_worst_vs_baseline"]["bow_dips_per_min"]["by_pct"]["pct"] == pytest.approx(50.0)
+    lines = fin.summary_lines(summary)
+    line = next(ln for ln in lines if ln.startswith("worse:"))
+    assert "seakeeping gates passed" in line and "reported, not a gate" in line
+    for label in ("bow dips +50.0 %", "seat accel +0.0 %", "roll ", "pitch "):
+        assert label in line
+    assert any(ln.startswith("baseline seakeeping: published_reference") for ln in lines)
+    assert "REJECTED" in next(ln for ln in lines if ln.startswith("gatefail:"))
+    json.dumps(summary, allow_nan=False)
+
+
+def test_stage2_computes_the_seakeeping_of_another_baseline_hull(tmp_path: Path) -> None:
+    stage1 = _stage1([("s1", True), ("s2", True)])
+    stage1["baseline"] = {
+        "design_hash": "sha256:" + "ab" * 32,
+        "hull_path": "/nonexistent/previous_baseline.hull.json",
+        "is_repository_baseline": False,
+        "source": "baseline_hull",
+    }
+    calls: list[tuple[str, str]] = []
+
+    def seak_fn(hull_path: Path, work_dir: Path, baseline: Any, n_jobs: int) -> _SeakRows:
+        calls.append((Path(hull_path).name, work_dir.name))
+        if "previous_baseline" in Path(hull_path).name:
+            return _SeakRows(rows=tuple(_seak_rows()))
+        return _SeakRows(rows=tuple(_seak_rows({(5.7, "head"): {"bow_dips_per_min": 1.063}})))
+
+    def gate_fn(entry: dict[str, Any], baseline: Any, seak: Any) -> _Gate:
+        # s2 is slower than the hull now in the repository: a repository gate, not a seakeeping gate.
+        if entry["candidate_id"] == "s2":
+            return _Gate(passed=False, violations=[_Violation("kn_225_60w")])
+        return _Gate(passed=True)
+
+    stage2 = fin.run_stage2(stage1, {}, tmp_path, object(), seakeeping_fn=seak_fn, gate_fn=gate_fn, log=lambda _: None)
+    # The baseline is solved once, first, in its own directory named by its design hash.
+    assert calls == [
+        ("previous_baseline.hull.json", "comparison_baseline_" + "ab" * 8),
+        ("s1.hull.json", "s1"),
+        ("s2.hull.json", "s2"),
+    ]
+    comp = stage2["seakeeping_comparison"]
+    assert comp["source"] == fin.COMPUTED_SEAKEEPING_SOURCE and comp["design_hash"] == "sha256:" + "ab" * 32
+    assert "Tier 2 cache" in comp["detail"] and comp["error"] is None
+    assert len(stage2["baseline_seakeeping_rows"]) == 16
+    for rec in stage2["checked"]:
+        assert rec["seakeeping_vs_baseline"]["worst"]["bow_dips_per_min"]["by_pct"]["pct"] == pytest.approx(6.3)
+        assert rec["judged_on"] == "seakeeping gates only" and rec["tier01_metrics_source"] == "computed"
+    assert stage2["passed"] == ["s1", "s2"]
+    assert stage2["checked"][1]["violations_not_deciding"] == ["kn_225_60w"]
+    summary = fin.build_summary(stage1, stage2)
+    s2 = summary["hulls"][1]
+    assert s2["seakeeping"] == "passed" and s2["seakeeping_violations"] == [] and "kn_225_60w" in s2["verdict"]
+    assert "do not decide here" in s2["verdict"]
+
+    # A baseline whose seakeeping fails leaves the gate verdicts standing and says why there is no change.
+    def seak_bad_base(hull_path: Path, work_dir: Path, baseline: Any, n_jobs: int) -> _SeakRows:
+        if "previous_baseline" in Path(hull_path).name:
+            return _SeakRows(valid=False, error="lid mesh failed")
+        return _SeakRows(rows=tuple(_seak_rows()))
+
+    stage2 = fin.run_stage2(stage1, {}, tmp_path, object(), seakeeping_fn=seak_bad_base, gate_fn=gate_fn, log=lambda _: None)
+    assert "lid mesh failed" in stage2["seakeeping_comparison"]["error"]
+    assert stage2["checked"][0]["passed"] is True and stage2["checked"][0]["seakeeping_vs_baseline"] is None
+    text = "\n".join(fin.summary_lines(fin.build_summary(stage1, stage2)))
+    assert "UNAVAILABLE" in text and "change against the baseline: not available" in text
+
+    # No survivor: nothing is solved, the baseline included.
+    calls.clear()
+    none = _stage1([("x1", False)])
+    none["baseline"] = stage1["baseline"]
+    stage2 = fin.run_stage2(none, {}, tmp_path, object(), seakeeping_fn=seak_fn, gate_fn=gate_fn, log=lambda _: None)
+    assert calls == [] and stage2["seakeeping_comparison"] is None
+
+
+def test_cli_verify_finalists_accepts_hull_files_and_a_baseline_hull(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = CliRunner()
+    res = runner.invoke(app, ["verify-finalists"])
+    assert res.exit_code == 2 and "--campaign-dir" in res.output
+    res = runner.invoke(app, ["verify-finalists", "--candidate", str(REPO_HULL)])
+    assert res.exit_code == 2 and "--out-dir" in res.output
+    for flag in ("--baseline-hull", "--candidate"):
+        other = "--candidate" if flag == "--baseline-hull" else "--baseline-hull"
+        res = runner.invoke(
+            app, ["verify-finalists", "--out-dir", str(tmp_path), flag, str(tmp_path / "missing.hull.json"), other, str(REPO_HULL)]
+        )
+        assert res.exit_code == 2 and f"{flag} file not found" in res.output
+
+    seen: dict[str, Any] = {}
+
+    def fake_verify(campaign_dir: Any, out_dir: Any, **kw: Any) -> dict[str, Any]:
+        seen.update(kw, campaign_dir=campaign_dir, out_dir=out_dir)
+        return {**fin.build_summary(_stage1([("s1", True)]), None), "out_dir": str(out_dir)}
+
+    monkeypatch.setattr(fin, "verify_finalists", fake_verify)
+    a, b = tmp_path / "a.hull.json", tmp_path / "b.hull.json"
+    for p in (a, b):
+        p.write_text("{}")
+    res = runner.invoke(
+        app,
+        ["verify-finalists", "--out-dir", str(tmp_path / "o"), "--baseline-hull", str(REPO_HULL), "--candidate", str(a), "--candidate", str(b), "--stage", "1"],
+    )
+    assert res.exit_code == 0, res.output
+    assert seen["campaign_dir"] is None and seen["baseline_hull"] == REPO_HULL and seen["candidates"] == [a, b]
+    assert "NOT RUN" in res.output
