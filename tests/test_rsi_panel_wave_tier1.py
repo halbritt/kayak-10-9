@@ -165,7 +165,7 @@ def test_panel_wave_guards_stale_ref_drift_resume_and_sanity(
 
     # 4. Resume rejects solver_sha/grid/precision mismatch, and fresh baseline drift raises RuntimeError.
     bad_dir = tmp_path / "drift"
-    monkeypatch.setattr(ev_mod, "_cupy_usable", lambda: False)
+    monkeypatch.setattr(ev_mod, "_cupy_usable", lambda _gpu_device=0: False)
     with pytest.raises(RuntimeError, match="drifted"):
         with monkeypatch.context() as mp:
             mp.setattr(ps_mod, "static_pose", lambda V, F, vol, trim=0.0: 0.05)
