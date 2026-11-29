@@ -98,11 +98,43 @@ class LoadEvalMetrics:
     bwl_cm: float
     wet_m2: float
     gm_cm: float
-    gz_mm: tuple[float, float, float]
+    gz_mm: tuple[float, float, float] | None
     lcg_m: float
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+STAGE_KEYS: tuple[str, ...] = (
+    "mesh",
+    "geometric_gates",
+    "hydrostatics",
+    "gz",
+    "friction",
+    "panel_solve",
+    "total",
+)
+
+
+def _make_stage_seconds(**vals: float) -> dict[str, float]:
+    out = {k: round(float(vals.get(k, 0.0)), 4) for k in STAGE_KEYS}
+    return out
+
+
+def _extract_tier0_form_fields(fm: Any) -> dict[str, Any]:
+    return {
+        "waterline_hollow_max_deg": float(fm.waterline_hollow_max_deg),
+        "plan_hollow_max_deg": (
+            None if fm.plan_hollow_max_deg is None else float(fm.plan_hollow_max_deg)
+        ),
+        "upper_hollow_max_deg": float(fm.upper_hollow_max_deg),
+        "upper_knuckle_max_deg": float(fm.upper_knuckle_max_deg),
+        "waterline_knuckle_max_deg": float(fm.waterline_knuckle_max_deg),
+        "foot_clear_height_m": float(fm.foot_clear_height_m),
+        "foot_clear_width_m": float(fm.foot_clear_width_m),
+        "catch_zone_max_beam_m": float(fm.catch_zone_max_beam_m),
+        "catch_zone_max_upper_beam_m": float(fm.catch_zone_max_upper_beam_m),
+    }
 
 
 @dataclass(frozen=True)
@@ -176,6 +208,8 @@ class CandidateMetrics:
     shell_area_m2: float | None = None
     aft_coaming_above_225wl_cm: float | None = None
     rear_deck_above_225wl_cm: float | None = None
+    rejected_stage: str | None = None
+    stage_seconds: dict[str, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -554,6 +588,9 @@ def prepare_tier0_tier1_cpu(
     panel_backend: str = "auto",
     gpu_device: int | None = None,
     gate_relaxation: Any | None = None,
+    stop_early: bool = False,
+    include_michell: bool = True,
+    skip_tier0_hydro_gz: bool = False,
 ) -> tuple[CandidateMetrics, tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]] | None]:
     """Run CPU Tier 0/1 geometry, hydrostatics, stability, friction, and Michell evaluation.
 
@@ -574,13 +611,19 @@ def prepare_tier0_tier1_cpu(
         else active_seat_lcg_m
     )
     t0 = time.monotonic()
+    t_mesh = 0.0
+    t_geom = 0.0
+    t_hydro = 0.0
+    t_gz = 0.0
+    t_fric = 0.0
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
     hull_path = work / "candidate.hull.json"
     hull_path.write_text(hull.model_dump_json(indent=2) + "\n")
     d_hash = hull.design_hash()
 
-    def _fail(msg: str, **partial: Any) -> tuple[CandidateMetrics, None]:
+    def _fail(msg: str, *, rejected_stage: str | None = None, **partial: Any) -> tuple[CandidateMetrics, None]:
+        tot = time.monotonic() - t0
         return (
             CandidateMetrics(
                 valid=False,
@@ -588,128 +631,117 @@ def prepare_tier0_tier1_cpu(
                 design_hash=d_hash,
                 hull_json_path=str(hull_path),
                 mesh_resolution=mesh_resolution,
-                elapsed_s=round(time.monotonic() - t0, 3),
+                elapsed_s=round(tot, 3),
                 skip_resistance=skip_resistance,
+                rejected_stage=rejected_stage,
+                stage_seconds=_make_stage_seconds(
+                    mesh=t_mesh,
+                    geometric_gates=t_geom,
+                    hydrostatics=t_hydro,
+                    gz=t_gz,
+                    friction=t_fric,
+                    panel_solve=0.0,
+                    total=tot,
+                ),
                 **partial,
             ),
             None,
         )
 
-    # Tier 0: kayakgen form metrics (plus optional full Tier 0 hydrostatics/resistance/GZ)
-    try:
-        fm = evaluate_form_metrics(
-            hull,
-            catch_zone_forward_m=(0.8, 1.2),
-            foot_box_width_m=0.28,
-            foot_box_height_m=0.25,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return _fail(f"evaluate_form_metrics exception: {exc}")
-
-    if fm.class_length_beam_ratio is None or fm.waterline_hollow_max_deg is None:
-        return _fail("evaluate_form_metrics returned incomplete waterline metrics")
-
-    if fast_tier0:
-        wl_fast_lim = 0.025 + (
-            float(gate_relaxation.delta)
-            if gate_relaxation is not None and getattr(gate_relaxation, "gate", None) == "kayakgen_waterline_hollow"
-            else 0.0
-        )
-        if float(fm.waterline_hollow_max_deg) >= wl_fast_lim:
-            return _fail(
-                f"fast_tier0 waterline_hollow_max_deg={float(fm.waterline_hollow_max_deg):.4f} >= {wl_fast_lim:.4f}",
-                waterline_hollow_max_deg=float(fm.waterline_hollow_max_deg),
+    def _eval_tier0_fields() -> tuple[dict[str, Any] | None, CandidateMetrics | None]:
+        nonlocal t_geom
+        t_f0 = time.monotonic()
+        try:
+            fm = evaluate_form_metrics(
+                hull,
+                catch_zone_forward_m=(0.8, 1.2),
+                foot_box_width_m=0.28,
+                foot_box_height_m=0.25,
             )
-        tier0_fields: dict[str, Any] = {
-            "waterline_hollow_max_deg": float(fm.waterline_hollow_max_deg),
-            "plan_hollow_max_deg": (
-                None if fm.plan_hollow_max_deg is None else float(fm.plan_hollow_max_deg)
-            ),
-            "upper_hollow_max_deg": float(fm.upper_hollow_max_deg),
-            "upper_knuckle_max_deg": float(fm.upper_knuckle_max_deg),
-            "waterline_knuckle_max_deg": float(fm.waterline_knuckle_max_deg),
-            "foot_clear_height_m": float(fm.foot_clear_height_m),
-            "foot_clear_width_m": float(fm.foot_clear_width_m),
-            "catch_zone_max_beam_m": float(fm.catch_zone_max_beam_m),
-            "catch_zone_max_upper_beam_m": float(fm.catch_zone_max_upper_beam_m),
-        }
-    else:
+        except Exception as exc:  # noqa: BLE001
+            t_geom += time.monotonic() - t_f0
+            return None, _fail(f"evaluate_form_metrics exception: {exc}", rejected_stage="geometric_gates")[0]
+        if fm.class_length_beam_ratio is None or fm.waterline_hollow_max_deg is None:
+            t_geom += time.monotonic() - t_f0
+            return None, _fail("evaluate_form_metrics returned incomplete waterline metrics", rejected_stage="geometric_gates")[0]
+        fields = _extract_tier0_form_fields(fm)
+        if fast_tier0:
+            wl_fast_lim = 0.025 + (
+                float(gate_relaxation.delta)
+                if gate_relaxation is not None and getattr(gate_relaxation, "gate", None) == "kayakgen_waterline_hollow"
+                else 0.0
+            )
+            if not stop_early and float(fm.waterline_hollow_max_deg) >= wl_fast_lim:
+                t_geom += time.monotonic() - t_f0
+                return None, _fail(
+                    f"fast_tier0 waterline_hollow_max_deg={float(fm.waterline_hollow_max_deg):.4f} >= {wl_fast_lim:.4f}",
+                    rejected_stage="geometric_gates",
+                    waterline_hollow_max_deg=float(fm.waterline_hollow_max_deg),
+                )[0]
+            t_geom += time.monotonic() - t_f0
+            return fields, None
+        if skip_tier0_hydro_gz:
+            t_geom += time.monotonic() - t_f0
+            return fields, None
+
         lc_225 = _make_load_case_225()
         try:
             st = solve_target_draft(hull, lc_225)
         except Exception as exc:  # noqa: BLE001
-            return _fail(f"solve_target_draft exception: {exc}")
-
+            t_geom += time.monotonic() - t_f0
+            return None, _fail(f"solve_target_draft exception: {exc}")[0]
         if st.status != "converged" or st.sinkage_m is None:
-            return _fail(f"solve_target_draft not converged: status={st.status}, warnings={st.warnings}")
-
+            t_geom += time.monotonic() - t_f0
+            return None, _fail(f"solve_target_draft not converged: status={st.status}, warnings={st.warnings}")[0]
         pose = OperatingPose(sinkage_m=float(st.sinkage_m), trim_angle_deg=float(st.trim_angle_deg or 0.0))
         try:
             kg_hydro = evaluate_hydrostatics(hull, pose=pose, density_kg_m3=lc_225.seawater_density_kg_m3)
         except Exception as exc:  # noqa: BLE001
-            return _fail(f"evaluate_hydrostatics exception: {exc}")
-
-        if (
-            kg_hydro.GM0_m is None
-            or "operating_pose_dry" in kg_hydro.notes
-            or "operating_pose_fully_submerged" in kg_hydro.notes
-        ):
-            return _fail(
-                f"invalid kayakgen hydrostatics at pose: GM0={kg_hydro.GM0_m}, notes={kg_hydro.notes}"
-            )
-
+            t_geom += time.monotonic() - t_f0
+            return None, _fail(f"evaluate_hydrostatics exception: {exc}")[0]
+        if kg_hydro.GM0_m is None or "operating_pose_dry" in kg_hydro.notes or "operating_pose_fully_submerged" in kg_hydro.notes:
+            t_geom += time.monotonic() - t_f0
+            return None, _fail(f"invalid kayakgen hydrostatics at pose: GM0={kg_hydro.GM0_m}, notes={kg_hydro.notes}")[0]
         kg_rt: dict[str, float] | None = None
         if not skip_resistance:
             try:
-                curve = resistance_curve(
-                    hull,
-                    V_knots=KAYAKGEN_RES_SPEEDS_KN,
-                    n_stations=400,
-                    n_depths=20,
-                    n_theta=30,
-                    pose=pose,
-                )
+                curve = resistance_curve(hull, V_knots=KAYAKGEN_RES_SPEEDS_KN, n_stations=400, n_depths=20, n_theta=30, pose=pose)
                 rt_arr = np.asarray(curve.Rt_N, dtype=float)
                 if not np.all(np.isfinite(rt_arr)):
-                    return _fail("non-finite kayakgen resistance_curve output")
+                    t_geom += time.monotonic() - t_f0
+                    return None, _fail("non-finite kayakgen resistance_curve output")[0]
                 kg_rt = {f"{float(v):.1f}": float(r) for v, r in zip(curve.V_knots, rt_arr)}
             except Exception as exc:  # noqa: BLE001
-                return _fail(f"resistance_curve exception: {exc}")
-
+                t_geom += time.monotonic() - t_f0
+                return None, _fail(f"resistance_curve exception: {exc}")[0]
         try:
             gz_block = build_high_angle_gz_block(hull, lc_225, heel_grid_deg=(10.0, 20.0, 30.0))
         except Exception as exc:  # noqa: BLE001
-            return _fail(f"build_high_angle_gz_block exception: {exc}")
-
+            t_geom += time.monotonic() - t_f0
+            return None, _fail(f"build_high_angle_gz_block exception: {exc}")[0]
         if gz_block.get("available") is not True or gz_block.get("summary") is None:
-            return _fail(f"high_angle_gz unavailable: {gz_block.get('unavailable_reason')}")
-        kg_gz_mm = {
-            str(int(round(float(pt["heel_deg"])))): float(pt["gz_m"]) * 1000.0
-            for pt in gz_block["heel_points"]
-        }
-
-        tier0_fields = {
-            "kg_equilibrium_draft_m": (
-                None if st.equilibrium_draft_m is None else float(st.equilibrium_draft_m)
-            ),
+            t_geom += time.monotonic() - t_f0
+            return None, _fail(f"high_angle_gz unavailable: {gz_block.get('unavailable_reason')}")[0]
+        kg_gz_mm = {str(int(round(float(pt["heel_deg"])))): float(pt["gz_m"]) * 1000.0 for pt in gz_block["heel_points"]}
+        t_geom += time.monotonic() - t_f0
+        fields.update({
+            "kg_equilibrium_draft_m": (None if st.equilibrium_draft_m is None else float(st.equilibrium_draft_m)),
             "kg_sinkage_m": float(st.sinkage_m),
             "kg_wetted_surface_m2": float(kg_hydro.wetted_surface_m2),
             "kg_gm0_m": float(kg_hydro.GM0_m),
             "kg_lcb_frac": float(kg_hydro.LCB_frac),
             "kg_rt_N": kg_rt,
-            "waterline_hollow_max_deg": float(fm.waterline_hollow_max_deg),
-            "plan_hollow_max_deg": (
-                None if fm.plan_hollow_max_deg is None else float(fm.plan_hollow_max_deg)
-            ),
-            "upper_hollow_max_deg": float(fm.upper_hollow_max_deg),
-            "upper_knuckle_max_deg": float(fm.upper_knuckle_max_deg),
-            "waterline_knuckle_max_deg": float(fm.waterline_knuckle_max_deg),
-            "foot_clear_height_m": float(fm.foot_clear_height_m),
-            "foot_clear_width_m": float(fm.foot_clear_width_m),
-            "catch_zone_max_beam_m": float(fm.catch_zone_max_beam_m),
-            "catch_zone_max_upper_beam_m": float(fm.catch_zone_max_upper_beam_m),
             "kg_high_angle_gz_mm": kg_gz_mm,
-        }
+        })
+        return fields, None
+
+    tier0_fields: dict[str, Any] = {}
+    if not stop_early:
+        res_t0, fail_m = _eval_tier0_fields()
+        if fail_m is not None:
+            return fail_m, None
+        assert res_t0 is not None
+        tier0_fields = res_t0
 
     # Tier 1: SculptedKayakSurface finished closed outer shell
     _ensure_cad_on_path()
@@ -720,6 +752,7 @@ def prepare_tier0_tier1_cpu(
     from hydro import G, KN, NU_SEAWATER, float_at, half_breadth_grid, ittc57
     from inspect_fairness import cut_line, section_curve, turns
 
+    t_m0 = time.monotonic()
     try:
         surf = SculptedKayakSurface(
             hull_path, n_stations=mesh_resolution[0], n_hull_half=mesh_resolution[1]
@@ -729,14 +762,17 @@ def prepare_tier0_tier1_cpu(
         closed = trimesh.util.concatenate((hull_shell, deck_shell))
         closed.merge_vertices(merge_tex=True, merge_norm=True)
     except Exception as exc:  # noqa: BLE001
-        return _fail(f"SculptedKayakSurface build exception: {exc}", **tier0_fields)
+        t_mesh += time.monotonic() - t_m0
+        return _fail(f"SculptedKayakSurface build exception: {exc}", rejected_stage="mesh", **tier0_fields)
 
     is_wt = bool(closed.is_watertight)
     is_vol = bool(closed.is_volume)
     n_faces = int(len(closed.faces))
     if not is_wt or not is_vol or n_faces == 0:
+        t_mesh += time.monotonic() - t_m0
         return _fail(
             f"Closed shell invalid: is_watertight={is_wt}, is_volume={is_vol}, faces={n_faces}",
+            rejected_stage="mesh",
             is_watertight=is_wt,
             is_volume=is_vol,
             n_faces=n_faces,
@@ -750,13 +786,17 @@ def prepare_tier0_tier1_cpu(
     l_oa_m = float(np.ptp(V[:, 0]))
     b_oa_cm = float(np.ptp(V[:, 1]) * 100.0)
     shell_area_m2 = round(float(closed.area), 6)
+    t_mesh += time.monotonic() - t_m0
 
+    t_g0 = time.monotonic()
     r4 = trimesh.intersections.mesh_plane(
         closed, [0.0, 0.0, 1.0], [0.0, 0.0, z_min_m + 0.1016]
     ).reshape(-1, 3)
     if len(r4) < 4:
+        t_geom += time.monotonic() - t_g0
         return _fail(
             "4-inch waterline slice returned insufficient points",
+            rejected_stage="geometric_gates",
             is_watertight=is_wt,
             is_volume=is_vol,
             n_faces=n_faces,
@@ -767,7 +807,8 @@ def prepare_tier0_tier1_cpu(
     l4_m = float(np.ptp(r4[:, 0]))
     b4_m = float(np.ptp(r4[:, 1]))
     if b4_m <= 1e-6 or not (math.isfinite(l4_m) and math.isfinite(b4_m)):
-        return _fail("Degenerate 4-inch waterline dimensions", **tier0_fields)
+        t_geom += time.monotonic() - t_g0
+        return _fail("Degenerate 4-inch waterline dimensions", rejected_stage="geometric_gates", **tier0_fields)
 
     sr_4in_exact = l4_m / b4_m
     sr_4in = round(sr_4in_exact, 2)
@@ -787,7 +828,9 @@ def prepare_tier0_tier1_cpu(
             closed, surf.L, z_min_m, cut_line, turns, section_curve
         )
     except Exception as exc:  # noqa: BLE001
-        return _fail(f"Mesh fairness evaluation failed: {exc}", **tier0_fields)
+        t_geom += time.monotonic() - t_g0
+        return _fail(f"Mesh fairness evaluation failed: {exc}", rejected_stage="geometric_gates", **tier0_fields)
+    t_geom += time.monotonic() - t_g0
 
     loads_eval: dict[int, LoadEvalMetrics] = {}
     catch_widths_mm: tuple[float, ...] | None = None
@@ -811,9 +854,99 @@ def prepare_tier0_tier1_cpu(
     aft_coaming_above_225wl_cm: float | None = None
     rear_deck_above_225wl_cm: float | None = None
 
-    def _michell_and_rf(r_up: dict[str, Any], lb: int) -> tuple[np.ndarray, np.ndarray]:
+    def _build_metrics(*, rejected_stage: str | None = None) -> CandidateMetrics:
+        tot = time.monotonic() - t0
+        return CandidateMetrics(
+            valid=True,
+            error=None,
+            design_hash=d_hash,
+            hull_json_path=str(hull_path),
+            mesh_resolution=mesh_resolution,
+            elapsed_s=round(tot, 3),
+            skip_resistance=skip_resistance,
+            is_watertight=is_wt,
+            is_volume=is_vol,
+            n_faces=n_faces,
+            outer_stl_sha256=outer_sha,
+            z_min_m=z_min_m,
+            l_oa_m=l_oa_m,
+            b_oa_cm=b_oa_cm,
+            l4_m=l4_m,
+            b4_m=b4_m,
+            sr_4in_exact=sr_4in_exact,
+            sr_4in=sr_4in,
+            usca_4in_pct_exact=usca_4in_pct_exact,
+            usca_4in_pct=usca_4in_pct,
+            catch_widths_mm=catch_widths_mm,
+            catch_widths_own_lcg_mm=catch_widths_own_lcg_mm,
+            catch_beams_225_cm=catch_beams_225_cm,
+            transition_dB_per_20cm=transition_dB,
+            has_surface_fairing=has_sf,
+            fwd_wl_max_turn_deg=fwd_wl_max_turn_deg,
+            entry_zone_max_turn_deg=entry_zone_max_turn_deg,
+            buttock_0075_peak_deg=buttock_0075_peak_deg,
+            forebody_max_keel_groove_mm=forebody_max_keel_groove_mm,
+            forebody_min_k=forebody_min_k,
+            forebody_max_abs_dk_ds=forebody_max_abs_dk_ds,
+            loads=dict(loads_eval) if loads_eval else None,
+            kn_225=kn_225,
+            kn_225_exact=kn_225_exact,
+            kn_265=kn_265,
+            kn_265_exact=kn_265_exact,
+            kn_230=kn_230,
+            kn_230_exact=kn_230_exact,
+            friction_ratio=dict(friction_ratio) or None,
+            wave_model=wave_model,
+            wave_backend=wave_backend,
+            panel_rw_225_N=panel_rw_225_N,
+            michell_rw_225_N=michell_rw_225_N,
+            michell_kn_225=michell_kn_225,
+            michell_kn_225_exact=michell_kn_225_exact,
+            shell_area_m2=shell_area_m2,
+            aft_coaming_above_225wl_cm=aft_coaming_above_225wl_cm,
+            rear_deck_above_225wl_cm=rear_deck_above_225wl_cm,
+            rejected_stage=rejected_stage,
+            stage_seconds=_make_stage_seconds(
+                mesh=t_mesh,
+                geometric_gates=t_geom,
+                hydrostatics=t_hydro,
+                gz=t_gz,
+                friction=t_fric,
+                panel_solve=0.0,
+                total=tot,
+            ),
+            **tier0_fields,
+        )
+
+    def _stage_failed(stage_name: str) -> CandidateMetrics | None:
+        from rsi.gates import evaluate_gates
+
+        cand_part = _build_metrics(rejected_stage=None)
+        rep = evaluate_gates(
+            cand_part,
+            baseline,
+            gate_relaxation=gate_relaxation,
+            stage_scope=stage_name,
+        )
+        if not rep.passed:
+            return _build_metrics(rejected_stage=stage_name)
+        return None
+
+    if stop_early:
+        if (early_m := _stage_failed("geometric_gates")) is not None:
+            return early_m, None
+        res_t0, fail_m = _eval_tier0_fields()
+        if fail_m is not None:
+            return fail_m, None
+        assert res_t0 is not None
+        tier0_fields = res_t0
+        if (early_m := _stage_failed("geometric_gates")) is not None:
+            return early_m, None
+
+    def _michell_and_rf(
+        r_up: dict[str, Any], lb: int, *, compute_michell: bool
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         lwl_m = float(np.ptp(r_up["wl_x"]))
-        xs, zs, Y = half_breadth_grid(r_up["tris"], 401, 81)
         u_arr = RESISTANCE_SPEEDS_KN * KN
         rf_arr = np.array(
             [ittc57(float(u), lwl_m, r_up["wet"], RHO_SEAWATER, NU_SEAWATER)[0] for u in u_arr],
@@ -832,70 +965,115 @@ def prepare_tier0_tier1_cpu(
             if speeds is None or not np.array_equal(np.asarray(speeds), RESISTANCE_SPEEDS_KN):
                 raise ValueError("baseline friction reference is not on RESISTANCE_SPEEDS_KN")
             rf_arr = rf_arr * ratio / np.asarray(base_ratio, dtype=float)
+        if not compute_michell:
+            return rf_arr, None
+        xs, zs, Y = half_breadth_grid(r_up["tris"], 401, 81)
         rw_mic = _michell_fast_curve(xs, zs, Y, u_arr, RHO_SEAWATER, g=G, ntheta=4000)
         return rf_arr, rw_mic
 
-    try:
-        for lb in LOADS_LB:
-            mass_kg = lb * LB_TO_KG
-            volume = mass_kg / RHO_SEAWATER
-            r_up = float_at(
-                V, F, mass_kg, RHO_SEAWATER, np.array([0.0, 0.0, z_min_m + KG_M]), free_trim=False
-            )
-            lcg = float(r_up["B"][0])
-            t_m = float(-r_up["zmin"])
-            upright_height = float(r_up["h"])
-            bwl_m = float(np.ptp(r_up["wl_y"]))
-            gm_m = float(r_up["B"][2] - r_up["zmin"] + r_up["IT"] / r_up["vol"] - KG_M)
-            gz_mm = _solve_free_trim_gz_mm(
-                closed, controls_immersed, volume, upright_height, lcg, z_min_m
-            )
-            loads_eval[lb] = LoadEvalMetrics(
-                load_lb=lb,
-                t_cm=round(t_m * 100.0, 2),
-                draft_mm=t_m * 1000.0,
-                bwl_cm=round(bwl_m * 100.0, 2),
-                wet_m2=round(float(r_up["wet"]), 3),
-                gm_cm=gm_m * 100.0,
-                gz_mm=gz_mm,
-                lcg_m=lcg,
-            )
+    def _eval_upright_load(lb: int) -> tuple[dict[str, Any], float, float, LoadEvalMetrics]:
+        mass_kg = lb * LB_TO_KG
+        volume = mass_kg / RHO_SEAWATER
+        r_up = float_at(
+            V, F, mass_kg, RHO_SEAWATER, np.array([0.0, 0.0, z_min_m + KG_M]), free_trim=False
+        )
+        lcg = float(r_up["B"][0])
+        t_m = float(-r_up["zmin"])
+        upright_height = float(r_up["h"])
+        bwl_m = float(np.ptp(r_up["wl_y"]))
+        gm_m = float(r_up["B"][2] - r_up["zmin"] + r_up["IT"] / r_up["vol"] - KG_M)
+        ld_m = LoadEvalMetrics(
+            load_lb=lb,
+            t_cm=round(t_m * 100.0, 2),
+            draft_mm=t_m * 1000.0,
+            bwl_cm=round(bwl_m * 100.0, 2),
+            wet_m2=round(float(r_up["wet"]), 3),
+            gm_cm=gm_m * 100.0,
+            gz_mm=None,
+            lcg_m=lcg,
+        )
+        return r_up, volume, upright_height, ld_m
 
+    def _record_225_catch_transition(upright_height: float, lcg: float) -> None:
+        nonlocal catch_widths_mm, catch_widths_own_lcg_mm, catch_beams_225_cm, transition_dB
+        nonlocal aft_coaming_above_225wl_cm, rear_deck_above_225wl_cm
+        catch_ref_x = fixed_catch_lcg_m if fixed_catch_lcg_m is not None else lcg
+        seat_ref_x = active_seat_lcg_m if active_seat_lcg_m is not None else catch_ref_x
+        catch_widths_mm = tuple(
+            float(x) for x in controls_catch_widths(closed, catch_ref_x, upright_height)
+        )
+        catch_widths_own_lcg_mm = tuple(
+            float(x) for x in controls_catch_widths(closed, seat_ref_x, upright_height)
+        )
+        catch_beams_225_cm = _station_beams_ge_10cm(
+            V, F, seat_ref_x, upright_height, -1, CATCH_OFFSETS_M
+        )
+        grid_b = _station_beams_ge_10cm(
+            V, F, seat_ref_x, upright_height, -1, TRANSITION_OFFSETS_M
+        )
+        vals = [grid_b[f"{o:+.1f}"] for o in TRANSITION_OFFSETS_M]
+        transition_dB = tuple(round(vals[i + 1] - vals[i], 1) for i in range(len(vals) - 1))
+        aft_coaming_above_225wl_cm = round(
+            (float(surf.sculpted_deck_z(np.array([0.38]), np.array([0.0]))[0]) + 0.0185 - upright_height) * 100.0,
+            3,
+        )
+        rear_deck_above_225wl_cm = round(
+            (float(surf.base_deck_z(np.array([0.68]), np.array([0.0]))[0]) - upright_height) * 100.0,
+            3,
+        )
+
+    try:
+        r_up_by_load: dict[int, dict[str, Any]] = {}
+        vol_by_load: dict[int, float] = {}
+        height_by_load: dict[int, float] = {}
+
+        def _eval_one_hydro(lb: int) -> None:
+            nonlocal t_hydro
+            t_h0 = time.monotonic()
+            r_up, volume, upright_height, ld_m = _eval_upright_load(lb)
+            loads_eval[lb] = ld_m
+            r_up_by_load[lb] = r_up
+            vol_by_load[lb] = volume
+            height_by_load[lb] = upright_height
             if lb == 225:
-                # Gate 3b uses the frozen v0.2.3 225 lb LCG frame; active-baseline control and
-                # transition slices use the active baseline 225 lb LCG frame, all 100 mm above this hull's 225 lb WL.
-                catch_ref_x = fixed_catch_lcg_m if fixed_catch_lcg_m is not None else lcg
-                seat_ref_x = active_seat_lcg_m if active_seat_lcg_m is not None else catch_ref_x
-                catch_widths_mm = tuple(
-                    float(x) for x in controls_catch_widths(closed, catch_ref_x, upright_height)
-                )
-                catch_widths_own_lcg_mm = tuple(
-                    float(x) for x in controls_catch_widths(closed, seat_ref_x, upright_height)
-                )
-                catch_beams_225_cm = _station_beams_ge_10cm(
-                    V, F, seat_ref_x, upright_height, -1, CATCH_OFFSETS_M
-                )
-                grid_b = _station_beams_ge_10cm(
-                    V, F, seat_ref_x, upright_height, -1, TRANSITION_OFFSETS_M
-                )
-                vals = [grid_b[f"{o:+.1f}"] for o in TRANSITION_OFFSETS_M]
-                transition_dB = tuple(round(vals[i + 1] - vals[i], 1) for i in range(len(vals) - 1))
-                aft_coaming_above_225wl_cm = round(
-                    (float(surf.sculpted_deck_z(np.array([0.38]), np.array([0.0]))[0]) + 0.0185 - upright_height) * 100.0,
-                    3,
-                )
-                rear_deck_above_225wl_cm = round(
-                    (float(surf.base_deck_z(np.array([0.68]), np.array([0.0]))[0]) - upright_height) * 100.0,
-                    3,
-                )
-            if lb in SPEED_LOADS_LB and not skip_resistance:
-                rf_arr, rw_mic = _michell_and_rf(r_up, lb)
+                _record_225_catch_transition(upright_height, ld_m.lcg_m)
+            t_hydro += time.monotonic() - t_h0
+
+        def _eval_one_gz(lb: int) -> None:
+            nonlocal t_gz
+            t_z0 = time.monotonic()
+            ld_prev = loads_eval[lb]
+            gz_mm = _solve_free_trim_gz_mm(
+                closed, controls_immersed, vol_by_load[lb], height_by_load[lb], ld_prev.lcg_m, z_min_m
+            )
+            loads_eval[lb] = replace(ld_prev, gz_mm=gz_mm)
+            t_gz += time.monotonic() - t_z0
+
+        _eval_one_hydro(225)
+        if stop_early and (early_m := _stage_failed("hydrostatics")) is not None:
+            return early_m, None
+
+        _eval_one_gz(225)
+        if stop_early and (early_m := _stage_failed("gz")) is not None:
+            return early_m, None
+
+        for lb in LOADS_LB:
+            if lb == 225:
+                continue
+            _eval_one_hydro(lb)
+            _eval_one_gz(lb)
+
+        if not skip_resistance:
+            t_fr0 = time.monotonic()
+            u_arr = RESISTANCE_SPEEDS_KN * KN
+            for lb in SPEED_LOADS_LB:
+                need_mic = (baseline.panel_wave is None) or (include_michell and lb == 225)
+                rf_arr, rw_mic = _michell_and_rf(r_up_by_load[lb], lb, compute_michell=need_mic)
                 rf_by_load[lb] = rf_arr
-                u_arr = RESISTANCE_SPEEDS_KN * KN
-                if lb == 225:
+                if lb == 225 and rw_mic is not None:
                     michell_rw_225_N = tuple(float(x) for x in rw_mic)
                     michell_kn_225, michell_kn_225_exact = _speed_tables_from_waves(rf_arr, rw_mic, u_arr, lb)
-                if baseline.panel_wave is None:
+                if baseline.panel_wave is None and rw_mic is not None:
                     kn_tbl, kn_ex = _speed_tables_from_waves(rf_arr, rw_mic, u_arr, lb)
                     if lb == 225:
                         kn_225, kn_225_exact = kn_tbl, kn_ex
@@ -903,6 +1081,7 @@ def prepare_tier0_tier1_cpu(
                         kn_265, kn_265_exact = kn_tbl, kn_ex
                     elif lb == 230:
                         kn_230, kn_230_exact = kn_tbl, kn_ex
+            t_fric += time.monotonic() - t_fr0
     except Exception as exc:  # noqa: BLE001
         return _fail(f"Hydrostatics / stability / resistance failed: {exc}", **tier0_fields)
 
@@ -912,57 +1091,7 @@ def prepare_tier0_tier1_cpu(
     elif not skip_resistance:
         wave_model = "panel_dawson_3grid"
 
-    partial = CandidateMetrics(
-        valid=True,
-        error=None,
-        design_hash=d_hash,
-        hull_json_path=str(hull_path),
-        mesh_resolution=mesh_resolution,
-        elapsed_s=round(time.monotonic() - t0, 3),
-        skip_resistance=skip_resistance,
-        is_watertight=is_wt,
-        is_volume=is_vol,
-        n_faces=n_faces,
-        outer_stl_sha256=outer_sha,
-        z_min_m=z_min_m,
-        l_oa_m=l_oa_m,
-        b_oa_cm=b_oa_cm,
-        l4_m=l4_m,
-        b4_m=b4_m,
-        sr_4in_exact=sr_4in_exact,
-        sr_4in=sr_4in,
-        usca_4in_pct_exact=usca_4in_pct_exact,
-        usca_4in_pct=usca_4in_pct,
-        catch_widths_mm=catch_widths_mm,
-        catch_widths_own_lcg_mm=catch_widths_own_lcg_mm,
-        catch_beams_225_cm=catch_beams_225_cm,
-        transition_dB_per_20cm=transition_dB,
-        has_surface_fairing=has_sf,
-        fwd_wl_max_turn_deg=fwd_wl_max_turn_deg,
-        entry_zone_max_turn_deg=entry_zone_max_turn_deg,
-        buttock_0075_peak_deg=buttock_0075_peak_deg,
-        forebody_max_keel_groove_mm=forebody_max_keel_groove_mm,
-        forebody_min_k=forebody_min_k,
-        forebody_max_abs_dk_ds=forebody_max_abs_dk_ds,
-        loads=loads_eval,
-        kn_225=kn_225,
-        kn_225_exact=kn_225_exact,
-        kn_265=kn_265,
-        kn_265_exact=kn_265_exact,
-        kn_230=kn_230,
-        kn_230_exact=kn_230_exact,
-        friction_ratio=dict(friction_ratio) or None,
-        wave_model=wave_model,
-        wave_backend=wave_backend,
-        panel_rw_225_N=panel_rw_225_N,
-        michell_rw_225_N=michell_rw_225_N,
-        michell_kn_225=michell_kn_225,
-        michell_kn_225_exact=michell_kn_225_exact,
-        shell_area_m2=shell_area_m2,
-        aft_coaming_above_225wl_cm=aft_coaming_above_225wl_cm,
-        rear_deck_above_225wl_cm=rear_deck_above_225wl_cm,
-        **tier0_fields,
-    )
+    partial = _build_metrics(rejected_stage=None)
     if skip_resistance or baseline.panel_wave is None:
         return partial, None
     state = (V, F, rf_by_load)
@@ -994,6 +1123,13 @@ def complete_deferred_panel_wave(
         return metrics
     pw_ref = baseline.panel_wave
     t0 = time.monotonic()
+
+    def _updated_stages(dt_panel: float, new_total: float) -> dict[str, float]:
+        base_stages = dict(metrics.stage_seconds or _make_stage_seconds())
+        base_stages["panel_solve"] = round(float(dt_panel), 4)
+        base_stages["total"] = round(float(new_total), 4)
+        return _make_stage_seconds(**base_stages)
+
     try:
         if not np.array_equal(np.asarray(pw_ref.speeds_kn, dtype=float), RESISTANCE_SPEEDS_KN):
             raise ValueError("baseline panel wave reference is not on RESISTANCE_SPEEDS_KN")
@@ -1020,6 +1156,8 @@ def complete_deferred_panel_wave(
             tables[lb] = _speed_tables_from_waves(rf_arr, rw_panel, u_arr, lb)
             if lb == 225:
                 panel_rw_225 = tuple(float(x) for x in rw_panel)
+        dt_panel = time.monotonic() - t0
+        new_total = metrics.elapsed_s + dt_panel
         return replace(
             metrics,
             kn_225=tables[225][0],
@@ -1031,9 +1169,12 @@ def complete_deferred_panel_wave(
             panel_rw_225_N=panel_rw_225,
             wave_model=f"panel_{pw_ref.linearisation}_{len(pw_ref.grid_family)}grid",
             wave_backend="+".join(sorted(used_backends)) if used_backends else None,
-            elapsed_s=round(metrics.elapsed_s + (time.monotonic() - t0), 3),
+            elapsed_s=round(new_total, 3),
+            stage_seconds=_updated_stages(dt_panel, new_total),
         )
     except Exception as exc:  # noqa: BLE001
+        dt_panel = time.monotonic() - t0
+        new_total = metrics.elapsed_s + dt_panel
         return replace(
             metrics,
             valid=False,
@@ -1045,7 +1186,9 @@ def complete_deferred_panel_wave(
             kn_230=None,
             kn_230_exact=None,
             panel_rw_225_N=None,
-            elapsed_s=round(metrics.elapsed_s + (time.monotonic() - t0), 3),
+            elapsed_s=round(new_total, 3),
+            rejected_stage="panel_solve",
+            stage_seconds=_updated_stages(dt_panel, new_total),
         )
 
 
@@ -1060,6 +1203,9 @@ def evaluate_tier0_tier1(
     panel_backend: str = "auto",
     gpu_device: int | None = None,
     gate_relaxation: Any | None = None,
+    stop_early: bool = False,
+    include_michell: bool = True,
+    skip_tier0_hydro_gz: bool = False,
 ) -> CandidateMetrics:
     """Evaluate a candidate Hull using kayakgen (Tier 0) and SculptedKayakSurface (Tier 1)."""
     metrics, state = prepare_tier0_tier1_cpu(
@@ -1073,6 +1219,9 @@ def evaluate_tier0_tier1(
         panel_backend=panel_backend,
         gpu_device=gpu_device,
         gate_relaxation=gate_relaxation,
+        stop_early=stop_early,
+        include_michell=include_michell,
+        skip_tier0_hydro_gz=skip_tier0_hydro_gz,
     )
     if state is None:
         return metrics

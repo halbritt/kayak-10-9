@@ -256,6 +256,7 @@ def evaluate_gates(
     seakeeping: SeakeepingMetrics | None = None,
     cfd: CfdMetrics | None = None,
     gate_relaxation: GateRelaxation | None = None,
+    stage_scope: str | None = None,
 ) -> GateReport:
     """Evaluate hard non-regression constraints and compute multi-objective scores."""
     violations: list[GateViolation] = []
@@ -266,6 +267,12 @@ def evaluate_gates(
         if gate_relaxation is not None and gate_relaxation.gate == gate_name:
             return float(gate_relaxation.delta)
         return 0.0
+
+    stage = stage_scope if stage_scope is not None else getattr(metrics, "rejected_stage", None)
+    check_form_geom = stage is None or stage != "geometric_gates" or metrics.waterline_hollow_max_deg is not None
+    check_hydro = stage is None or stage in ("hydrostatics", "gz")
+    check_gz = stage is None or stage == "gz"
+    check_speed = stage is None
 
     z_min_lim = Z_MIN_ABS_TOL_M + _relax_delta("z_min_m")
     l_oa_lim = L_OA_MAX_M + _relax_delta("l_oa_m_max")
@@ -435,118 +442,121 @@ def evaluate_gates(
         )
 
     # 2b. Cockpit foot-box clearance (28 cm wide x 25 cm high)
-    for gate_name, raw_val, min_lim, desc in (
-        ("foot_clear_height_m", metrics.foot_clear_height_m, FOOT_BOX_MIN_HEIGHT_M, "Foot box clear height"),
-        ("foot_clear_width_m", metrics.foot_clear_width_m, FOOT_BOX_MIN_WIDTH_M, "Foot box clear width"),
-    ):
-        fv = _finite_float(raw_val)
-        if fv is None:
-            _require(
-                gate_name,
-                False,
-                -1.0,
-                f"Missing or non-finite {desc}: {raw_val}",
-                "missing" if raw_val is None else str(raw_val),
-                min_lim,
-            )
-        else:
-            _require(
-                gate_name,
-                fv >= min_lim,
-                fv - min_lim,
-                f"{desc} {fv:.4f} m below minimum {min_lim:.2f} m",
-                fv,
-                min_lim,
-            )
+    if check_form_geom:
+        for gate_name, raw_val, min_lim, desc in (
+            ("foot_clear_height_m", metrics.foot_clear_height_m, FOOT_BOX_MIN_HEIGHT_M, "Foot box clear height"),
+            ("foot_clear_width_m", metrics.foot_clear_width_m, FOOT_BOX_MIN_WIDTH_M, "Foot box clear width"),
+        ):
+            fv = _finite_float(raw_val)
+            if fv is None:
+                _require(
+                    gate_name,
+                    False,
+                    -1.0,
+                    f"Missing or non-finite {desc}: {raw_val}",
+                    "missing" if raw_val is None else str(raw_val),
+                    min_lim,
+                )
+            else:
+                _require(
+                    gate_name,
+                    fv >= min_lim,
+                    fv - min_lim,
+                    f"{desc} {fv:.4f} m below minimum {min_lim:.2f} m",
+                    fv,
+                    min_lim,
+                )
 
     # 3. Monotonic catch-to-cockpit flare transition
-    trans_raw = metrics.transition_dB_per_20cm
-    if not trans_raw:
-        _require(
-            "transition_monotonic",
-            False,
-            -1.0,
-            "Missing catch-to-cockpit beam transition values",
-            "missing",
-            0.0,
-        )
-    else:
-        trans_vals = [_finite_float(v) for v in trans_raw]
-        if any(v is None for v in trans_vals):
+    if check_hydro:
+        trans_raw = metrics.transition_dB_per_20cm
+        if not trans_raw:
             _require(
                 "transition_monotonic",
                 False,
                 -1.0,
-                f"Non-finite catch-to-cockpit beam transition values: {trans_raw}",
-                str(trans_raw),
+                "Missing catch-to-cockpit beam transition values",
+                "missing",
                 0.0,
             )
         else:
-            finite_trans = [v for v in trans_vals if v is not None]
-            min_trans = min(finite_trans)
-            _require(
-                "transition_monotonic",
-                min_trans > 0.0,
-                min_trans,
-                f"Non-monotonic catch-to-cockpit beam transition (min dB/20cm={min_trans})",
-                min_trans,
-                0.0,
-            )
+            trans_vals = [_finite_float(v) for v in trans_raw]
+            if any(v is None for v in trans_vals):
+                _require(
+                    "transition_monotonic",
+                    False,
+                    -1.0,
+                    f"Non-finite catch-to-cockpit beam transition values: {trans_raw}",
+                    str(trans_raw),
+                    0.0,
+                )
+            else:
+                finite_trans = [v for v in trans_vals if v is not None]
+                min_trans = min(finite_trans)
+                _require(
+                    "transition_monotonic",
+                    min_trans > 0.0,
+                    min_trans,
+                    f"Non-monotonic catch-to-cockpit beam transition (min dB/20cm={min_trans})",
+                    min_trans,
+                    0.0,
+                )
 
     # 3b. Wing-paddle catch width non-regression against frozen v0.2.3 cap (+ 2 mm)
     floors = getattr(baseline, "floors", None)
-    base_catch = tuple((floors.catch_widths_mm if floors is not None else baseline.catch_widths_mm) or ())
-    catch_ref_label = floors.release if floors is not None else "baseline"
-    raw_catch = metrics.catch_widths_mm
-    catch_limit_desc = f"{catch_ref_label} + {catch_tol_lim} mm"
-    if not base_catch:
-        _require(
-            "catch_width_mm",
-            False,
-            -1.0,
-            "Baseline catch widths missing; cannot check catch-width non-regression",
-            "missing",
-            catch_limit_desc,
-        )
-    elif raw_catch is None or len(raw_catch) != len(base_catch):
-        _require(
-            "catch_width_mm",
-            False,
-            -1.0,
-            f"Missing or incomplete catch widths: {raw_catch}",
-            "missing" if raw_catch is None else str(tuple(raw_catch)),
-            catch_limit_desc,
-        )
-    else:
-        cand_catch = [_finite_float(v) for v in raw_catch]
-        if any(v is None for v in cand_catch):
+    if check_hydro:
+        base_catch = tuple((floors.catch_widths_mm if floors is not None else baseline.catch_widths_mm) or ())
+        catch_ref_label = floors.release if floors is not None else "baseline"
+        raw_catch = metrics.catch_widths_mm
+        catch_limit_desc = f"{catch_ref_label} + {catch_tol_lim} mm"
+        if not base_catch:
             _require(
                 "catch_width_mm",
                 False,
                 -1.0,
-                f"Non-finite catch widths: {tuple(raw_catch)}",
-                str(tuple(raw_catch)),
+                "Baseline catch widths missing; cannot check catch-width non-regression",
+                "missing",
+                catch_limit_desc,
+            )
+        elif raw_catch is None or len(raw_catch) != len(base_catch):
+            _require(
+                "catch_width_mm",
+                False,
+                -1.0,
+                f"Missing or incomplete catch widths: {raw_catch}",
+                "missing" if raw_catch is None else str(tuple(raw_catch)),
                 catch_limit_desc,
             )
         else:
-            widening = [c - float(b) for c, b in zip(cand_catch, base_catch) if c is not None]
-            worst = max(range(len(widening)), key=widening.__getitem__)
-            station = (
-                f"+{CATCH_OFFSETS_M[worst]:.1f} m"
-                if len(base_catch) == len(CATCH_OFFSETS_M)
-                else f"station {worst}"
-            )
-            _require(
-                "catch_width_mm",
-                widening[worst] <= catch_tol_lim,
-                catch_tol_lim - widening[worst],
-                (
-                    f"Catch width at {station} widened by {widening[worst]:.2f} mm "
-                    f"(limit {catch_tol_lim} mm over baseline {float(base_catch[worst]):.1f} mm)"
-                ),
-                cand_catch[worst],
-                float(base_catch[worst]) + catch_tol_lim,
-            )
+            cand_catch = [_finite_float(v) for v in raw_catch]
+            if any(v is None for v in cand_catch):
+                _require(
+                    "catch_width_mm",
+                    False,
+                    -1.0,
+                    f"Non-finite catch widths: {tuple(raw_catch)}",
+                    str(tuple(raw_catch)),
+                    catch_limit_desc,
+                )
+            else:
+                widening = [c - float(b) for c, b in zip(cand_catch, base_catch) if c is not None]
+                worst = max(range(len(widening)), key=widening.__getitem__)
+                station = (
+                    f"+{CATCH_OFFSETS_M[worst]:.1f} m"
+                    if len(base_catch) == len(CATCH_OFFSETS_M)
+                    else f"station {worst}"
+                )
+                _require(
+                    "catch_width_mm",
+                    widening[worst] <= catch_tol_lim,
+                    catch_tol_lim - widening[worst],
+                    (
+                        f"Catch width at {station} widened by {widening[worst]:.2f} mm "
+                        f"(limit {catch_tol_lim} mm over baseline {float(base_catch[worst]):.1f} mm)"
+                    ),
+                    cand_catch[worst],
+                    float(base_catch[worst]) + catch_tol_lim,
+                )
 
     # 4. Kayakgen waterline hollow & surface fairing invariants
     def _check_finite_lt(
@@ -576,13 +586,14 @@ def evaluate_gates(
                 limit,
             )
 
-    _check_finite_lt(
-        "kayakgen_waterline_hollow",
-        metrics.waterline_hollow_max_deg,
-        wl_hollow_lim,
-        "waterline_hollow_max_deg",
-        ".4f",
-    )
+    if check_form_geom:
+        _check_finite_lt(
+            "kayakgen_waterline_hollow",
+            metrics.waterline_hollow_max_deg,
+            wl_hollow_lim,
+            "waterline_hollow_max_deg",
+            ".4f",
+        )
 
     _require(
         "has_surface_fairing",
@@ -658,14 +669,17 @@ def evaluate_gates(
         ".2f",
     )
 
+    fairness_pairs = (
+        ("kayakgen_waterline_hollow", max(wl_hollow_lim, 1e-4)),
+        ("fwd_wl_turn_deg", 0.05),
+        ("entry_zone_turn_deg", max(entry_zone_lim, 1e-4)),
+        ("buttock_0075_peak_deg", max(b75_lim, 1e-4)),
+        ("forebody_keel_groove_mm", max(groove_lim, 1e-4)),
+        ("forebody_k_min", 1.0),
+        ("forebody_dk_ds_max", max(dk_ds_lim, 1.0)),
+    )
     fairness_norm_margins = [
-        margins["kayakgen_waterline_hollow"] / max(wl_hollow_lim, 1e-4),
-        margins["fwd_wl_turn_deg"] / 0.05,
-        margins["entry_zone_turn_deg"] / max(entry_zone_lim, 1e-4),
-        margins["buttock_0075_peak_deg"] / max(b75_lim, 1e-4),
-        margins["forebody_keel_groove_mm"] / max(groove_lim, 1e-4),
-        margins["forebody_k_min"] / 1.0,
-        margins["forebody_dk_ds_max"] / max(dk_ds_lim, 1.0),
+        margins[g_name] / g_scale for g_name, g_scale in fairness_pairs if g_name in margins
     ]
     fairness_margin_raw = float(min(fairness_norm_margins))
     fairness_margin = fairness_margin_raw if math.isfinite(fairness_margin_raw) else -1.0
@@ -673,89 +687,92 @@ def evaluate_gates(
     # 5. Stability non-regression at the gated load (225 lb). Other loads are reported only.
     stability_margins_raw: list[float] = []
     loads = metrics.loads or {}
-    for lb, base_load in baseline.loads.items():
-        if lb not in GATED_LOADS_LB:
-            continue
-        cand_load = loads.get(lb)
-        if cand_load is None:
-            _require(
-                f"load_{lb}_present",
-                False,
-                -1.0,
-                f"Missing load case {lb} lb",
-                "missing",
-                str(lb),
-            )
-            stability_margins_raw.append(-1.0)
-            continue
-
-        gm_val = _finite_float(cand_load.gm_cm)
-        if lb == 225 and floors is not None:
-            base_gm = float(floors.gm_225_cm_exact)
-            base_gz_tuple = floors.gz_225_mm
-        else:
-            base_gm_exact = _finite_float(base_load.gm_cm_exact)
-            base_gm = base_gm_exact if base_gm_exact is not None else float(base_load.gm_cm)
-            base_gz_tuple = base_load.gz_mm
-        if gm_val is None:
-            _require(
-                f"gm_{lb}_cm",
-                False,
-                -1.0,
-                f"Missing or non-finite GM at {lb} lb: {cand_load.gm_cm}",
-                "missing" if cand_load.gm_cm is None else str(cand_load.gm_cm),
-                base_gm,
-            )
-            stability_margins_raw.append(-1.0)
-        else:
-            gm_tol = GM_TOL_CM + (_relax_delta("gm_225_cm") if lb == 225 else 0.0)
-            gm_diff = gm_val - base_gm
-            _require(
-                f"gm_{lb}_cm",
-                gm_diff >= -gm_tol,
-                gm_diff + gm_tol,
-                f"GM at {lb} lb regressed: {gm_val:.3f} cm < {base_gm:.3f} - {gm_tol}",
-                gm_val,
-                base_gm - (_relax_delta("gm_225_cm") if lb == 225 else 0.0),
-            )
-            stability_margins_raw.append(gm_diff + (_relax_delta("gm_225_cm") if lb == 225 else 0.0))
-
-        gz_seq = cand_load.gz_mm
-        for idx, deg in enumerate((10, 20, 30)):
-            raw_gz = gz_seq[idx] if gz_seq is not None and idx < len(gz_seq) else None
-            gz_val = _finite_float(raw_gz)
-            gz_relax = _relax_delta(f"gz_{lb}_{deg}_mm") if lb == 225 else 0.0
-            gz_tol = GZ_TOL_MM + gz_relax
-            if gz_val is None:
+    if check_hydro:
+        for lb, base_load in baseline.loads.items():
+            if lb not in GATED_LOADS_LB:
+                continue
+            cand_load = loads.get(lb)
+            if cand_load is None:
                 _require(
-                    f"gz_{lb}_{deg}_mm",
+                    f"load_{lb}_present",
                     False,
                     -1.0,
-                    f"Missing or non-finite GZ({deg} deg) at {lb} lb: {raw_gz}",
-                    "missing" if raw_gz is None else str(raw_gz),
-                    base_gz_tuple[idx],
+                    f"Missing load case {lb} lb",
+                    "missing",
+                    str(lb),
+                )
+                stability_margins_raw.append(-1.0)
+                continue
+
+            gm_val = _finite_float(cand_load.gm_cm)
+            if lb == 225 and floors is not None:
+                base_gm = float(floors.gm_225_cm_exact)
+                base_gz_tuple = floors.gz_225_mm
+            else:
+                base_gm_exact = _finite_float(base_load.gm_cm_exact)
+                base_gm = base_gm_exact if base_gm_exact is not None else float(base_load.gm_cm)
+                base_gz_tuple = base_load.gz_mm
+            if gm_val is None:
+                _require(
+                    f"gm_{lb}_cm",
+                    False,
+                    -1.0,
+                    f"Missing or non-finite GM at {lb} lb: {cand_load.gm_cm}",
+                    "missing" if cand_load.gm_cm is None else str(cand_load.gm_cm),
+                    base_gm,
                 )
                 stability_margins_raw.append(-1.0)
             else:
-                gz_diff = gz_val - float(base_gz_tuple[idx])
+                gm_tol = GM_TOL_CM + (_relax_delta("gm_225_cm") if lb == 225 else 0.0)
+                gm_diff = gm_val - base_gm
                 _require(
-                    f"gz_{lb}_{deg}_mm",
-                    gz_diff >= -gz_tol,
-                    gz_diff + gz_tol,
-                    (
-                        f"GZ({deg} deg) at {lb} lb regressed: "
-                        f"{gz_val:.4f} mm < {base_gz_tuple[idx]:.4f} - {gz_tol}"
-                    ),
-                    gz_val,
-                    float(base_gz_tuple[idx]) - gz_relax,
+                    f"gm_{lb}_cm",
+                    gm_diff >= -gm_tol,
+                    gm_diff + gm_tol,
+                    f"GM at {lb} lb regressed: {gm_val:.3f} cm < {base_gm:.3f} - {gm_tol}",
+                    gm_val,
+                    base_gm - (_relax_delta("gm_225_cm") if lb == 225 else 0.0),
                 )
-                stability_margins_raw.append(gz_diff + gz_relax)
+                stability_margins_raw.append(gm_diff + (_relax_delta("gm_225_cm") if lb == 225 else 0.0))
+
+            if not check_gz:
+                continue
+            gz_seq = cand_load.gz_mm
+            for idx, deg in enumerate((10, 20, 30)):
+                raw_gz = gz_seq[idx] if gz_seq is not None and idx < len(gz_seq) else None
+                gz_val = _finite_float(raw_gz)
+                gz_relax = _relax_delta(f"gz_{lb}_{deg}_mm") if lb == 225 else 0.0
+                gz_tol = GZ_TOL_MM + gz_relax
+                if gz_val is None:
+                    _require(
+                        f"gz_{lb}_{deg}_mm",
+                        False,
+                        -1.0,
+                        f"Missing or non-finite GZ({deg} deg) at {lb} lb: {raw_gz}",
+                        "missing" if raw_gz is None else str(raw_gz),
+                        base_gz_tuple[idx],
+                    )
+                    stability_margins_raw.append(-1.0)
+                else:
+                    gz_diff = gz_val - float(base_gz_tuple[idx])
+                    _require(
+                        f"gz_{lb}_{deg}_mm",
+                        gz_diff >= -gz_tol,
+                        gz_diff + gz_tol,
+                        (
+                            f"GZ({deg} deg) at {lb} lb regressed: "
+                            f"{gz_val:.4f} mm < {base_gz_tuple[idx]:.4f} - {gz_tol}"
+                        ),
+                        gz_val,
+                        float(base_gz_tuple[idx]) - gz_relax,
+                    )
+                    stability_margins_raw.append(gz_diff + gz_relax)
 
     stability_min_raw = float(min(stability_margins_raw)) if stability_margins_raw else -1.0
     stability_min_margin = stability_min_raw if math.isfinite(stability_min_raw) else -1.0
 
     # 5b. 225 lb LCB shift cap (+-10 mm from baseline 225 lb LCG so trim/seat stays fixed)
-    if 225 in baseline.loads and baseline.loads[225].lcg_m is not None and 225 in loads:
+    if check_hydro and 225 in baseline.loads and baseline.loads[225].lcg_m is not None and 225 in loads:
         base_lcg = float(baseline.loads[225].lcg_m)
         cand_lcg = _finite_float(loads[225].lcg_m)
         if cand_lcg is None:
@@ -852,7 +869,7 @@ def evaluate_gates(
         return gains
 
     speed_gains: list[float] = []
-    if not metrics.skip_resistance:
+    if check_speed and not metrics.skip_resistance:
         speed_gains = _check_speed_load(
             "kn_225",
             metrics.kn_225,
@@ -861,7 +878,10 @@ def evaluate_gates(
             baseline.kn_225_exact,
             record_powers=RACE_PACE_POWERS_W,
         )
-    speed_gain_kn = float(sum(speed_gains) / len(speed_gains)) if speed_gains else 0.0
+    if check_speed:
+        speed_gain_kn = float(sum(speed_gains) / len(speed_gains)) if speed_gains else 0.0
+    else:
+        speed_gain_kn = -10.0
 
     # 7. Optional Tier 2 Capytaine seakeeping non-regression
     seakeeping_gains: list[float] = []
@@ -1168,6 +1188,16 @@ def evaluate_gates(
             gate_relaxation=None,
         )
         reported["probe_unrelaxed_passed"] = 1.0 if unrelaxed.passed else 0.0
+
+    if stage_scope is None and stage is not None and not violations:
+        _require(
+            "early_rejected",
+            False,
+            -1.0,
+            f"Candidate marked rejected_stage={stage}",
+            stage,
+            "none",
+        )
 
     sr_closeness = (
         float(-abs(sr_exact_obj - SR_4IN_TARGET))

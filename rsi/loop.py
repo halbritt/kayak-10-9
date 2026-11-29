@@ -311,7 +311,8 @@ def _metrics_from_dict(raw: dict[str, Any]) -> CandidateMetrics:
         loads_obj = {}
         for k, v in loads_raw.items():
             lb = int(k)
-            gz = tuple(float(x) for x in v["gz_mm"])
+            gz_raw = v.get("gz_mm")
+            gz = tuple(float(x) for x in gz_raw) if gz_raw is not None else None
             loads_obj[lb] = LoadEvalMetrics(
                 load_lb=lb,
                 t_cm=float(v["t_cm"]),
@@ -319,7 +320,7 @@ def _metrics_from_dict(raw: dict[str, Any]) -> CandidateMetrics:
                 bwl_cm=float(v["bwl_cm"]),
                 wet_m2=float(v["wet_m2"]),
                 gm_cm=float(v["gm_cm"]),
-                gz_mm=(gz[0], gz[1], gz[2]),
+                gz_mm=(gz[0], gz[1], gz[2]) if gz is not None else None,
                 lcg_m=float(v["lcg_m"]),
             )
     kn_raw = raw.get("kn_225")
@@ -416,6 +417,8 @@ def _metrics_from_dict(raw: dict[str, Any]) -> CandidateMetrics:
         shell_area_m2=raw.get("shell_area_m2"),
         aft_coaming_above_225wl_cm=raw.get("aft_coaming_above_225wl_cm"),
         rear_deck_above_225wl_cm=raw.get("rear_deck_above_225wl_cm"),
+        rejected_stage=raw.get("rejected_stage"),
+        stage_seconds=raw.get("stage_seconds"),
     )
 
 
@@ -535,6 +538,9 @@ def _prescreen_and_evaluate_cpu(
         fast_tier0=pre_screen,
         defer_panel_wave=mode is None,
         gate_relaxation=relax_obj,
+        stop_early=True,
+        include_michell=False,
+        skip_tier0_hydro_gz=True,
         **({} if mode is None else {"panel_backend": mode}),
     )
 
@@ -632,6 +638,9 @@ def _prescreen_and_evaluate(
         fast_tier0=pre_screen,
         gpu_device=gpu_device,
         gate_relaxation=relax_obj,
+        stop_early=True,
+        include_michell=False,
+        skip_tier0_hydro_gz=True,
     )
 
 
@@ -712,6 +721,8 @@ class LedgerEntry:
     provenance: dict[str, Any]
     utility_score: float = -1e6
     violation_deficit: float = 0.0
+    rejected_stage: str | None = None
+    stage_seconds: dict[str, float] | None = None
     tier2_seakeeping: dict[str, Any] | None = None
     tier2_cfd: dict[str, Any] | None = None
     tier2_passed: bool = False
@@ -1848,6 +1859,8 @@ def run_campaign(
             provenance=provenance,
             utility_score=_composite_utility(base_gate.objectives),
             violation_deficit=_violation_deficit(base_gate),
+            rejected_stage=base_metrics.rejected_stage,
+            stage_seconds=base_metrics.stage_seconds,
         ).to_dict()
         append_jsonl_atomic(ledger_path, base_entry)
         ledger_entries.append(base_entry)
@@ -1882,6 +1895,8 @@ def run_campaign(
                 provenance=provenance,
                 utility_score=_composite_utility(seed_gate.objectives),
                 violation_deficit=_violation_deficit(seed_gate),
+                rejected_stage=seed_metrics.rejected_stage,
+                stage_seconds=seed_metrics.stage_seconds,
             ).to_dict()
             append_jsonl_atomic(ledger_path, seed_entry)
             ledger_entries.append(seed_entry)
@@ -2251,6 +2266,8 @@ def run_campaign(
                     provenance={**provenance, "strategy": strategy},
                     utility_score=util,
                     violation_deficit=deficit,
+                    rejected_stage=m.rejected_stage,
+                    stage_seconds=m.stage_seconds,
                 ).to_dict()
                 append_jsonl_atomic(ledger_path, entry)
                 ledger_entries.append(entry)

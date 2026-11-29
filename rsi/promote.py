@@ -193,7 +193,11 @@ def _compute_deltas(
             continue
         loads_delta[str(lb)] = {
             "gm_cm": _delta(c_ld.gm_cm, base_ld.gm_cm, 4),
-            "gz_mm": [_delta(c_ld.gz_mm[i], base_ld.gz_mm[i], 4) for i in range(3)],
+            "gz_mm": (
+                [_delta(c_ld.gz_mm[i], base_ld.gz_mm[i], 4) for i in range(3)]
+                if c_ld.gz_mm is not None
+                else None
+            ),
             "t_cm": _delta(c_ld.t_cm, base_ld.t_cm, 3),
             "draft_mm": _delta(c_ld.draft_mm, base_ld.draft_mm, 3),
             "bwl_cm": _delta(c_ld.bwl_cm, base_ld.bwl_cm, 3),
