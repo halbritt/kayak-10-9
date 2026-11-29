@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 from pathlib import Path
 import re
 import shutil
@@ -23,12 +24,20 @@ from rsi.gates import (
 from rsi.paired_cfd import (
     COLD_MODE,
     PAIRED_MODE,
+    BRANCH_BLOCK_JUMP_LIMIT_N,
+    BRANCH_PITCH_DRIFT_LIMIT_NM,
+    BRANCH_VERTICAL_DRIFT_LIMIT_N,
+    RERUN_SETTLED_TOL_N,
+    RERUN_SHIFTS_X_M,
     PairedCfdSettings,
     apply_settle_treatment,
+    branch_change_indicators,
     expected_result_mode,
     paired_force_delta,
+    paired_result_is_assessed,
     prepare_pair_case,
     read_force_history,
+    read_pair_history,
     reference_key,
     settle_drift,
 )
@@ -48,13 +57,25 @@ def _history(steps: np.ndarray, total: np.ndarray, pressure_share: float = 0.2) 
     }
 
 
-def _write_force_dat(path: Path, steps: np.ndarray, half_total_x: np.ndarray) -> None:
-    """A force.dat as the forces function object writes it for the half model."""
+def _write_force_dat(
+    path: Path,
+    steps: np.ndarray,
+    half_total_x: np.ndarray,
+    half_total_z: np.ndarray | None = None,
+    half_pitch: np.ndarray | None = None,
+) -> None:
+    """A force.dat as the forces function object writes it for the half model, and the moment.dat
+    it writes beside it."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    lines = ["# Time (total_x total_y total_z) (pressure_x pressure_y pressure_z) (viscous_x viscous_y viscous_z)"]
-    for s, f in zip(steps, half_total_x):
-        lines.append(f"{s}\t({f:.9g} 0 400) ({0.2 * f:.9g} 0 400) ({0.8 * f:.9g} 0 0)")
+    half_total_z = np.full(len(steps), 400.0) if half_total_z is None else half_total_z
+    half_pitch = np.full(len(steps), 30.0) if half_pitch is None else half_pitch
+    head = "# Time (total_x total_y total_z) (pressure_x pressure_y pressure_z) (viscous_x viscous_y viscous_z)"
+    lines, moments = [head], [head]
+    for s, f, z, m in zip(steps, half_total_x, half_total_z, half_pitch):
+        lines.append(f"{s}\t({f:.9g} 0 {z:.9g}) ({0.2 * f:.9g} 0 {z:.9g}) ({0.8 * f:.9g} 0 0)")
+        moments.append(f"{s}\t(0 {m:.9g} 0) (0 {0.9 * m:.9g} 0) (0 {0.1 * m:.9g} 0)")
     path.write_text("\n".join(lines) + "\n")
+    path.with_name("moment.dat").write_text("\n".join(moments) + "\n")
 
 
 def test_difference_is_taken_step_for_step_over_the_tail() -> None:
@@ -608,3 +629,328 @@ def test_a_reference_built_on_another_skin_is_refused(tmp_path: Path, monkeypatc
     out = evaluate_tier2_cfd_paired(other, tmp_path / "w2", ref, settings=settings)
     assert out.valid is False and "another baseline skin" in (out.error or "")
     assert len(calls["pair"]) == 6, "nothing was run on the stale reference"
+
+
+# --- branch change: the candidate's flow leaves the baseline's flow state ---
+
+_BRANCH_PAIRS = json.loads((Path(__file__).parent / "fixtures" / "paired_cfd_branch_pairs.json").read_text())
+_FAILED_RUN = "campaigns/k109_rsi_v13_cloud/promote_stage06/work/compare/db34f5374425b29c/cfd"
+
+
+def _from_block_means(pair: dict, who: str) -> dict[str, np.ndarray]:
+    """A step-by-step history that holds each stored 100-step mean for 100 steps."""
+    n = _BRANCH_PAIRS["block_steps"]
+    hist = {k: np.repeat(np.asarray(v, dtype=float), n) for k, v in pair[who].items()}
+    hist["step"] = pair["first_step"] + np.arange(len(hist["total"]))
+    return hist
+
+
+def test_the_limits_are_the_documented_ones_and_a_repeat_settles_to_the_gates_tolerance() -> None:
+    # Chosen from the measured separation (rsi/paired_cfd.py, BRANCH_*); not to be moved for a hull.
+    assert (BRANCH_VERTICAL_DRIFT_LIMIT_N, BRANCH_PITCH_DRIFT_LIMIT_NM, BRANCH_BLOCK_JUMP_LIMIT_N) == (4.0, 2.5, 0.30)
+    assert RERUN_SETTLED_TOL_N == CFD_PAIRED_DRIFT_TOL_N == 0.15
+    assert CFD_PAIRED_DRAG_TOL_N == 0.25
+    assert all(0.0 < abs(dx) < 1.0e-5 for dx in RERUN_SHIFTS_X_M), "each shift stays below 0.01 mm"
+    assert len(set(RERUN_SHIFTS_X_M)) == len(RERUN_SHIFTS_X_M)
+
+
+def test_only_the_run_that_left_the_baselines_flow_state_is_flagged_among_the_kept_pairs() -> None:
+    tail = _BRANCH_PAIRS["tail_steps"]
+    pairs = _BRANCH_PAIRS["pairs"]
+    assert len(pairs) == 14 and sorted({p["speed"] for p in pairs}) == ["5.5kn", "6.2kn"]
+    flagged = []
+    for pair in pairs:
+        base, cand = _from_block_means(pair, "baseline"), _from_block_means(pair, "candidate")
+        out = branch_change_indicators(base, cand, tail)
+        measured = pair["measured"]
+        # block means reproduce what the full histories gave (stored to 1e-5)
+        for name in ("vertical_delta_drift_N", "pitch_delta_drift_Nm", "drag_delta_block_jump_N"):
+            assert out[name] == pytest.approx(measured[name], abs=2e-4), (pair["run"], name)
+        assert out["branch_change"] is measured["branch_change"]
+        assert paired_force_delta(
+            {**base, "pressure": base["total"], "viscous": 0.0 * base["total"]},
+            {**cand, "pressure": cand["total"], "viscous": 0.0 * cand["total"]},
+            tail,
+        )["drag_delta_N"] == pytest.approx(measured["drag_delta_N"], abs=2e-4)
+        if out["branch_change"]:
+            flagged.append((pair["speed"], pair["run"]))
+            assert out["branch_change_indicators_exceeded"] == [
+                "vertical_delta_drift_N",
+                "pitch_delta_drift_Nm",
+                "drag_delta_block_jump_N",
+            ], "every indicator sees this run on its own"
+            assert abs(out["vertical_delta_drift_N"]) > 1.8 * BRANCH_VERTICAL_DRIFT_LIMIT_N
+            assert abs(out["pitch_delta_drift_Nm"]) > 1.8 * BRANCH_PITCH_DRIFT_LIMIT_NM
+            assert out["drag_delta_block_jump_N"] > 1.7 * BRANCH_BLOCK_JUMP_LIMIT_N
+        else:
+            assert out["branch_change_indicators_exceeded"] == []
+            assert abs(out["vertical_delta_drift_N"]) < BRANCH_VERTICAL_DRIFT_LIMIT_N / 2.0
+            assert abs(out["pitch_delta_drift_Nm"]) < BRANCH_PITCH_DRIFT_LIMIT_NM / 2.0
+            assert out["drag_delta_block_jump_N"] < BRANCH_BLOCK_JUMP_LIMIT_N / 1.9
+    assert flagged == [("5.5kn", _FAILED_RUN)]
+
+
+def test_each_indicator_flags_on_its_own_and_a_short_tail_has_no_block_indicator() -> None:
+    steps = np.arange(4001, 4901)
+    late = (steps > 4600).astype(float)
+
+    def hist(total=0.0, vertical=0.0, pitch=0.0) -> dict[str, np.ndarray]:
+        zero = np.zeros(len(steps))
+        return {"step": steps, "total": zero + total, "vertical": zero + vertical, "pitch_moment": zero + pitch}
+
+    base = hist(20.0, 1900.0, 90.0)
+    assert branch_change_indicators(base, hist(19.9, 1898.0, 95.0), 600)["branch_change"] is False, "an offset is not a change"
+    for kwargs, name in (
+        ({"vertical": 1900.0 - 4.1 * late}, "vertical_delta_drift_N"),
+        ({"pitch": 90.0 + 2.6 * late}, "pitch_delta_drift_Nm"),
+        ({"total": 20.0 - 0.31 * late}, "drag_delta_block_jump_N"),
+    ):
+        cand = hist(**{"total": 20.0, "vertical": 1900.0, "pitch": 90.0, **kwargs})
+        out = branch_change_indicators(base, cand, 600)
+        assert out["branch_change"] is True and out["branch_change_indicators_exceeded"] == [name]
+    just_inside = hist(20.0 - 0.29 * late, 1900.0 - 3.9 * late, 90.0 + 2.4 * late)
+    assert branch_change_indicators(base, just_inside, 600)["branch_change"] is False
+    # a jump in the middle of a half does not cancel in the block means
+    mid = hist(20.0 - 0.31 * (steps > 4500), 1900.0, 90.0)
+    assert branch_change_indicators(base, mid, 600)["branch_change_indicators_exceeded"] == ["drag_delta_block_jump_N"]
+    short = branch_change_indicators(base, hist(20.0, 1900.0 - 4.1 * late, 90.0), 198)
+    assert short["drag_delta_block_jump_N"] is None and short["branch_change"] is False
+    with pytest.raises(KeyError):
+        branch_change_indicators(_history(steps, np.full(900, 20.0)), _history(steps, np.full(900, 20.0)), 600)
+    with pytest.raises(ValueError, match="not finite"):
+        branch_change_indicators(base, hist(20.0, float("nan"), 90.0), 600)
+
+
+def test_pair_history_holds_vertical_force_and_pitch_moment_of_the_full_hull(tmp_path: Path) -> None:
+    f = tmp_path / "postProcessing/forces/4000/force.dat"
+    steps = np.arange(4001, 4011)
+    _write_force_dat(f, steps, np.full(10, 9.0), np.linspace(400.0, 409.0, 10), np.linspace(30.0, 39.0, 10))
+    h = read_pair_history(f)
+    assert h["total"] == pytest.approx(18.0)
+    assert h["vertical"] == pytest.approx(2.0 * np.linspace(400.0, 409.0, 10)), "pressure + viscous, both sides"
+    assert h["pitch_moment"] == pytest.approx(2.0 * np.linspace(30.0, 39.0, 10))
+    assert read_force_history(f)["vertical"] == pytest.approx(h["vertical"])
+    moment = f.with_name("moment.dat")
+    moment.write_text("\n".join(moment.read_text().splitlines()[:-1]) + "\n")
+    with pytest.raises(ValueError, match="does not cover"):
+        read_pair_history(f)
+    moment.unlink()
+    with pytest.raises(FileNotFoundError, match="moment"):
+        read_pair_history(f)
+
+
+def _with_branch(cfd: CfdMetrics, key: str, flagged: bool, attempts: int = 1) -> CfdMetrics:
+    extra = {
+        "vertical_delta_drift_N": -7.59 if flagged else 0.3,
+        "pitch_delta_drift_Nm": -6.63 if flagged else 0.1,
+        "drag_delta_block_jump_N": 0.538 if flagged else 0.1,
+        "branch_change": flagged,
+        "attempts": [{"attempt": i} for i in range(attempts)],
+    }
+    return replace(cfd, speeds={**cfd.speeds, key: {**cfd.speeds[key], **extra}})
+
+
+def test_a_run_that_left_the_baselines_flow_state_is_no_measurement_and_never_passes(baseline_and_metrics: tuple) -> None:
+    from rsi.diagnose import diagnose_candidate
+    from rsi.gates import GATES_VERSION
+
+    assert int(GATES_VERSION) >= 14
+    ref, metrics = baseline_and_metrics
+    # drag "better" by 0.59 N and, as it happens, settled: both would pass as a measurement
+    cfd = _with_branch(_with_branch(_paired_metrics(-0.59, -0.01, drift_55=-0.10), "5.5kn", True, 2), "6.2kn", False)
+    report = evaluate_gates(metrics, ref, cfd=cfd)
+    assert not report.passed
+    cfd_violations = [v for v in report.violations if v.gate.startswith("cfd_")]
+    assert [v.gate for v in cfd_violations] == ["cfd_no_measurement_5.5kn"]
+    message = cfd_violations[0].message
+    assert "left the baseline's flow state" in message and "not a measurement" in message
+    assert "repeat" in message and "2 runs" in message and "still moving" not in message
+    assert set(_cfd_gates(report)) == {"cfd_no_measurement_5.5kn", "cfd_drag_delta_6.2kn", "cfd_settled_6.2kn"}
+    assert report.reported == {
+        "cfd_baseline_drift_5.5kn_N": 0.0,
+        "cfd_baseline_drift_6.2kn_N": 0.0,
+        "cfd_vertical_delta_drift_5.5kn_N": -7.59,
+        "cfd_pitch_delta_drift_5.5kn_Nm": -6.63,
+        "cfd_drag_delta_block_jump_5.5kn_N": 0.538,
+        "cfd_branch_change_5.5kn": 1.0,
+        "cfd_attempts_5.5kn": 2.0,
+        "cfd_drag_delta_5.5kn_N": -0.59,
+        "cfd_drag_delta_drift_5.5kn_N": -0.10,
+        "cfd_vertical_delta_drift_6.2kn_N": 0.3,
+        "cfd_pitch_delta_drift_6.2kn_Nm": 0.1,
+        "cfd_drag_delta_block_jump_6.2kn_N": 0.1,
+        "cfd_branch_change_6.2kn": 0.0,
+        "cfd_attempts_6.2kn": 1.0,
+    }
+    json.dumps(report.to_dict(), allow_nan=False)
+    # a flagged run that is also "still moving" is named once, as what it is
+    moving = _with_branch(_paired_metrics(-0.59, -0.01, drift_55=-0.184), "5.5kn", True)
+    assert [v.gate for v in evaluate_gates(metrics, ref, cfd=moving).violations if v.gate.startswith("cfd_")] == [
+        "cfd_no_measurement_5.5kn"
+    ]
+    # anything but an explicit false in a result that carries the verdict fails
+    odd = replace(cfd, speeds={**cfd.speeds, "5.5kn": {**cfd.speeds["5.5kn"], "branch_change": None}})
+    assert "cfd_no_measurement_5.5kn" in [v.gate for v in evaluate_gates(metrics, ref, cfd=odd).violations]
+    # the optimiser is told nothing about the hull
+    items = [i for i in diagnose_candidate(metrics, report, cfd=cfd).items if i.gate == "cfd_no_measurement_5.5kn"]
+    assert [(i.code, i.groups, i.parameters) for i in items] == [("cfd_no_measurement", (), ())]
+
+
+def test_an_unflagged_speed_is_judged_exactly_as_before(baseline_and_metrics: tuple) -> None:
+    ref, metrics = baseline_and_metrics
+    for delta_62, drift_62 in ((0.02, 0.0), (CFD_PAIRED_DRAG_TOL_N + 0.01, 0.0), (0.0, CFD_PAIRED_DRIFT_TOL_N + 0.01)):
+        plain = _paired_metrics(-0.10, delta_62, drift_62=drift_62)
+        checked = _with_branch(_with_branch(plain, "5.5kn", False), "6.2kn", False)
+        before, after = evaluate_gates(metrics, ref, cfd=plain), evaluate_gates(metrics, ref, cfd=checked)
+        assert [v.to_dict() for v in after.violations] == [v.to_dict() for v in before.violations]
+        assert after.margins == before.margins and after.passed == before.passed
+        assert {k: v for k, v in after.reported.items() if k in before.reported} == before.reported
+        assert after.reported["cfd_branch_change_6.2kn"] == 0.0
+    assert paired_result_is_assessed(checked) and not paired_result_is_assessed(plain)
+    flagged = _with_branch(checked, "6.2kn", True)
+    assert not paired_result_is_assessed(flagged) and paired_result_is_assessed(flagged, stayed=False)
+    assert not paired_result_is_assessed(plain, stayed=False)
+
+
+def _scripted_candidate_runs(monkeypatch: pytest.MonkeyPatch, script: dict[str, str], seen: dict[str, np.ndarray]) -> None:
+    """Make chosen candidate cases (by directory name) leave the baseline's flow state, or drift.
+
+    Wraps the stand-in pair run: "leaves" drops the vertical force by 10 N (full hull) for the
+    second half of the averaging window, "unsettled" raises the drag by 0.4 N there.
+    """
+    import rsi.paired_cfd as paired
+    from openfoam_morph import read_points
+
+    inner = paired.run_pair_case
+
+    def run(case_dir, bashrc, end_step, np_ranks):
+        case_dir = Path(case_dir)
+        force = inner(case_dir, bashrc, end_step, np_ranks)
+        if case_dir.name.startswith("pair_") and case_dir.parent.name != "pair_base":
+            seen[case_dir.name] = read_points(case_dir / "processor0" / "constant" / "polyMesh" / "points")[0]
+        kind = script.get(case_dir.name, "stays")
+        if kind != "stays":
+            h = read_force_history(force)
+            late = (np.arange(len(h["step"])) >= len(h["step"]) - 3).astype(float)  # tail_steps = 6
+            _write_force_dat(
+                force,
+                h["step"],
+                0.5 * h["total"] + (0.2 * late if kind == "unsettled" else 0.0),
+                400.0 - (5.0 if kind == "leaves" else 0.0) * late,
+            )
+        return force
+
+    monkeypatch.setattr(paired, "run_pair_case", run)
+
+
+def test_a_flagged_speed_is_run_again_and_accepted_only_if_a_repeat_stays_and_settles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control flow only: OpenFOAM is a stand-in. The repeat has not been run with the real solver."""
+    from rsi.paired_cfd import evaluate_tier2_cfd_paired
+
+    bashrc = tmp_path / "bashrc"
+    bashrc.write_text("# stand-in\n")
+    monkeypatch.setenv("OPENFOAM_BASHRC", str(bashrc))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("KAYAK_RSI_NO_TIER2_CACHE", "1")
+    calls: dict[str, list] = {"mesh": [], "cold": [], "pair": []}
+    _stand_in_openfoam(monkeypatch, calls)
+    script: dict[str, str] = {}
+    seen: dict[str, np.ndarray] = {}
+    _scripted_candidate_runs(monkeypatch, script, seen)
+    ref = load_baseline_reference()
+    _, metrics = ref, evaluate_tier0_tier1(ref.hull, tmp_path / "t1", ref, skip_resistance=True)
+    settings = PairedCfdSettings(ref_steps=20, settle_steps=14, pair_steps=12, tail_steps=6)
+
+    def run(name: str, rerun_flagged: int) -> tuple[CfdMetrics, list[str]]:
+        before = len(calls["pair"])
+        out = evaluate_tier2_cfd_paired(ref.hull, tmp_path / "work" / name, ref, settings=settings, rerun_flagged=rerun_flagged)
+        assert out.valid, out.error
+        return out, [Path(c).name for c in calls["pair"][before:] if Path(c).parent.name == name]
+
+    def cfd_violations(out: CfdMetrics) -> list[str]:
+        return [v.gate for v in evaluate_gates(metrics, ref, cfd=out).violations if v.gate.startswith("cfd_")]
+
+    # 1. nothing flagged: one run per speed, the verdict and the indicators are in the result
+    out, ran = run("clean", 1)
+    assert ran == ["pair_5p5kn", "pair_6p2kn"]
+    for key in ("5.5kn", "6.2kn"):
+        sp = out.speeds[key]
+        assert sp["branch_change"] is False and sp["attempt"] == 0 and len(sp["attempts"]) == 1
+        assert sp["vertical_delta_drift_N"] == pytest.approx(0.0) and sp["pitch_delta_drift_Nm"] == pytest.approx(0.0)
+        assert sp["drag_delta_block_jump_N"] is None, "a 6-step tail holds no 100-step blocks"
+    assert out.mesh_info["branch_limits"]["vertical_delta_drift_N"] == BRANCH_VERTICAL_DRIFT_LIMIT_N
+    assert json.loads(Path(out.output_json_path).read_text())["speeds"] == out.speeds
+    assert cfd_violations(out) == []
+
+    # 2. the first 5.5 kn run leaves, the repeat stays and settles: the repeat is the result
+    script.update({"pair_5p5kn": "leaves"})
+    out, ran = run("repeat_ok", 1)
+    assert ran == ["pair_5p5kn", "pair_5p5kn_rerun1", "pair_6p2kn"], "only the flagged speed is run again"
+    sp = out.speeds["5.5kn"]
+    assert sp["branch_change"] is False and sp["attempt"] == 1 and sp["case"] == "pair_5p5kn_rerun1"
+    assert sp["skin_shift_x_m"] == RERUN_SHIFTS_X_M[0]
+    assert [(a["attempt"], a["branch_change"], a["settled"]) for a in sp["attempts"]] == [(0, True, True), (1, False, True)]
+    assert sp["attempts"][0]["vertical_delta_drift_N"] == pytest.approx(-10.0)
+    assert sp["attempts"][0]["branch_change_indicators_exceeded"] == ["vertical_delta_drift_N"]
+    assert sp["drag_delta_N"] == sp["attempts"][1]["drag_delta_N"] == pytest.approx(0.0, abs=1e-3)
+    assert len(out.speeds["6.2kn"]["attempts"]) == 1
+    assert cfd_violations(out) == []
+    # the repeat ran on a mesh moved by the shift and by nothing else, the same every time
+    moved = np.abs(seen["pair_5p5kn_rerun1"] - seen["pair_5p5kn"]).max()
+    assert 0.0 < moved < 1.0e-5
+    first_repeat = seen["pair_5p5kn_rerun1"].copy()
+    assert (tmp_path / "work" / "repeat_ok" / "pair_5p5kn_rerun1" / "postProcessing").is_dir()
+    assert not list((tmp_path / "work" / "repeat_ok" / "pair_5p5kn_rerun1").glob("processor*"))
+
+    # 3. no repeats allowed: flagged, and the gates say it is no measurement
+    out, ran = run("no_repeat", 0)
+    assert ran == ["pair_5p5kn", "pair_6p2kn"]
+    assert out.speeds["5.5kn"]["branch_change"] is True and len(out.speeds["5.5kn"]["attempts"]) == 1
+    assert cfd_violations(out) == ["cfd_no_measurement_5.5kn"]
+
+    # 4. the repeat stays but has not settled: not accepted; the first run's numbers stay, flagged
+    script.update({"pair_5p5kn_rerun1": "unsettled"})
+    out, ran = run("repeat_unsettled", 1)
+    assert ran == ["pair_5p5kn", "pair_5p5kn_rerun1", "pair_6p2kn"]
+    sp = out.speeds["5.5kn"]
+    assert sp["branch_change"] is True and sp["attempt"] == 0
+    assert [(a["branch_change"], a["settled"]) for a in sp["attempts"]] == [(True, True), (False, False)]
+    assert sp["attempts"][1]["drag_delta_drift_N"] == pytest.approx(0.4)
+    assert cfd_violations(out) == ["cfd_no_measurement_5.5kn"]
+    assert np.array_equal(seen["pair_5p5kn_rerun1"], first_repeat), "the repeat is deterministic"
+
+    # 5. every repeat leaves too: all are recorded, each with its own shift, and the speed stays flagged
+    script.update({"pair_5p5kn_rerun1": "leaves", "pair_5p5kn_rerun2": "leaves"})
+    out, ran = run("all_leave", 2)
+    assert ran == ["pair_5p5kn", "pair_5p5kn_rerun1", "pair_5p5kn_rerun2", "pair_6p2kn"]
+    sp = out.speeds["5.5kn"]
+    assert sp["branch_change"] is True and [a["skin_shift_x_m"] for a in sp["attempts"]] == [0.0, *RERUN_SHIFTS_X_M[:2]]
+    assert cfd_violations(out) == ["cfd_no_measurement_5.5kn"]
+    assert "3 runs" in next(v.message for v in evaluate_gates(metrics, ref, cfd=out).violations if v.gate.startswith("cfd_no_"))
+
+    # 6. with the result cache: a stored flagged result is not final while repeats are left; only
+    #    the missing repeat is run, and a finished result is then served as it is
+    monkeypatch.delenv("KAYAK_RSI_NO_TIER2_CACHE")
+    script.clear()
+    script.update({"pair_5p5kn": "leaves", "pair_5p5kn_rerun1": "leaves"})
+    out, ran = run("cached_a", 0)
+    assert ran == ["pair_5p5kn", "pair_6p2kn"] and out.speeds["5.5kn"]["branch_change"] is True
+    out, ran = run("cached_b", 0)
+    assert ran == [] and out.speeds["5.5kn"]["branch_change"] is True
+    out, ran = run("cached_c", 1)
+    assert ran == ["pair_5p5kn_rerun1"], "the stored first run and the other speed are kept"
+    assert [a["branch_change"] for a in out.speeds["5.5kn"]["attempts"]] == [True, True]
+    assert out.mesh_info["mesh_move"] is not None
+    out, ran = run("cached_d", 2)
+    assert ran == ["pair_5p5kn_rerun2"]
+    sp = out.speeds["5.5kn"]
+    assert sp["branch_change"] is False and sp["attempt"] == 2 and len(sp["attempts"]) == 3
+    out, ran = run("cached_e", 4)
+    assert ran == [] and out.speeds["5.5kn"]["attempt"] == 2, "an accepted repeat is final"
+
+    with pytest.raises(ValueError, match="rerun_flagged"):
+        evaluate_tier2_cfd_paired(ref.hull, tmp_path / "work" / "x", ref, settings=settings, rerun_flagged=5)
+    with pytest.raises(ValueError, match="rerun_flagged"):
+        evaluate_tier2_cfd_paired(ref.hull, tmp_path / "work" / "x", ref, settings=settings, rerun_flagged=-1)

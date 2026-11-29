@@ -31,10 +31,12 @@ from rsi.fidelity import (
 from rsi.gates import RACE_PACE_POWERS_W, GateReport, evaluate_gates
 from rsi.genome import DesignSpace, hull_to_vector
 from rsi.paired_cfd import (
+    DEFAULT_RERUN_FLAGGED,
     PAIRED_MODE,
     current_reference_key,
     evaluate_tier2_cfd_mode,
     expected_result_mode,
+    paired_result_is_assessed,
 )
 
 
@@ -444,8 +446,13 @@ def _lookup_verified_tier2_cache(
     require_executed_cfd: bool,
     cfd_result_mode: str | None = None,
     paired_reference: str | None = None,
+    paired_branch_check: str | None = None,
 ) -> tuple[SeakeepingMetrics | None, CfdMetrics | None]:
     """Safely look up cached Tier 2 artifacts matching exact design_hash.
+
+    ``paired_branch_check`` restricts a paired result by its branch-change verdict
+    (``rsi.paired_cfd.paired_result_is_assessed``): "checked" refuses a result stored before the
+    check existed, whose speeds carry no verdict; "stayed" also refuses one with a flagged speed.
 
     ``cfd_result_mode`` restricts the CFD result to one kind (cold start or paired): the two are
     judged by different gates, so one must never stand in for the other. A paired result is a
@@ -457,7 +464,10 @@ def _lookup_verified_tier2_cache(
         if cfd_result_mode is not None and c.mode != cfd_result_mode:
             return False
         if c.mode == PAIRED_MODE and paired_reference is not None:
-            return (c.mesh_info or {}).get("reference") == paired_reference
+            if (c.mesh_info or {}).get("reference") != paired_reference:
+                return False
+        if c.mode == PAIRED_MODE and paired_branch_check is not None:
+            return paired_result_is_assessed(c, stayed=paired_branch_check == "stayed")
         return True
 
     seak_found: SeakeepingMetrics | None = None
@@ -916,6 +926,7 @@ def compare_candidate(
     quick_seakeeping: bool = False,
     cfd_dry_run: bool = False,
     cfd_mode: str = "paired",
+    cfd_rerun_flagged: int = DEFAULT_RERUN_FLAGGED,
     skip_resistance: bool = False,
     mesh_resolution: tuple[int, int] = (441, 129),
     tier2_n_jobs: int = 6,
@@ -955,6 +966,9 @@ def compare_candidate(
             require_executed_cfd=not cfd_dry_run,
             cfd_result_mode=expected_result_mode(cfd_mode, cfd_dry_run),
             paired_reference=current_reference_key(baseline),
+            # Tier 2 is being run here, so a paired result that is flagged or unassessed goes back
+            # to the evaluation, which repeats flagged speeds up to cfd_rerun_flagged times.
+            paired_branch_check="stayed",
         )
         if eff_seak is None:
             eff_seak = (
@@ -978,6 +992,7 @@ def compare_candidate(
                     baseline,
                     mode=cfd_mode,
                     dry_run=cfd_dry_run,
+                    rerun_flagged=cfd_rerun_flagged,
                 )
             )
 
@@ -1252,6 +1267,7 @@ def promote_candidate(
     quick_seakeeping: bool = False,
     cfd_dry_run: bool = False,
     cfd_mode: str = "paired",
+    cfd_rerun_flagged: int = DEFAULT_RERUN_FLAGGED,
     tier2_n_jobs: int = 6,
     metrics: CandidateMetrics | None = None,
     seakeeping: SeakeepingMetrics | None = None,
@@ -1300,6 +1316,10 @@ def promote_candidate(
             require_executed_cfd=True,
             cfd_result_mode=expected_result_mode(cfd_mode, False),
             paired_reference=current_reference_key(baseline),
+            # No Tier 2 is run here. A result without a branch-change verdict cannot stand for a
+            # verified one; a flagged result is kept so that the gates name it
+            # (cfd_no_measurement_<speed>).
+            paired_branch_check="checked",
         )
         if eff_seak is None:
             eff_seak = cached_seak
@@ -1315,6 +1335,7 @@ def promote_candidate(
         quick_seakeeping=quick_seakeeping,
         cfd_dry_run=cfd_dry_run,
         cfd_mode=cfd_mode,
+        cfd_rerun_flagged=cfd_rerun_flagged,
         tier2_n_jobs=tier2_n_jobs,
         metrics=metrics,
         seakeeping=eff_seak,

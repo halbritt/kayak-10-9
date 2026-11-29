@@ -97,7 +97,7 @@ def _passing_metrics(ref, hull, *, gain_kn: float = 0.002) -> CandidateMetrics:
 
 
 def test_gate_relaxation_validation_and_gates_version_unchanged() -> None:
-    assert GATES_VERSION == "13"
+    assert GATES_VERSION == "14"
     r = GateRelaxation(gate="entry_zone_turn_deg", delta=0.03)
     assert r.to_dict() == {
         "gates": [{"gate": "entry_zone_turn_deg", "delta": 0.03, "direction": "upper", "unit": "deg"}]

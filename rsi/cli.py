@@ -14,7 +14,7 @@ from rsi.baseline import load_baseline_reference
 from rsi.diagnose import diagnose_candidate, diagnose_validation_error
 from rsi.evaluator import evaluate_tier0_tier1
 from rsi.fidelity import evaluate_tier2_seakeeping
-from rsi.paired_cfd import CFD_MODES, evaluate_tier2_cfd_mode
+from rsi.paired_cfd import CFD_MODES, DEFAULT_RERUN_FLAGGED, RERUN_SHIFTS_X_M, evaluate_tier2_cfd_mode
 from rsi.gates import GateRelaxation, evaluate_gates
 from rsi.genome import DesignSpace, hull_to_vector
 from rsi.loop import (
@@ -521,6 +521,17 @@ def promote(
     quick_tier2: Annotated[bool, typer.Option("--quick-tier2", help="Use quick Capytaine subset (disallowed for --apply)")] = False,
     cfd_dry_run: Annotated[bool, typer.Option("--cfd-dry-run", help="Stage OpenFOAM only (disallowed for --apply)")] = False,
     cfd_mode: Annotated[str, typer.Option("--cfd-mode", help=CFD_MODE_HELP)] = "paired",
+    cfd_rerun_flagged: Annotated[
+        int,
+        typer.Option(
+            "--cfd-rerun-flagged",
+            min=0,
+            max=len(RERUN_SHIFTS_X_M),
+            help="Paired CFD: how often a speed whose run left the baseline's flow state is run again "
+            "(skin moved a few micrometres along the stream). The speed is accepted only if a repeat "
+            "stays in the baseline's flow state and settles; 0 never repeats",
+        ),
+    ] = DEFAULT_RERUN_FLAGGED,
     tier2_n_jobs: Annotated[int, typer.Option("--tier2-n-jobs", help="Capytaine worker threads")] = 12,
     refresh_references: Annotated[
         bool,
@@ -568,6 +579,7 @@ def promote(
             quick_seakeeping=quick_tier2,
             cfd_dry_run=cfd_dry_run,
             cfd_mode=cfd_mode,
+            cfd_rerun_flagged=cfd_rerun_flagged,
             tier2_n_jobs=tier2_n_jobs,
             refresh_reference_files=refresh_references,
             finalist_verification=finalist_verification,

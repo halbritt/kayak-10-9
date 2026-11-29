@@ -79,6 +79,62 @@ SPONGE_W = 20
 REFERENCE_VELOCITY_FIELD = "URef"
 KNOT_MPS = 0.514444
 
+# --- Branch change: the candidate's flow leaves the baseline's flow state -----------------------
+# A paired difference is a measurement only while both runs stay in the same flow state. In one of
+# seven kept 5.5 kn pairs (k109_rsi_v13_cloud promote_stage06, hull db34f5374425b29c, 2026-11-28)
+# the candidate left it between steps 4386 and 4600: pressure drag -0.6 N, vertical force -10 N,
+# pitch moment -10 N.m, cell-mean k -14 %, while a sibling hull 0.06 mm away (promote_stage05,
+# 096b37dcb356d66f) stayed. That reading is a failed measurement, not hull physics.
+#
+# Three indicators, all on candidate minus baseline at matching steps over the last tail_steps
+# (600), from force.dat and moment.dat:
+#   * drift of the vertical-force difference (second half of the tail minus the first);
+#   * drift of the pitch-moment difference (same halves);
+#   * the largest move between adjacent BRANCH_BLOCK_STEPS-step means of the drag difference.
+# Measured with this code on the stored histories of all seven kept pairs, both speeds
+# (tests/fixtures/paired_cfd_branch_pairs.json holds their 100-step means; diagnosis scripts in
+# ~/.cache/kayak-10-9/cfd-jump-diagnosis/, t9_detector.py):
+#
+#                             failed pair   largest of the other 13 pair runs
+#   vertical-force drift         -7.59 N    +1.78 N   (5.5 kn; 6.2 kn at most 0.31 N)
+#   pitch-moment drift           -6.63 N.m  +1.06 N.m (5.5 kn; 6.2 kn at most 0.36 N.m)
+#   100-step drag move            0.538 N    0.154 N  (5.5 kn; 6.2 kn at most 0.031 N)
+#
+# Each limit sits near the geometric middle of its gap, so that it is about twice the largest
+# value of a run that stayed and about half the value of the run that left:
+#   4.0 N    = 2.2 x 1.78 N    = 7.59 N    / 1.9
+#   2.5 N.m  = 2.4 x 1.06 N.m  = 6.63 N.m  / 2.7
+#   0.30 N   = 1.9 x 0.154 N   = 0.538 N   / 1.8
+# A speed is flagged when any one indicator exceeds its limit: a wrongly flagged speed costs one
+# repeat run, an unflagged branch change is a wrong drag reading. The limits rest on one failed
+# pair and are not hull tolerances; change them only with new measured pairs, never to get a hull
+# through. The mean vertical-force and pitch-moment differences do not separate the failed pair
+# (they range over -2.5..+0.8 N and -5.7..+11.9 N.m between hulls that stayed), so a change of
+# flow state that is complete before the tail begins is not seen by these indicators.
+BRANCH_BLOCK_STEPS = 100
+BRANCH_VERTICAL_DRIFT_LIMIT_N = 4.0
+BRANCH_PITCH_DRIFT_LIMIT_NM = 2.5
+BRANCH_BLOCK_JUMP_LIMIT_N = 0.30
+# In the pair result key (not the reference key): a result stored before the indicators existed
+# must not be read back as an unflagged one.
+BRANCH_CHECK_VERSION = 1
+# A flagged speed is run again with the candidate's skin moved rigidly along the stream (x) by
+# these amounts, one per repeat, in this order. Why this mechanism: baseline state, mesh
+# connectivity, decomposition and step numbers stay exactly those of the baseline's continuation,
+# so the pairing is untouched (a new decomposition or a one-step offset would change it, and the
+# reference keeps fields of the state step only). The tank is uniform along x between the sponges
+# (which start 2.3 m ahead of and 7.4 m behind the hull), so a shift of micrometres changes no
+# force by a measurable amount; a shift in z would change displacement (15.6 N per mm), one in y
+# would break the symmetry plane. The shift is far below the 0.06 mm that separated the failed
+# pair from its sibling. It is fixed, so a repeat gives the same result every time.
+# Not yet run with the real solver: whether a shift this small is enough to keep a run from
+# leaving the baseline's flow state is unverified.
+RERUN_SHIFTS_X_M = (5.0e-6, -5.0e-6, 8.0e-6, -8.0e-6)
+DEFAULT_RERUN_FLAGGED = 1
+# |drag_delta_drift_N| a repeat must meet to be accepted; the same number as
+# rsi.gates.CFD_PAIRED_DRIFT_TOL_N (tests/test_rsi_paired_cfd.py holds the two together).
+RERUN_SETTLED_TOL_N = 0.15
+
 
 @dataclass(frozen=True)
 class PairedCfdSettings:
@@ -242,6 +298,7 @@ def _pair_key(
         "tail_steps": int(settings.tail_steps),
         "morph": asdict(_morph_settings(settings)),
         "morph_code": _source_digest("openfoam_morph"),
+        "branch_check": BRANCH_CHECK_VERSION,
     }
     digest = hashlib.sha256(json.dumps(key_obj, sort_keys=True).encode("utf-8")).hexdigest()[:24]
     return f"cfdpair_{digest}", key_obj
@@ -270,7 +327,10 @@ def _read_stage(path: Path) -> dict[str, Any] | None:
 
 
 def read_force_history(force_dat: Path) -> dict[str, np.ndarray]:
-    """Full-hull drag history from a half-model ``force.dat`` (total, pressure, viscous, in x)."""
+    """Full-hull force history from a half-model ``force.dat``.
+
+    ``total``, ``pressure`` and ``viscous`` are drag (x); ``vertical`` is the total force in z.
+    """
     _ensure_cad_on_path()
     from run_openfoam_cfd import _parse_forces
 
@@ -282,7 +342,25 @@ def read_force_history(force_dat: Path) -> dict[str, np.ndarray]:
         "pressure": fp[:, 0],
         "viscous": fv[:, 0],
         "total": fp[:, 0] + fv[:, 0],
+        "vertical": fp[:, 2] + fv[:, 2],
     }
+
+
+def read_pair_history(force_dat: Path) -> dict[str, np.ndarray]:
+    """``read_force_history`` plus ``pitch_moment``: the full-hull moment about y from the
+    ``moment.dat`` the forces function object writes beside ``force.dat`` (same columns)."""
+    _ensure_cad_on_path()
+    from run_openfoam_cfd import _parse_forces
+
+    out = read_force_history(force_dat)
+    moment_dat = Path(force_dat).with_name("moment.dat")
+    if not moment_dat.is_file():
+        raise FileNotFoundError(f"no moment history beside {force_dat}")
+    steps, mp, mv = _parse_forces(moment_dat)
+    if len(steps) != len(out["step"]) or not np.array_equal(np.rint(steps).astype(int), out["step"]):
+        raise ValueError(f"{moment_dat} does not cover the steps of {force_dat}")
+    out["pitch_moment"] = mp[:, 1] + mv[:, 1]
+    return out
 
 
 def paired_force_delta(
@@ -314,6 +392,57 @@ def paired_force_delta(
         "drag_std_N": float(cand["total"][ic].std()),
         "first_step": int(common[-tail_steps]),
         "last_step": int(common[-1]),
+    }
+
+
+def branch_change_indicators(
+    base: dict[str, np.ndarray], cand: dict[str, np.ndarray], tail_steps: int
+) -> dict[str, Any]:
+    """Did the candidate's flow leave the baseline's flow state during the averaging window?
+
+    All three indicators are taken on candidate minus baseline at matching steps over the last
+    ``tail_steps``. See ``BRANCH_*`` above for what they are and where the limits come from.
+    ``drag_delta_block_jump_N`` is None when the tail holds fewer than two blocks; a history
+    without ``vertical`` or ``pitch_moment`` is an error, never an unflagged result.
+    """
+    common, ib, ic = np.intersect1d(base["step"], cand["step"], return_indices=True)
+    if len(common) < tail_steps:
+        raise ValueError(
+            f"baseline and candidate share {len(common)} steps; {tail_steps} are needed"
+        )
+    ib, ic = ib[-tail_steps:], ic[-tail_steps:]
+    half = tail_steps // 2
+
+    def _drift(name: str) -> float:
+        d = cand[name][ic] - base[name][ib]
+        return float(d[half:].mean() - d[:half].mean())
+
+    vertical = _drift("vertical")
+    pitch = _drift("pitch_moment")
+    n_blocks = tail_steps // BRANCH_BLOCK_STEPS
+    jump: float | None = None
+    if n_blocks >= 2:
+        d_tot = (cand["total"][ic] - base["total"][ib])[-n_blocks * BRANCH_BLOCK_STEPS :]
+        means = d_tot.reshape(n_blocks, BRANCH_BLOCK_STEPS).mean(axis=1)
+        jump = float(np.abs(np.diff(means)).max())
+    values = (vertical, pitch) if jump is None else (vertical, pitch, jump)
+    if not all(np.isfinite(v) for v in values):
+        raise ValueError("force or moment history is not finite over the averaging window")
+    exceeded = [
+        name
+        for name, value, limit in (
+            ("vertical_delta_drift_N", vertical, BRANCH_VERTICAL_DRIFT_LIMIT_N),
+            ("pitch_delta_drift_Nm", pitch, BRANCH_PITCH_DRIFT_LIMIT_NM),
+            ("drag_delta_block_jump_N", jump, BRANCH_BLOCK_JUMP_LIMIT_N),
+        )
+        if value is not None and abs(value) > limit
+    ]
+    return {
+        "vertical_delta_drift_N": vertical,
+        "pitch_delta_drift_Nm": pitch,
+        "drag_delta_block_jump_N": jump,
+        "branch_change": bool(exceeded),
+        "branch_change_indicators_exceeded": exceeded,
     }
 
 
@@ -689,6 +818,13 @@ def _ensure_cfd_reference(
     )
 
 
+def _wants_rerun(speed: Any, rerun_flagged: int) -> bool:
+    """Is this stored speed result flagged with repeats still left under ``rerun_flagged``?"""
+    if not isinstance(speed, dict) or not isinstance(speed.get("attempts"), list) or not speed["attempts"]:
+        return True  # nothing usable stored for this speed: it has to be run
+    return speed.get("branch_change") is not False and len(speed["attempts"]) - 1 < rerun_flagged
+
+
 def _invalid(
     error: str,
     t0: float,
@@ -722,10 +858,21 @@ def evaluate_tier2_cfd_paired(
     bashrc: Path | None = None,
     reference_root: Path | None = None,
     keep_fields: bool = False,
+    rerun_flagged: int = DEFAULT_RERUN_FLAGGED,
 ) -> CfdMetrics:
-    """Drag of ``hull`` relative to the baseline, both on one mesh from one flow state."""
+    """Drag of ``hull`` relative to the baseline, both on one mesh from one flow state.
+
+    A speed whose run left the baseline's flow state (``branch_change_indicators``) is run again
+    up to ``rerun_flagged`` times, each time with the next shift of ``RERUN_SHIFTS_X_M``. The
+    first repeat that is unflagged and settled becomes the speed's result. If none is, the speed
+    keeps the first run's numbers with ``branch_change`` true, which rsi.gates never passes.
+    Every run is listed under the speed's ``attempts``.
+    """
     t0 = time.monotonic()
     settings = settings or PairedCfdSettings()
+    if not 0 <= int(rerun_flagged) <= len(RERUN_SHIFTS_X_M):
+        raise ValueError(f"rerun_flagged must be between 0 and {len(RERUN_SHIFTS_X_M)}, got {rerun_flagged}")
+    rerun_flagged = int(rerun_flagged)
     work = Path(work_dir)
     resolved_bashrc = resolve_openfoam_bashrc(bashrc)
     out_json = work / "openfoam_cfd_metrics.json"
@@ -738,10 +885,19 @@ def evaluate_tier2_cfd_paired(
     ref_key, _ = reference_key(baseline.design_hash, settings, resolved_bashrc)
     pair_key, pair_key_obj = _pair_key(hull, ref_key, settings)
 
+    # A stored result whose flagged speeds have repeats left under ``rerun_flagged`` is not final:
+    # its finished speeds and attempts are kept and only the missing repeats are run.
+    prior: dict[str, Any] | None = None
     if cache_root is not None:
         cached = _read_stage(cache_root / pair_key / "openfoam_cfd_metrics.json")
+        if cached is not None and not isinstance(cached.get("speeds"), dict):
+            cached = None
         meta = _read_stage(cache_root / pair_key / "meta.json")
         if cached is not None and meta is not None and meta.get("key") == pair_key_obj:
+            prior = cached
+        if prior is not None and not any(
+            _wants_rerun(prior["speeds"].get(speed_key(sp)), rerun_flagged) for sp in settings.speeds_kn
+        ):
             work.mkdir(parents=True, exist_ok=True)
             (work / f"{HULL_NAME}.hull.json").write_text(hull.model_dump_json(indent=2) + "\n")
             _atomic_write_json(out_json, cached)
@@ -778,11 +934,15 @@ def evaluate_tier2_cfd_paired(
 
         base_tri = read_binary_stl(reference.stl_path)
         cand_tri = read_binary_stl(work / f"{HULL_NAME}.stl")
-        morph = SurfaceMorph(base_tri, cand_tri, _morph_settings(settings))
+        morph_settings = _morph_settings(settings)
         end_step = settings.end_step
+        morphs: dict[float, Any] = {}
 
-        def _solve(sp: float) -> tuple[str, dict[str, Any], dict[str, Any]]:
-            case = work / f"pair_{_speed_tag(sp)}"
+        def _attempt(sp: float, number: int) -> tuple[dict[str, Any], dict[str, Any]]:
+            """One continuation of the candidate at ``sp``; ``number`` 0 is the unshifted skin."""
+            shift_x = 0.0 if number == 0 else float(RERUN_SHIFTS_X_M[number - 1])
+            name = f"pair_{_speed_tag(sp)}" + (f"_rerun{number}" if number else "")
+            case = work / name
             prepare_pair_case(
                 reference.state_dirs[speed_key(sp)],
                 case,
@@ -791,16 +951,47 @@ def evaluate_tier2_cfd_paired(
                 max_co=settings.max_co,
                 u_mps=sp * KNOT_MPS,
             )
-            moved = morph_case_points(case, morph)
+            if shift_x not in morphs:  # one morph serves every speed
+                morphs[shift_x] = SurfaceMorph(
+                    base_tri, cand_tri + np.array([shift_x, 0.0, 0.0]), morph_settings
+                )
+            moved = morph_case_points(case, morphs[shift_x])
             force_file = run_pair_case(case, resolved_bashrc, end_step, settings.np_ranks)
-            delta = paired_force_delta(
-                read_force_history(reference.baseline_force_files[speed_key(sp)]),
-                read_force_history(force_file),
-                settings.tail_steps,
-            )
+            base_hist = read_pair_history(reference.baseline_force_files[speed_key(sp)])
+            cand_hist = read_pair_history(force_file)
+            delta = paired_force_delta(base_hist, cand_hist, settings.tail_steps)
+            delta.update(branch_change_indicators(base_hist, cand_hist, settings.tail_steps))
             if not keep_fields:
                 _drop_fields(case)
-            return speed_key(sp), {"hull": HULL_NAME, "speed_kn": float(sp), **delta}, moved
+            delta["attempt"] = number
+            delta["skin_shift_x_m"] = shift_x
+            delta["case"] = name
+            delta["settled"] = bool(abs(delta["drag_delta_drift_N"]) <= RERUN_SETTLED_TOL_N)
+            return delta, moved
+
+        def _solve(sp: float) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+            stored = prior["speeds"].get(speed_key(sp)) if prior is not None else None
+            moved: dict[str, Any] | None = None
+            if isinstance(stored, dict) and isinstance(stored.get("attempts"), list) and stored["attempts"]:
+                if not _wants_rerun(stored, rerun_flagged):
+                    return speed_key(sp), stored, None
+                attempts = [dict(a) for a in stored["attempts"]]
+            else:
+                first, moved = _attempt(sp, 0)
+                attempts = [first]
+            chosen = attempts[0]
+            if chosen["branch_change"]:
+                while len(attempts) - 1 < rerun_flagged:
+                    repeat, _ = _attempt(sp, len(attempts))
+                    attempts.append(repeat)
+                    if not repeat["branch_change"] and repeat["settled"]:
+                        chosen = repeat
+                        break
+            result = {"hull": HULL_NAME, "speed_kn": float(sp), **chosen}
+            # No accepted repeat: the first run's numbers stay, flagged.
+            result["branch_change"] = bool(attempts[0]["branch_change"] and chosen is attempts[0])
+            result["attempts"] = attempts
+            return speed_key(sp), result, moved
 
         with contextlib.redirect_stdout(sys.stderr):
             solved = _map_speeds(_solve, settings)
@@ -816,7 +1007,18 @@ def evaluate_tier2_cfd_paired(
                 "baseline_drift_N": reference.settle_drift_N,
                 "settings": asdict(settings),
                 "surface_change": surface_change_report(base_tri, cand_tri),
-                "mesh_move": solved[0][2],
+                "mesh_move": next(
+                    (m for _, _, m in solved if m is not None),
+                    (prior.get("mesh_info") or {}).get("mesh_move") if prior is not None else None,
+                ),
+                "branch_limits": {
+                    "vertical_delta_drift_N": BRANCH_VERTICAL_DRIFT_LIMIT_N,
+                    "pitch_delta_drift_Nm": BRANCH_PITCH_DRIFT_LIMIT_NM,
+                    "drag_delta_block_jump_N": BRANCH_BLOCK_JUMP_LIMIT_N,
+                    "block_steps": BRANCH_BLOCK_STEPS,
+                    "rerun_settled_tol_N": RERUN_SETTLED_TOL_N,
+                    "rerun_flagged": rerun_flagged,
+                },
             },
             "speeds": {k: v for k, v, _ in solved},
         }
@@ -860,11 +1062,29 @@ def evaluate_tier2_cfd_mode(
     *,
     mode: str = "paired",
     dry_run: bool = False,
+    rerun_flagged: int = DEFAULT_RERUN_FLAGGED,
 ) -> CfdMetrics:
-    """Tier 2 CFD in the requested mode. A dry run only stages the cold-start case."""
+    """Tier 2 CFD in the requested mode. A dry run only stages the cold-start case.
+
+    ``rerun_flagged`` applies to the paired mode only (see ``evaluate_tier2_cfd_paired``).
+    """
     if expected_result_mode(mode, dry_run) == COLD_MODE:
         return evaluate_tier2_cfd(hull, work_dir, baseline, dry_run=dry_run)
-    return evaluate_tier2_cfd_paired(hull, work_dir, baseline)
+    return evaluate_tier2_cfd_paired(hull, work_dir, baseline, rerun_flagged=rerun_flagged)
+
+
+def paired_result_is_assessed(cfd: CfdMetrics, *, stayed: bool = True) -> bool:
+    """Does every speed of a paired result carry a branch-change verdict?
+
+    False for a result stored before the indicators existed. With ``stayed`` (default) also false
+    when a speed is flagged: such a result is not reused as it is, and the evaluation runs (or
+    repeats) what is missing.
+    """
+    speeds = cfd.speeds if isinstance(cfd.speeds, dict) else {}
+    verdicts = [sp.get("branch_change") if isinstance(sp, dict) else None for sp in speeds.values()]
+    if not verdicts or not all(isinstance(v, bool) for v in verdicts):
+        return False
+    return not (stayed and any(verdicts))
 
 
 def current_reference_key(baseline: BaselineReference) -> str:

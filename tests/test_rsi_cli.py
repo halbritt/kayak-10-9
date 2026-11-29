@@ -395,3 +395,24 @@ def test_cli_compare_and_promote_gating() -> None:
     )
     assert res_bad_dry.exit_code != 0
     assert Path("hull/kayak-10-9.hull.json").read_bytes() == base_bytes
+
+
+def test_promote_passes_the_cfd_repeat_count_on(monkeypatch) -> None:
+    """--cfd-rerun-flagged reaches promote_candidate; the default is one repeat."""
+    import rsi.cli as cli
+
+    seen: list[int] = []
+
+    def fake_promote(candidate, work, **kwargs):
+        seen.append(kwargs["cfd_rerun_flagged"])
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(cli, "promote_candidate", fake_promote)
+    base = ["promote", "--candidate", "hull/kayak-10-9.hull.json", "--work-dir", str(TEST_WORK_ROOT / "rerun"), "--dry-run"]
+    assert RUNNER.invoke(app, base).exit_code == 1
+    assert RUNNER.invoke(app, [*base, "--cfd-rerun-flagged", "0"]).exit_code == 1
+    assert RUNNER.invoke(app, [*base, "--cfd-rerun-flagged", "3"]).exit_code == 1
+    assert seen == [1, 0, 3]
+    for bad in ("-1", "5"):
+        assert RUNNER.invoke(app, [*base, "--cfd-rerun-flagged", bad]).exit_code == 2
+    assert seen == [1, 0, 3]

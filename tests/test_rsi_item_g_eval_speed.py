@@ -161,7 +161,7 @@ def test_campaign_skips_michell_tier0_hydro_gz_and_records_stage_seconds(
     import rsi.evaluator as ev_mod
 
     ref = load_baseline_reference(REPO_ROOT)
-    assert GATES_VERSION == "13"
+    assert GATES_VERSION == "14"
     assert ref.panel_wave is not None
     base_rw = np.asarray(ref.panel_wave.baseline_panel_rw_N[225], dtype=float)
 

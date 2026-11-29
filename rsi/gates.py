@@ -55,7 +55,16 @@ from rsi.fidelity import CfdMetrics, SeakeepingMetrics
 #      at 40, 60 and 90 W at 225 lb; it was the mean at 60 and 90 W since version 9. The promoted
 #      v0.2.4 hull gained most at 40 W (+0.022 kn against +0.012 at 60 W and +0.006 at 90 W) and
 #      the owner counts easier cruising as a benefit. 120 W stays a no-loss gate.
-GATES_VERSION = "13"
+#  14: a paired CFD speed whose run left the baseline's flow state (branch_change in the result,
+#      set by rsi.paired_cfd.branch_change_indicators) fails as cfd_no_measurement_<speed>: the
+#      reading is not a measurement of the hull and the run has to be repeated. Before, such a
+#      run was reported as "still moving" (cfd_settled_<speed>) or could pass with a drag
+#      difference that was not the hull's (-0.59 N at 5.5 kn in k109_rsi_v13_cloud
+#      promote_stage06). The indicators are reported (cfd_vertical_delta_drift_<speed>_N,
+#      cfd_pitch_delta_drift_<speed>_Nm, cfd_drag_delta_block_jump_<speed>_N,
+#      cfd_branch_change_<speed>, cfd_attempts_<speed>). The 0.25 N and 0.15 N limits and the
+#      judgement of an unflagged speed are unchanged.
+GATES_VERSION = "14"
 
 # Class limits (owner, 2026-11-27): "it's just an 18ft cap. USCA is 18ft and 8.5% beam at 4 in.
 # I can't think of any reason to go stricter". USCA 2026 Sea Kayak: "Maximum overall length of 18'
@@ -1204,6 +1213,45 @@ def evaluate_gates(
                             sp_key,
                         )
                         continue
+                    # Branch change (gates version 14). A result stored before the indicators
+                    # existed has no "branch_change" and is judged as before; anything but an
+                    # explicit false in a result that has the key fails.
+                    if "branch_change" in sp_data:
+                        flagged = sp_data.get("branch_change") is not False
+                        attempts = sp_data.get("attempts")
+                        n_attempts = len(attempts) if isinstance(attempts, (list, tuple)) and attempts else 1
+                        vertical = _finite_float(sp_data.get("vertical_delta_drift_N"))
+                        pitch = _finite_float(sp_data.get("pitch_delta_drift_Nm"))
+                        jump = _finite_float(sp_data.get("drag_delta_block_jump_N"))
+                        reported[f"cfd_vertical_delta_drift_{sp_key}_N"] = vertical
+                        reported[f"cfd_pitch_delta_drift_{sp_key}_Nm"] = pitch
+                        reported[f"cfd_drag_delta_block_jump_{sp_key}_N"] = jump
+                        reported[f"cfd_branch_change_{sp_key}"] = 1.0 if flagged else 0.0
+                        reported[f"cfd_attempts_{sp_key}"] = float(n_attempts)
+                        if flagged:
+                            # The drag difference and its drift are reported, not judged: they
+                            # describe a change of flow state, not this hull.
+                            reported[f"cfd_drag_delta_{sp_key}_N"] = delta
+                            reported[f"cfd_drag_delta_drift_{sp_key}_N"] = drift
+
+                            def _shown(val: float | None, unit: str) -> str:
+                                return "not recorded" if val is None else f"{val:+.2f} {unit}"
+
+                            _require(
+                                f"cfd_no_measurement_{sp_key}",
+                                False,
+                                -1.0,
+                                f"The paired OpenFOAM run at {sp_key} left the baseline's flow state "
+                                f"({n_attempts} run{'s' if n_attempts != 1 else ''}; first run: "
+                                f"vertical-force difference moved {_shown(vertical, 'N')}, pitch-moment "
+                                f"difference {_shown(pitch, 'N.m')}, drag difference "
+                                f"{_shown(jump, 'N')} between 100-step means). Its drag difference "
+                                f"({delta:+.3f} N) is not a measurement of this hull: repeat the "
+                                "paired CFD for this speed (kayak109-rsi promote --cfd-rerun-flagged)",
+                                "branch_change",
+                                "same flow state as the baseline",
+                            )
+                            continue
                     _require(
                         f"cfd_drag_delta_{sp_key}",
                         delta <= CFD_PAIRED_DRAG_TOL_N,

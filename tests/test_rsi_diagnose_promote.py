@@ -785,6 +785,66 @@ def test_cached_cfd_of_one_kind_never_stands_in_for_the_other(baseline_eval: tup
     assert lookup("cold_start") is not None and lookup("paired_warm_start") is None
 
 
+def test_a_paired_result_is_reused_by_its_branch_change_verdict(
+    baseline_eval: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stored paired result that is flagged, or older than the check, goes back to the evaluation."""
+    import rsi.promote as promote_mod
+    from rsi.promote import _lookup_verified_tier2_cache
+
+    ref, metrics = baseline_eval
+    d_hash = ref.hull.design_hash()
+    cand_dir = tmp_path / "compare" / d_hash.split(":")[-1][:16]
+    (cand_dir / "cfd").mkdir(parents=True)
+    (cand_dir / "candidate.hull.json").write_text(ref.hull.model_dump_json(indent=2) + "\n")
+    cfd_file = cand_dir / "cfd" / "openfoam_cfd_metrics.json"
+    plain = _paired_cfd(-0.10, -0.10)
+
+    def store(verdict_55: bool | None) -> None:
+        speeds = {k: dict(v) for k, v in plain.speeds.items()}
+        if verdict_55 is not None:
+            speeds["5.5kn"]["branch_change"] = verdict_55
+            speeds["6.2kn"]["branch_change"] = False
+        cfd_file.write_text(json.dumps({"mode": plain.mode, "posed": {}, "mesh_info": {}, "speeds": speeds}))
+
+    def lookup(check: str | None) -> CfdMetrics | None:
+        return _lookup_verified_tier2_cache(
+            tmp_path,
+            d_hash,
+            require_full_seakeeping=True,
+            require_executed_cfd=True,
+            cfd_result_mode="paired_warm_start",
+            paired_branch_check=check,
+        )[1]
+
+    store(None)  # stored before the check existed
+    assert lookup(None) is not None and lookup("checked") is None and lookup("stayed") is None
+    store(True)  # flagged: kept where no CFD is run (the gates name it), not where it is
+    assert lookup("checked") is not None and lookup("stayed") is None
+    store(False)
+    assert lookup("checked") is not None and lookup("stayed") is not None
+
+    # compare --tier2 sends a flagged stored result back to the evaluation with the repeat count
+    store(True)
+    asked: list[int] = []
+
+    def fake_cfd(hull, work_dir, baseline, *, mode, dry_run, rerun_flagged):
+        asked.append(rerun_flagged)
+        speeds = {k: {**v, "branch_change": False} for k, v in plain.speeds.items()}
+        return replace(plain, speeds=speeds, mesh_info={"reference": "x", "baseline_drift_N": {}})
+
+    monkeypatch.setattr(promote_mod, "evaluate_tier2_cfd_mode", fake_cfd)
+    monkeypatch.setattr(promote_mod, "current_reference_key", lambda baseline: None)
+    comp = compare_candidate(
+        ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0], cfd_rerun_flagged=2
+    )
+    assert asked == [2]
+    assert comp.cfd is not None and comp.cfd.speeds["5.5kn"]["branch_change"] is False
+    store(False)
+    compare_candidate(ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0])
+    assert asked == [2], "a stored result whose speeds all stayed is used as it is"
+
+
 def test_a_paired_result_is_reported_by_its_own_differences(baseline_eval: tuple) -> None:
     from rsi.promote import _compute_deltas
 
