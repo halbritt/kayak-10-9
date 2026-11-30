@@ -71,3 +71,21 @@ def test_gpu_free_run_reaches_the_same_pose() -> None:
     assert b.pose_converged and b.pose_iterations == a.pose_iterations
     assert b.sinkage_m == pytest.approx(a.sinkage_m, rel=1e-7)
     assert b.rw_N == pytest.approx(a.rw_N, rel=1e-7)
+
+
+@pytest.mark.parametrize("coplanar", [False, True])
+def test_fused_edges_preserve_float32_influence(wigley, monkeypatch, coplanar):
+    """Compare before the dense solve, which can hide an altered edge term."""
+    import numpy as np
+
+    grid = ps._build_grid(wigley[0], ps.PanelConfig(nx_hull=20, ny_fs=12))
+    # Exercise both curved and horizontal panels, incomplete launch blocks and different
+    # last-chunk sizes. The coplanar shortcut is meaningful on the horizontal panel set.
+    panels = grid.fs if coplanar else grid.hull
+    points = panels.centre[1::3] if coplanar else grid.fs_pts[2::7]
+    points = cupy.asarray(points, dtype=cupy.float32)
+    kwargs = dict(coplanar=coplanar, dtype=np.float32, pair_budget=8000)
+    fused = ps._influence_block(cupy, points, panels, **kwargs)
+    monkeypatch.setattr(ps, "_gpu_edge_kernel", lambda xp: None)
+    reference = ps._influence_block(cupy, points, panels, **kwargs)
+    cupy.testing.assert_array_equal(fused.view(cupy.uint32), reference.view(cupy.uint32))
