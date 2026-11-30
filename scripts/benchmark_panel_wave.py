@@ -99,8 +99,15 @@ def main():
         raise ValueError(f"incomplete solver output: {sorted(grids)}")
 
     def tables(result):
-        return {f"kn_{lb}{suffix}": getattr(result, f"kn_{lb}{suffix}")
-                for lb in ev.SPEED_LOADS_LB for suffix in ("", "_exact")}
+        out = {}
+        for lb in ev.SPEED_LOADS_LB:
+            for suffix in ("", "_exact"):
+                key = f"kn_{lb}{suffix}"
+                speeds = getattr(result, key)
+                if not speeds or set(speeds) != set(ev.POWER_LEVELS_W):
+                    raise ValueError(f"incomplete speed table {key}")
+                out[key] = {str(power): speed for power, speed in speeds.items()}
+        return out
 
     physics = {"per_grid": grids, "tables": tables(first), "rw_225_N": first.panel_rw_225_N}
     device = cp.cuda.Device()
