@@ -963,9 +963,21 @@ def stage1_line(row: dict[str, Any]) -> str:
 # --------------------------------------------------------------------------------------------
 
 
+# Tier 0/1 metrics that stage 2 computed itself, in <out>/tier01/<candidate id>/.
+TIER01_METRICS_FILE = "tier01_metrics.json"
+
+
+def ledger_metrics_skipped_loads(entry: dict[str, Any] | None) -> list[int]:
+    """Loads whose panel-wave curve a ledger row does not have (campaign run with
+    --search-loads gated, or a hull that failed a gate before its other loads were solved)."""
+    metrics = (entry or {}).get("metrics") or {}
+    return [int(lb) for lb in (metrics.get("panel_loads_skipped") or ())]
+
+
 def _default_gate_fn(entry: dict[str, Any], baseline: Any, seakeeping: Any) -> Any:
     """The repository's gates for one hull. Tier 0/1 metrics come from the hull's ledger row; a
-    hull given as a file that is in no ledger has them computed here."""
+    hull given as a file that is in no ledger, or whose ledger row lacks loads (run_stage2 passes
+    it without metrics), has them computed here, with every load."""
     from rsi.gates import evaluate_gates
     from rsi.loop import _metrics_from_dict
 
@@ -977,7 +989,11 @@ def _default_gate_fn(entry: dict[str, Any], baseline: Any, seakeeping: Any) -> A
         from rsi.evaluator import evaluate_tier0_tier1
 
         hull = Hull.model_validate_json(Path(entry["hull_path"]).read_text())
-        metrics = evaluate_tier0_tier1(hull, Path(entry["tier01_work_dir"]), baseline)
+        work = Path(entry["tier01_work_dir"])
+        metrics = evaluate_tier0_tier1(hull, work, baseline)
+        # Every load: for a hull of a campaign that solved only the gated load, this is where its
+        # 230 and 265 lb speeds are computed, and where a refusal at those loads shows.
+        _write_json(work / TIER01_METRICS_FILE, metrics.to_dict())
     return evaluate_gates(metrics, baseline, seakeeping=seakeeping)
 
 
@@ -1210,9 +1226,19 @@ def run_stage2(
         seak = seakeeping_fn(Path(row["hull_path"]), Path(out_dir) / "seakeeping" / cid, baseline, n_jobs)
         entry = ledger_by_cid.get(cid)
         metrics_source = "ledger"
-        if entry is None or entry.get("metrics") is None:
-            # A hull given as a file that is in no ledger: its Tier 0/1 metrics are computed.
+        skipped_loads = ledger_metrics_skipped_loads(entry)
+        if entry is None or entry.get("metrics") is None or skipped_loads:
+            # A hull given as a file that is in no ledger: its Tier 0/1 metrics are computed. So
+            # are those of a hull whose ledger row has no panel-wave curve at some loads: the
+            # partial row is not reused.
             metrics_source = "computed"
+            if skipped_loads:
+                metrics_source = f"computed (ledger row has no panel-wave curve at {skipped_loads} lb)"
+                log(
+                    f"  {cid}: the ledger row has no panel-wave curve at {skipped_loads} lb; "
+                    f"Tier 0/1 is computed again with every load "
+                    f"({Path(out_dir) / 'tier01' / cid / TIER01_METRICS_FILE})"
+                )
             entry = {
                 "candidate_id": cid,
                 "hull_path": row["hull_path"],

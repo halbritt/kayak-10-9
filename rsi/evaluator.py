@@ -49,6 +49,8 @@ RHO_SEAWATER = 1025.0
 LOADS_LB = (225, 230, 265, 300)
 # Loads with a speed table (CandidateMetrics.kn_<lb>).
 SPEED_LOADS_LB = (225, 230, 265)
+# What complete_deferred_panel_wave does with the loads of SPEED_LOADS_LB that no gate reads.
+OTHER_LOADS_MODES = ("solve", "if_gates_pass", "skip")
 HEEL_DEGS = (10, 20, 30)
 RESISTANCE_SPEEDS_KN = np.arange(3.5, 7.76, 0.25)
 POWER_LEVELS_W = (40.0, 60.0, 90.0, 120.0)
@@ -213,10 +215,11 @@ class CandidateMetrics:
     rear_deck_above_225wl_cm: float | None = None
     rejected_stage: str | None = None
     stage_seconds: dict[str, float] | None = None
-    # Loads of SPEED_LOADS_LB whose panel-wave curve was not computed, because the hull failed a
-    # gate on the gated load's result first (complete_deferred_panel_wave, gated_loads_first). The
-    # kn_<load> tables of these loads are None: not computed, which is different from a failed
-    # solve (that makes the hull invalid). None, and absent from to_dict, when every load was solved.
+    # Loads of SPEED_LOADS_LB whose panel-wave curve was not computed (complete_deferred_panel_wave,
+    # other_loads): the campaign solves only the gated load, or the hull failed a gate on the gated
+    # load's result first. The kn_<load> tables of these loads are None: not computed, which is
+    # different from a failed solve (that makes the hull invalid). None, and absent from to_dict,
+    # when every load was solved.
     panel_loads_skipped: tuple[int, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -603,7 +606,7 @@ def prepare_tier0_tier1_cpu(
     stop_early: bool = False,
     include_michell: bool = True,
     skip_tier0_hydro_gz: bool = False,
-    panel_gated_loads_first: bool = False,
+    panel_other_loads: str = "solve",
 ) -> tuple[CandidateMetrics, tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]] | None]:
     """Run CPU Tier 0/1 geometry, hydrostatics, stability, friction, and Michell evaluation.
 
@@ -611,8 +614,8 @@ def prepare_tier0_tier1_cpu(
     ``(partial_metrics, (V, F, rf_by_load))`` so a single parent process can finish the
     panel-solver solves on GPU without creating multiple CUDA contexts.
 
-    ``panel_gated_loads_first`` is passed to complete_deferred_panel_wave when the panel solve
-    runs here (``defer_panel_wave=False``); see there.
+    ``panel_other_loads`` is passed to complete_deferred_panel_wave when the panel solve runs
+    here (``defer_panel_wave=False``); see there.
     """
     base_floors = getattr(baseline, "floors", None) if baseline is not None else None
     base_225 = baseline.loads.get(225) if baseline is not None else None
@@ -1117,7 +1120,7 @@ def prepare_tier0_tier1_cpu(
         baseline,
         panel_backend=panel_backend,
         gpu_device=gpu_device,
-        gated_loads_first=panel_gated_loads_first,
+        other_loads=panel_other_loads,
         gate_relaxation=gate_relaxation,
     ), None
 
@@ -1131,19 +1134,30 @@ def complete_deferred_panel_wave(
     *,
     panel_backend: str = "auto",
     gpu_device: int | None = None,
-    gated_loads_first: bool = False,
+    other_loads: str = "solve",
     gate_relaxation: Any | None = None,
 ) -> CandidateMetrics:
     """Finish panel-solver wave drag and speed tables on a CPU-prepared candidate.
 
-    By default every load of SPEED_LOADS_LB is solved. With ``gated_loads_first=True`` (candidate
-    evaluation in rsi.loop.run_campaign) the gated loads (rsi.gates.GATED_LOADS_LB) are solved
-    first and the Tier 0/1 gates are evaluated on that result, under ``gate_relaxation``. Only a
-    hull that passes them has its other, reported, loads solved, in the same order as by default,
-    so a hull that passes the gates gets the result the default order gives it, including the
-    invalid result when the solver refuses one of the other loads. A hull that fails a gate is
-    returned valid with the other loads' tables left None and named in ``panel_loads_skipped``.
+    ``other_loads`` says what happens to the loads of SPEED_LOADS_LB that no gate reads (those
+    not in rsi.gates.GATED_LOADS_LB: 230 and 265 lb). Only candidate evaluation in
+    rsi.loop.run_campaign passes anything but the default.
+
+    "solve" (default): every load is solved.
+
+    "if_gates_pass": the gated loads are solved first and the Tier 0/1 gates are evaluated on
+    that result, under ``gate_relaxation``. Only a hull that passes them has its other loads
+    solved, in the same order as by default, so a hull that passes the gates gets the result
+    "solve" gives it, including the invalid result when the solver refuses one of the other loads.
+
+    "skip": only the gated loads are solved, for every hull. A hull that the solver would refuse
+    at another load is not found here.
+
+    A hull whose other loads were not solved is returned valid, with those loads' tables left
+    None and the loads named in ``panel_loads_skipped``.
     """
+    if other_loads not in OTHER_LOADS_MODES:
+        raise ValueError(f"other_loads must be one of {', '.join(OTHER_LOADS_MODES)}, got {other_loads!r}")
     if not metrics.valid or metrics.skip_resistance or baseline.panel_wave is None:
         return metrics
     pw_ref = baseline.panel_wave
@@ -1226,23 +1240,25 @@ def complete_deferred_panel_wave(
         )
 
     first_loads: tuple[int, ...] = tuple(SPEED_LOADS_LB)
-    other_loads: tuple[int, ...] = ()
-    if gated_loads_first:
+    later_loads: tuple[int, ...] = ()
+    if other_loads != "solve":
         from rsi.gates import GATED_LOADS_LB, evaluate_gates
 
         gated = tuple(lb for lb in SPEED_LOADS_LB if lb in GATED_LOADS_LB)
         if gated:
             first_loads = gated
-            other_loads = tuple(lb for lb in SPEED_LOADS_LB if lb not in GATED_LOADS_LB)
+            later_loads = tuple(lb for lb in SPEED_LOADS_LB if lb not in GATED_LOADS_LB)
 
     if (failed := _solve_loads(first_loads)) is not None:
         return failed
-    if not other_loads:
+    if not later_loads:
         return _solved(None)
-    gated_metrics = _solved(other_loads)
+    gated_metrics = _solved(later_loads)
+    if other_loads == "skip":
+        return gated_metrics
     if not evaluate_gates(gated_metrics, baseline, gate_relaxation=gate_relaxation).passed:
         return gated_metrics
-    if (failed := _solve_loads(other_loads)) is not None:
+    if (failed := _solve_loads(later_loads)) is not None:
         return failed
     return _solved(None)
 
@@ -1261,11 +1277,11 @@ def evaluate_tier0_tier1(
     stop_early: bool = False,
     include_michell: bool = True,
     skip_tier0_hydro_gz: bool = False,
-    panel_gated_loads_first: bool = False,
+    panel_other_loads: str = "solve",
 ) -> CandidateMetrics:
     """Evaluate a candidate Hull using kayakgen (Tier 0) and SculptedKayakSurface (Tier 1).
 
-    Every load is solved unless ``panel_gated_loads_first`` is set (see
+    Every load is solved unless ``panel_other_loads`` says otherwise (see
     complete_deferred_panel_wave); only the campaign's candidate evaluation sets it.
     """
     metrics, state = prepare_tier0_tier1_cpu(
@@ -1294,7 +1310,7 @@ def evaluate_tier0_tier1(
         baseline,
         panel_backend=panel_backend,
         gpu_device=gpu_device,
-        gated_loads_first=panel_gated_loads_first,
+        other_loads=panel_other_loads,
         gate_relaxation=gate_relaxation,
     )
 

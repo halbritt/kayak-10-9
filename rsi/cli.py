@@ -18,6 +18,7 @@ from rsi.paired_cfd import CFD_MODES, DEFAULT_RERUN_FLAGGED, RERUN_SHIFTS_X_M, e
 from rsi.gates import GateRelaxation, evaluate_gates
 from rsi.genome import DesignSpace, hull_to_vector
 from rsi.loop import (
+    SEARCH_LOADS,
     CampaignConfig,
     ResumeStateError,
     load_campaign_status,
@@ -315,8 +316,25 @@ def run(
             ),
         ),
     ] = None,
+    search_loads: Annotated[
+        str,
+        typer.Option(
+            "--search-loads",
+            help=(
+                "Loads whose panel-wave curve the search computes for each candidate. 'all': 225, 230 "
+                "and 265 lb. 'gated': only the gated load (225 lb), about one third of the panel-solver "
+                "time; the 230 and 265 lb speeds of the candidates are left empty in the ledger "
+                "(panel_loads_skipped) and are computed by verify-finalists, compare and promote. The "
+                "gates and the search read only 225 lb, so the search is the same, except that a hull "
+                "the solver would refuse at 230 or 265 lb is found at verification instead of in the "
+                "search. The baseline and the seed hull always get every load"
+            ),
+        ),
+    ] = "all",
 ) -> None:
     """Execute or resume a multi-iteration recursive self-improvement campaign."""
+    if search_loads not in SEARCH_LOADS:
+        _err(f"--search-loads must be one of {', '.join(SEARCH_LOADS)}, got {search_loads}", code=2)
     if iterations < 1 or population < 1 or tier2_top < 0 or workers < 1 or stop_patience < 0:
         _err("Invalid numeric campaign bounds", code=2)
     if (relax_gate is None) != (relax_by is None):
@@ -365,6 +383,7 @@ def run(
         stop_patience_iters=stop_patience,
         stop_min_gain_kn=stop_min_gain_kn,
         gate_relaxation=parsed_relaxation,
+        search_loads=search_loads,
     )
     try:
         result = run_campaign(cfg)

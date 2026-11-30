@@ -552,11 +552,11 @@ def _prescreen_and_evaluate_cpu(
     skip_resistance: bool,
     pre_screen: bool,
     relax_raw: dict[str, Any] | None = None,
-    gated_loads_first: bool = False,
+    other_loads: str = "solve",
 ) -> tuple[CandidateMetrics, tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]] | None]:
     """Worker-safe CPU stage: Tier 0/1 geometry, hydrostatics, GZ, local friction, Michell.
 
-    ``gated_loads_first`` matters only when the panel solve runs in this worker
+    ``other_loads`` matters only when the panel solve runs in this worker
     (_panel_in_workers_mode); see rsi.evaluator.complete_deferred_panel_wave.
     """
     hull = Hull.model_validate_json(hull_json)
@@ -585,7 +585,7 @@ def _prescreen_and_evaluate_cpu(
         stop_early=True,
         include_michell=False,
         skip_tier0_hydro_gz=True,
-        **({} if mode is None else {"panel_backend": mode, "panel_gated_loads_first": gated_loads_first}),
+        **({} if mode is None else {"panel_backend": mode, "panel_other_loads": other_loads}),
     )
 
 
@@ -627,7 +627,7 @@ def _complete_panel_wave_worker(
     repo_root_str: str,
     gpu_device: int | None,
     relax_raw: dict[str, Any] | None = None,
-    gated_loads_first: bool = False,
+    other_loads: str = "solve",
 ) -> CandidateMetrics:
     baseline = _WORKER_BASELINES.get(repo_root_str)
     if baseline is None:
@@ -641,7 +641,7 @@ def _complete_panel_wave_worker(
         rf_map,
         baseline,
         gpu_device=gpu_device,
-        gated_loads_first=gated_loads_first,
+        other_loads=other_loads,
         gate_relaxation=relax_obj,
     )
 
@@ -668,7 +668,7 @@ def _prescreen_and_evaluate(
     pre_screen: bool,
     gpu_device: int | None = None,
     relax_raw: dict[str, Any] | None = None,
-    gated_loads_first: bool = False,
+    other_loads: str = "solve",
 ) -> CandidateMetrics:
     """Worker-safe evaluation: fast single-pass Tier 0 gate + Tier 1."""
     hull = Hull.model_validate_json(hull_json)
@@ -691,8 +691,20 @@ def _prescreen_and_evaluate(
         stop_early=True,
         include_michell=False,
         skip_tier0_hydro_gz=True,
-        panel_gated_loads_first=gated_loads_first,
+        panel_other_loads=other_loads,
     )
+
+
+# CampaignConfig.search_loads: the loads whose panel-wave curve the search computes for a candidate.
+# "all": every load of rsi.evaluator.SPEED_LOADS_LB (the loads no gate reads only once the hull
+# has passed the gates). "gated": only rsi.gates.GATED_LOADS_LB (225 lb); the 230 and 265 lb
+# tables of every candidate are left None, named in panel_loads_skipped, and computed later for
+# the hulls that go to verification (verify-finalists, compare, promote). No gate, objective or
+# proposal step reads the 230 and 265 lb values, so the search is the same either way, with one
+# difference: a hull that the solver would refuse at 230 or 265 lb is invalid under "all" and is
+# found only at verification under "gated". The baseline and the seed hull always get every load.
+SEARCH_LOADS = ("all", "gated")
+_CANDIDATE_OTHER_LOADS = {"all": "if_gates_pass", "gated": "skip"}
 
 
 @dataclass(frozen=True)
@@ -726,6 +738,8 @@ class CampaignConfig:
     stop_patience_iters: int = 0
     stop_min_gain_kn: float = 0.0005
     gate_relaxation: GateRelaxation | None = None
+    # Loads whose panel-wave curve the search computes for each candidate (SEARCH_LOADS).
+    search_loads: str = "all"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -748,6 +762,7 @@ class CampaignConfig:
             "proposal_gate_repair": self.proposal_gate_repair,
             "stop_patience_iters": self.stop_patience_iters,
             "stop_min_gain_kn": self.stop_min_gain_kn,
+            "search_loads": self.search_loads,
             "gate_relaxation": (
                 self.gate_relaxation.to_dict() if self.gate_relaxation is not None else None
             ),
@@ -1698,6 +1713,9 @@ def run_campaign(
         raise ValueError(f"workers must be >= 1, got {config.workers}")
     if config.stop_patience_iters < 0:
         raise ValueError(f"stop_patience_iters must be >= 0, got {config.stop_patience_iters}")
+    if config.search_loads not in SEARCH_LOADS:
+        raise ValueError(f"search_loads must be one of {', '.join(SEARCH_LOADS)}, got {config.search_loads!r}")
+    cand_other_loads = _CANDIDATE_OTHER_LOADS[config.search_loads]
     gpu_devices: tuple[int, ...] | None = None
     if config.gpu_devices is not None:
         gpu_devices = tuple(dict.fromkeys(int(d) for d in config.gpu_devices))
@@ -1731,6 +1749,7 @@ def run_campaign(
         "stop_patience_iters": config.stop_patience_iters,
         "stop_min_gain_kn": config.stop_min_gain_kn,
         "gate_relaxation": relax_raw,
+        "search_loads": config.search_loads,
     }
     if relax_raw is not None:
         provenance["analysis_mode"] = "gate_probe"
@@ -1749,9 +1768,9 @@ def run_campaign(
                 },
             )
 
-    def _eval_one(hull: Hull, c_dir: Path, *, gated_loads_first: bool = False) -> CandidateMetrics:
-        # gated_loads_first: see rsi.evaluator.complete_deferred_panel_wave. Set for the search's
-        # candidates only; the baseline and the seed hull always get every load.
+    def _eval_one(hull: Hull, c_dir: Path, *, other_loads: str = "solve") -> CandidateMetrics:
+        # other_loads: see rsi.evaluator.complete_deferred_panel_wave. Set for the search's
+        # candidates only (cand_other_loads); the baseline and the seed hull always get every load.
         if relax_raw is not None:
             c_dir.mkdir(parents=True, exist_ok=True)
             write_json_atomic(
@@ -1772,7 +1791,7 @@ def run_campaign(
             config.pre_screen,
             gpu_device=(gpu_devices[0] if gpu_devices else None),
             relax_raw=relax_raw,
-            gated_loads_first=gated_loads_first,
+            other_loads=other_loads,
         )
 
     ledger_entries: list[dict[str, Any]] = []
@@ -1807,6 +1826,14 @@ def run_campaign(
             raise ResumeStateError(
                 f"Checkpoint gate_relaxation mismatch ({state.provenance.get('gate_relaxation')!r} != "
                 f"{provenance.get('gate_relaxation')!r}). Start a new campaign in a fresh work directory."
+            )
+        # A checkpoint written before the setting existed solved every load.
+        stored_search_loads = str(state.provenance.get("search_loads", "all"))
+        if stored_search_loads != config.search_loads:
+            raise ResumeStateError(
+                f"Checkpoint search_loads mismatch ({stored_search_loads!r} != {config.search_loads!r}): "
+                "the ledger's candidates would have their panel-wave curves at different loads. "
+                "Resume with the same --search-loads, or start a new campaign in a fresh work directory."
             )
         if evaluator_fn is None and not config.skip_resistance and baseline.panel_wave is not None:
             for key in (
@@ -2245,7 +2272,7 @@ def run_campaign(
                             config.skip_resistance,
                             config.pre_screen,
                             relax_raw,
-                            True,
+                            cand_other_loads,
                         )
                         for _, cand_id, _, cand_hull, _ in valid_batch
                     ]
@@ -2271,7 +2298,7 @@ def run_campaign(
                                             str(root),
                                             None,
                                             relax_raw,
-                                            True,
+                                            cand_other_loads,
                                         ),
                                     )
                                 )
@@ -2290,14 +2317,14 @@ def run_campaign(
                                     rf_map,
                                     baseline,
                                     gpu_device=single_gpu,
-                                    gated_loads_first=True,
+                                    other_loads=cand_other_loads,
                                     gate_relaxation=relax_obj,
                                 )
                             batch_metrics.append(m)
                 else:
                     for _, cand_id, _, cand_hull, _ in valid_batch:
                         c_dir = cand_root / cand_id
-                        batch_metrics.append(_eval_one(cand_hull, c_dir, gated_loads_first=True))
+                        batch_metrics.append(_eval_one(cand_hull, c_dir, other_loads=cand_other_loads))
 
             # Step 3: Gate, diagnose, and archive in deterministic order
             iter_feasible: list[dict[str, Any]] = []
@@ -2736,6 +2763,7 @@ def load_campaign_status(
 
 
 __all__ = [
+    "SEARCH_LOADS",
     "CampaignConfig",
     "CampaignResult",
     "CampaignState",

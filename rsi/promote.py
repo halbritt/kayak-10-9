@@ -941,9 +941,11 @@ def compare_candidate(
     cand_work = work / "compare" / d_hash.split(":")[-1][:16]
     cand_work.mkdir(parents=True, exist_ok=True)
 
+    # Metrics from a campaign that solved only the gated load (panel_loads_skipped) have no 230
+    # and 265 lb speeds: a comparison is made on the full evaluation, so they are not reused.
     eval_metrics = (
         metrics
-        if metrics is not None
+        if metrics is not None and not metrics.panel_loads_skipped
         else evaluate_tier0_tier1(
             candidate_hull,
             cand_work,

@@ -201,6 +201,38 @@ def test_stage2_runs_only_stage1_survivors_in_ranking_order(tmp_path: Path) -> N
     json.dumps(summary, allow_nan=False)
 
 
+def test_stage2_does_not_reuse_a_ledger_row_without_every_load(tmp_path: Path) -> None:
+    """A hull of a --search-loads gated campaign has no 230 and 265 lb panel-wave curve in its
+    ledger row. Stage 2 has its Tier 0/1 computed again (the gate function gets no metrics and a
+    work directory) and says so; a complete row is reused."""
+    stage1 = _stage1([("s1", True), ("s2", True)])
+    ledger = {
+        "s1": {"candidate_id": "s1", "metrics": {"valid": True, "kn_265": None, "panel_loads_skipped": [230, 265]}},
+        "s2": {"candidate_id": "s2", "metrics": {"valid": True, "kn_265": {"90": 5.0}}},
+    }
+    seen: dict[str, dict[str, Any]] = {}
+    seak_fn, _ = _stage2_stubs(set(), [])
+
+    def gate_fn(entry: dict[str, Any], baseline: Any, seak: Any) -> _Gate:
+        seen[entry["candidate_id"]] = entry
+        return _Gate(passed=True, violations=[])
+
+    notes: list[str] = []
+    stage2 = fin.run_stage2(stage1, ledger, tmp_path, object(), seakeeping_fn=seak_fn, gate_fn=gate_fn, log=notes.append)
+
+    assert seen["s1"]["metrics"] is None
+    assert seen["s1"]["tier01_work_dir"] == str(tmp_path / "tier01" / "s1")
+    assert seen["s1"]["hull_path"] == stage1["finalists"][0]["hull_path"]
+    assert seen["s2"] is ledger["s2"]
+    by_cid = {r["candidate_id"]: r for r in stage2["checked"]}
+    assert by_cid["s1"]["tier01_metrics_source"] == "computed (ledger row has no panel-wave curve at [230, 265] lb)"
+    assert by_cid["s2"]["tier01_metrics_source"] == "ledger"
+    said = [n for n in notes if "no panel-wave curve at [230, 265] lb" in n]
+    assert len(said) == 1 and "s1" in said[0] and "computed again with every load" in said[0]
+    assert fin.ledger_metrics_skipped_loads(ledger["s1"]) == [230, 265]
+    assert fin.ledger_metrics_skipped_loads(ledger["s2"]) == [] and fin.ledger_metrics_skipped_loads(None) == []
+
+
 def test_stage2_stops_after_the_requested_passes_and_says_what_was_not_run(tmp_path: Path) -> None:
     stage1 = _stage1([("s1", True), ("s2", True), ("s3", True), ("s4", True)])
     ledger = {cid: {"candidate_id": cid} for cid in ("s1", "s2", "s3", "s4")}
