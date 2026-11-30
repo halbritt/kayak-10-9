@@ -415,6 +415,20 @@ Kayak baseline, three speeds at one pose (one assembly, three solves), wall time
 - GPU memory: about 66 bytes per panel squared in double precision (measured: 408 MiB at 2480 panels), half that in single, plus roughly 0.3 GiB of CUDA context. The card had 0.93 GiB free during this work. A double-precision run at 60 stations needs about 2.1 GiB in all, at 70 stations about 3.4 GiB, and at 100 stations (about 14 000 panels) about 12.5 GiB. The control-surface estimate adds about 100 kB per panel. The full-size double-precision runs made later measured about 73 bytes per panel squared; see "Fine grids on the whole GPU".
 - The CuPy backend matched NumPy's double-precision wave resistance to 1e-9 relative in the Wigley tests. All four tests in `tests/test_panel_solver_gpu.py` passed in the original CuPy 14.2.0 environment with CUDA 12.8. The tests require the project's `gpu` extra and enough free GPU memory to initialize CUDA.
 
+### Campaign throughput on the 96 GB RTX PRO 6000
+
+The new solver evaluated **13,536 hulls/hour** on `hull-g4-48`, up **22.1%** from the previous solver on the same VM. The fused CUDA kernel computes panel-edge logarithms and solid angles. The CPU also reuses triangle geometry when finding the static draft and constructing the panel grid.
+
+| Solver | Window on 2026-11-30 (UTC) | Candidates evaluated | Candidates completing the GPU solve | Hulls/hour |
+|---|---|---:|---:|---:|
+| Historical campaign, `a3713ac` | 02:00–02:10 | 1,080 | 322 | 6,480 |
+| Previous solver, `2b41586` | 05:40–05:50 | 1,848 | 506 | 11,088 |
+| New solver, `76ea60f` | 07:20–07:30 | 2,256 | 648 | 13,536 |
+
+The before-and-after rates use the first full ten-minute UTC window with all ten searches on each solver. Each window counts early CPU gate rejections and completed GPU evaluations. The GPU evaluated three loads, three grids and eighteen speeds for each hull that reached it. Five searches used direct CUDA contexts and five used MPS throughout. The searches evaluated different proposals in each window.
+
+On the same seed hull, the new solver was faster in all six alternating pairs. Median panel time fell from 12.80 to 8.23 seconds. Across four hulls, all 648 grid-speed results and all 48 exact load-and-power speeds matched the previous build bit for bit. The run record includes per-search counts, solver and ledger hashes, mesh fingerprints, software versions and individual paired times. [Measurement data](data/rtx6000-throughput.json)
+
 ## Limitations and failed checks
 
 - **Fixed-pose Tier 1 wave term (29-hull sample, `data/v7-sample-29.json`).** On `v0.2.3` plus 28 diverse `v7`/v9-passing hulls evaluated across the 7-grid `40..70` family (`4.25..6.50 kn`, fixed level 225 lb pose), no single per-speed linear scaling maps Michell differences onto panel-solver differences (`centred R² = -0.601..-0.057` across `5.00..5.75 kn`, Pearson `r = +0.104..+0.540` in `5.00..5.50 kn`, residual RMSE `11.6–12.2 mN` above the sample `9.5–11.2 mN` std, with `6–9 / 28` sign reversals). At `5.50 kn`, the 3D Dawson panel delta tracks stern rocker (`rocker_stern_end_m r = -0.902`) and aft section (`sec_side_aft r = +0.902`) twice as strongly as Michell (`r = -0.417, +0.434`), while Michell responds to `target_beam_m` (`r = -0.506` vs panel `-0.016`), so individual `dp/dm` spans `+0.16..+0.31` on the `wl_a1` finalists, `+0.89..+2.89` on aft-rocker hulls, and `-0.69..-0.15` (sign-reversed) on `wl_a2`/`sec_side_aft` hulls. Consequently Tier 1 replaces Michell in the speed gates/objective with the 3-grid `(45, 50, 55)` level-pose panel mean (CuPy `float32`, `~0.45 s`/grid across 18 speeds alongside `llama-27b`, CPU fallback within `7e-5 N`), which preserves the 7-grid `40..70` candidate ranking (`Spearman +0.9956, +1.0000, +0.9940`, max diff `1.98, 1.31, 3.30 mN` at `5.0, 5.5, 5.75 kn`) while still reporting Michell beside it.

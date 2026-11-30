@@ -1,0 +1,294 @@
+{
+  "campaign": "k109_rsi_v14_cloud",
+  "hardware": "GCP hull-g4-48, 48 EPYC 9B45 threads, NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB)",
+  "solver_commit": "76ea60f4bd2ad1ae65f02f20869e4a365082bd05",
+  "solver_sha256": "d31382789a38ab9f52f722299ce4d03440833121dc9bc835aafc6a6806df2da5",
+  "previous_solver_commit": "2b41586253e658d2a2676165daa894aaeb6e9ea2",
+  "software": {
+    "python": "3.12.3",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "cupy": "14.2.0",
+    "nvidia_driver": "580.178.04",
+    "cusolver": "11.7.5.82"
+  },
+  "workload": {
+    "arms": 10,
+    "mps_arms": 5,
+    "loads_lb": [
+      225,
+      230,
+      265
+    ],
+    "grids_nx_ny_nz": [
+      [
+        45,
+        27,
+        8
+      ],
+      [
+        50,
+        30,
+        8
+      ],
+      [
+        55,
+        33,
+        8
+      ]
+    ],
+    "speeds_kn": [
+      3.5,
+      3.75,
+      4.0,
+      4.25,
+      4.5,
+      4.75,
+      5.0,
+      5.25,
+      5.5,
+      5.75,
+      6.0,
+      6.25,
+      6.5,
+      6.75,
+      7.0,
+      7.25,
+      7.5,
+      7.75
+    ],
+    "precision": "float32",
+    "linearisation": "Dawson"
+  },
+  "counting": "Evaluated proposals (iteration >= 1), including early CPU rejections. First fixed 10-minute UTC window with all ten searches on each solver. Five direct searches and five MPS searches share the same GPU.",
+  "windows": {
+    "historical": {
+      "start_inclusive": "2026-11-30T02:00:00+00:00",
+      "end_exclusive": "2026-11-30T02:10:00+00:00",
+      "evaluated": 1080,
+      "hulls_per_hour": 6480.0,
+      "evaluated_rows_sha256": "bef23970d9a6dd1270e71905c20301d3c250f5dcf201d2cfdd2d9357afdc2d12",
+      "panel_solved": 322,
+      "gates_version": "13",
+      "solver_sha256": "cfb1314d984bde63487202e5acfdee0c5bd4b3e2f69c405c649bf37eb53cdc47",
+      "by_search": {
+        "arm_all": 96,
+        "arm_all_r1": 48,
+        "arm_catch": 144,
+        "arm_catch_r1": 72,
+        "arm_entry": 96,
+        "arm_entry_r1": 72,
+        "arm_stab3": 144,
+        "arm_stab3_r1": 120,
+        "arm_strict": 168,
+        "arm_strict_r1": 120
+      },
+      "outcomes": {
+        "completed": 322,
+        "geometric_gates": 621,
+        "gz": 68,
+        "hydrostatics": 69
+      }
+    },
+    "previous": {
+      "start_inclusive": "2026-11-30T05:40:00+00:00",
+      "end_exclusive": "2026-11-30T05:50:00+00:00",
+      "evaluated": 1848,
+      "hulls_per_hour": 11088.0,
+      "evaluated_rows_sha256": "64994c8c4c90b16cd82c8827221a15ff47bd2bb2e17da1a60562ef1e45e9f1a9",
+      "panel_solved": 506,
+      "gates_version": "13",
+      "solver_sha256": "5c11c77046d3b5f0a50d08e65a3412e7c21a0aaf66ecedc8a7bf80c287cd2496",
+      "by_search": {
+        "arm_all": 168,
+        "arm_all_r1": 72,
+        "arm_catch": 360,
+        "arm_catch_r1": 72,
+        "arm_entry": 168,
+        "arm_entry_r1": 120,
+        "arm_stab3": 288,
+        "arm_stab3_r1": 120,
+        "arm_strict": 336,
+        "arm_strict_r1": 144
+      },
+      "outcomes": {
+        "completed": 506,
+        "geometric_gates": 1088,
+        "gz": 96,
+        "hydrostatics": 158
+      }
+    },
+    "candidate": {
+      "start_inclusive": "2026-11-30T07:20:00+00:00",
+      "end_exclusive": "2026-11-30T07:30:00+00:00",
+      "evaluated": 2256,
+      "hulls_per_hour": 13536.0,
+      "evaluated_rows_sha256": "714da4eca3d1eafa0d5988bbac77488b923bc1ca5219cdc8945906fee9e18a90",
+      "panel_solved": 648,
+      "gates_version": "13",
+      "solver_sha256": "d31382789a38ab9f52f722299ce4d03440833121dc9bc835aafc6a6806df2da5",
+      "by_search": {
+        "arm_all": 336,
+        "arm_all_r1": 144,
+        "arm_catch": 384,
+        "arm_catch_r1": 120,
+        "arm_entry": 336,
+        "arm_entry_r1": 168,
+        "arm_stab3": 264,
+        "arm_stab3_r1": 96,
+        "arm_strict": 288,
+        "arm_strict_r1": 120
+      },
+      "outcomes": {
+        "completed": 648,
+        "geometric_gates": 1276,
+        "gz": 111,
+        "hydrostatics": 221
+      }
+    }
+  },
+  "qualification": {
+    "baseline": {
+      "mesh_sha256": "6b18598b7b97842b25f8dbec729d01af6e8d72bce9210c4256436dd5d5a3fba6",
+      "physics_sha256": "ba97786cf56595298b9648c371fee362785eca67db079fcddeab73cdcb2f3a71",
+      "n_panel_results": 162,
+      "ref_panel_median_s": 10.246739966998575,
+      "candidate_panel_median_s": 4.984613382001044
+    },
+    "seed": {
+      "mesh_sha256": "611c2d9e04200fd9f58e887cf4e3becc829e4be95ac6af39eb0a01f3e443c6a9",
+      "physics_sha256": "573e1bee7741ec100e5c8d58ffc8d93035956ed1c40e51a8f1d3804876c67735",
+      "n_panel_results": 162,
+      "ref_panel_median_s": 13.162569873000393,
+      "candidate_panel_median_s": 10.780895724999937
+    },
+    "candB": {
+      "mesh_sha256": "146689a344c73854653907ca5f55ce07c0874bcfff65a0ac774e8d6d9bd7d3c6",
+      "physics_sha256": "20b9890e7b856504cbf3df699253fde4c802f9590ee7fd9998f989e591d2d6e7",
+      "n_panel_results": 162,
+      "ref_panel_median_s": 14.766618607000055,
+      "candidate_panel_median_s": 8.742260476999945
+    },
+    "candC": {
+      "mesh_sha256": "708a4515a78071accb2d62b91e250f508761d5eb3540b5b37743e8ed8a0131fb",
+      "physics_sha256": "9a606c659ce384999a40a776bb6661f4759e9c7529b15a7abbcd5263f39f0c7c",
+      "n_panel_results": 162,
+      "ref_panel_median_s": 10.332719351999913,
+      "candidate_panel_median_s": 7.212043473000449
+    }
+  },
+  "paired_seed_seconds": [
+    {
+      "order": [
+        "base",
+        "candidate"
+      ],
+      "base": {
+        "wall_s": 13.444133365001107,
+        "end_utc": "2026-11-30T04:33:30.522881+00:00"
+      },
+      "candidate": {
+        "wall_s": 9.383957887999713,
+        "end_utc": "2026-11-30T04:33:39.907117+00:00"
+      },
+      "candidate_minus_base_s": -4.060175477001394
+    },
+    {
+      "order": [
+        "candidate",
+        "base"
+      ],
+      "candidate": {
+        "wall_s": 7.0819672609995905,
+        "end_utc": "2026-11-30T04:33:46.989604+00:00"
+      },
+      "base": {
+        "wall_s": 11.828481606000423,
+        "end_utc": "2026-11-30T04:33:58.818398+00:00"
+      },
+      "candidate_minus_base_s": -4.746514345000833
+    },
+    {
+      "order": [
+        "base",
+        "candidate"
+      ],
+      "base": {
+        "wall_s": 14.909769973999573,
+        "end_utc": "2026-11-30T04:34:13.728751+00:00"
+      },
+      "candidate": {
+        "wall_s": 11.843948035000722,
+        "end_utc": "2026-11-30T04:34:25.572927+00:00"
+      },
+      "candidate_minus_base_s": -3.0658219389988517
+    },
+    {
+      "order": [
+        "candidate",
+        "base"
+      ],
+      "candidate": {
+        "wall_s": 10.575898604000031,
+        "end_utc": "2026-11-30T04:34:36.149266+00:00"
+      },
+      "base": {
+        "wall_s": 12.153807946000597,
+        "end_utc": "2026-11-30T04:34:48.303282+00:00"
+      },
+      "candidate_minus_base_s": -1.5779093420005665
+    },
+    {
+      "order": [
+        "base",
+        "candidate"
+      ],
+      "base": {
+        "wall_s": 9.722830406999492,
+        "end_utc": "2026-11-30T04:34:58.026699+00:00"
+      },
+      "candidate": {
+        "wall_s": 5.740514544000689,
+        "end_utc": "2026-11-30T04:35:03.767571+00:00"
+      },
+      "candidate_minus_base_s": -3.982315862998803
+    },
+    {
+      "order": [
+        "candidate",
+        "base"
+      ],
+      "candidate": {
+        "wall_s": 5.8200859790013055,
+        "end_utc": "2026-11-30T04:35:09.588516+00:00"
+      },
+      "base": {
+        "wall_s": 14.007971929999258,
+        "end_utc": "2026-11-30T04:35:23.596849+00:00"
+      },
+      "candidate_minus_base_s": -8.187885950997952
+    }
+  ],
+  "paired_seed_summary": {
+    "pairs": 6,
+    "candidate_faster_pairs": 6,
+    "base_median_s": 12.798970655500852,
+    "candidate_median_s": 8.232962574499652,
+    "median_pair_speedup": 1.5514486816669253,
+    "median_pair_seconds_saved": 4.0212456700000985,
+    "total_base_over_total_candidate": 1.5078784012266961,
+    "pair_seconds_saved": [
+      4.0602,
+      4.7465,
+      3.0658,
+      1.5779,
+      3.9823,
+      8.1879
+    ]
+  },
+  "full_gpu_pytest": {
+    "passed": 247,
+    "subtests_passed": 78,
+    "seconds": 1130.11
+  }
+}
