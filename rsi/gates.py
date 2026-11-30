@@ -64,7 +64,18 @@ from rsi.fidelity import CfdMetrics, SeakeepingMetrics
 #      cfd_pitch_delta_drift_<speed>_Nm, cfd_drag_delta_block_jump_<speed>_N,
 #      cfd_branch_change_<speed>, cfd_attempts_<speed>). The 0.25 N and 0.15 N limits and the
 #      judgement of an unflagged speed are unchanged.
-GATES_VERSION = "14"
+#  15: a paired CFD result passes only if the solver binary that built the reference is the one
+#      that ran the candidate: both interFoam sha256 digests recorded in the result
+#      (mesh_info["solver_identity"], written by rsi.paired_cfd) and equal. Otherwise it fails as
+#      cfd_reference_solver, unless the result carries the recorded override
+#      (--allow-foreign-cfd-reference). A result stored before the digests were recorded has an
+#      unknown identity and fails the same way. Before, the reference was identified by its
+#      OpenFOAM install path only: on 2026-11-29 a reference built on a rented node (interFoam
+#      sha256 b1c3459610eab2ff) was accepted on proximal (9be7b1cf5d0da58a), same path, package
+#      version and "Build:" string, and a candidate was paired with a baseline continuation
+#      computed by the other binary. The digests are reported (cfd_reference_interfoam_sha256,
+#      cfd_candidate_interfoam_sha256, cfd_foreign_reference_allowed). No limit changes.
+GATES_VERSION = "15"
 
 # Class limits (owner, 2026-11-27): "it's just an 18ft cap. USCA is 18ft and 8.5% beam at 4 in.
 # I can't think of any reason to go stricter". USCA 2026 Sea Kayak: "Maximum overall length of 18'
@@ -308,13 +319,14 @@ class GateReport:
     margins: dict[str, float]
     objectives: dict[str, float]
     # Values shown beside the gates that do not decide pass or fail. None means not measured.
-    reported: dict[str, float | None] = field(default_factory=dict)
+    # Numbers, except the solver digests of a paired CFD result, which are text.
+    reported: dict[str, float | str | None] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "passed": self.passed,
             "reported": {
-                k: (float(v) if v is not None and math.isfinite(float(v)) else None)
+                k: (v if isinstance(v, str) else float(v) if v is not None and math.isfinite(float(v)) else None)
                 for k, v in self.reported.items()
             },
             "violations": [v.to_dict() for v in self.violations],
@@ -329,6 +341,24 @@ class GateReport:
         }
 
 
+def _cfd_solver_digests(cfd: CfdMetrics) -> tuple[str | None, str | None, bool]:
+    """(reference interFoam sha256, candidate-run interFoam sha256, override recorded) of a paired
+    CFD result, from ``mesh_info["solver_identity"]`` (rsi.paired_cfd). None: not recorded."""
+    info = cfd.mesh_info if isinstance(cfd.mesh_info, Mapping) else {}
+    block = info.get("solver_identity")
+    block = block if isinstance(block, Mapping) else {}
+
+    def _digest(name: str) -> str | None:
+        val = block.get(name)
+        return val if isinstance(val, str) and val else None
+
+    return (
+        _digest("reference_interfoam_sha256"),
+        _digest("candidate_interfoam_sha256"),
+        block.get("foreign_reference_allowed") is True,
+    )
+
+
 def evaluate_gates(
     metrics: CandidateMetrics,
     baseline: BaselineReference,
@@ -341,7 +371,7 @@ def evaluate_gates(
     """Evaluate hard non-regression constraints and compute multi-objective scores."""
     violations: list[GateViolation] = []
     margins: dict[str, float] = {}
-    reported: dict[str, float | None] = {}
+    reported: dict[str, float | str | None] = {}
 
     def _relax_delta(gate_name: str) -> float:
         return gate_relaxation.delta_for(gate_name) if gate_relaxation is not None else 0.0
@@ -1152,6 +1182,11 @@ def evaluate_gates(
     # 8. Optional Tier 2 OpenFOAM CFD non-regression
     if cfd is not None:
         if not cfd.valid:
+            if cfd.mode == CFD_PAIRED_MODE and isinstance(cfd.mesh_info, Mapping) and "solver_identity" in cfd.mesh_info:
+                # A pair refused for its reference's solver binary: the digests are shown.
+                ref_sha, cand_sha, _ = _cfd_solver_digests(cfd)
+                reported["cfd_reference_interfoam_sha256"] = ref_sha
+                reported["cfd_candidate_interfoam_sha256"] = cand_sha
             _require(
                 "cfd_valid",
                 False,
@@ -1185,6 +1220,33 @@ def evaluate_gates(
                 "6.2kn": baseline.openfoam.speed_6_2kn,
             }
             paired = cfd.mode == CFD_PAIRED_MODE
+            if paired:
+                # Gates version 15: the reference and the candidate's continuation must come from
+                # one solver binary. A result without the record is "unknown" and fails too.
+                ref_sha, cand_sha, allowed = _cfd_solver_digests(cfd)
+                reported["cfd_reference_interfoam_sha256"] = ref_sha
+                reported["cfd_candidate_interfoam_sha256"] = cand_sha
+                same_binary = ref_sha is not None and ref_sha == cand_sha
+                reported["cfd_foreign_reference_allowed"] = 1.0 if allowed and not same_binary else 0.0
+                if not same_binary and not allowed:
+                    unknown = ref_sha is None or cand_sha is None
+                    _require(
+                        "cfd_reference_solver",
+                        False,
+                        -1.0,
+                        (
+                            "The paired OpenFOAM reference's solver identity is unknown"
+                            if unknown
+                            else "The paired OpenFOAM reference was built by a different solver binary"
+                        )
+                        + f": reference interFoam sha256 {ref_sha or 'not recorded'}, candidate run "
+                        f"{cand_sha or 'not recorded'}. The drag difference is between two binaries' "
+                        "continuations unless shown otherwise: run the pair on the host that built the "
+                        "reference (python -m rsi stamp-cfd-reference records its binary there), or "
+                        "accept it with --allow-foreign-cfd-reference (recorded)",
+                        "unknown" if unknown else "mismatch",
+                        "same solver binary",
+                    )
             baseline_drifts = (
                 cfd.mesh_info.get("baseline_drift_N") if isinstance(cfd.mesh_info, Mapping) else None
             )

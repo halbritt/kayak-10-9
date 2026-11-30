@@ -330,6 +330,32 @@ def test_settings_reject_values_that_cannot_work() -> None:
         expected_result_mode("warm", dry_run=False)
 
 
+# One solver binary for the reference and for the candidate's run (gates version 15).
+_SHA_A = "a" * 64
+_SHA_B = "b" * 64
+_SAME_SOLVER = {"reference_interfoam_sha256": _SHA_A, "candidate_interfoam_sha256": _SHA_A, "status": "match"}
+_SOLVER_REPORTED = {
+    "cfd_reference_interfoam_sha256": _SHA_A,
+    "cfd_candidate_interfoam_sha256": _SHA_A,
+    "cfd_foreign_reference_allowed": 0.0,
+}
+
+
+def _identity(sha: str, **extra) -> dict:
+    """A solver identity as rsi.paired_cfd.solver_identity returns it. Build, package and path are
+    those both hosts shared on 2026-11-29: only the digest tells the binaries apart."""
+    return {
+        "binary": "interFoam",
+        "interfoam_sha256": sha,
+        "interfoam_path": "/usr/lib/openfoam/openfoam2606/platforms/linux64GccDPInt32Opt/bin/interFoam",
+        "build": "_481094f-20260618",
+        "package": "openfoam2606 2606.0~rc2-1",
+        "platform": "Linux-test",
+        "hostname": "host-" + sha[:1],
+        **extra,
+    }
+
+
 def _paired_metrics(delta_55: float, delta_62: float, drift_55: float = 0.0, drift_62: float = 0.0) -> CfdMetrics:
     def sp(v: float, delta: float, drift: float) -> dict[str, float]:
         return {"speed_kn": v, "drag_delta_N": delta, "drag_delta_drift_N": drift, "drag_total_N": 18.0 + delta}
@@ -342,7 +368,7 @@ def _paired_metrics(delta_55: float, delta_62: float, drift_55: float = 0.0, dri
         bashrc="/usr/lib/openfoam/openfoam2606/etc/bashrc",
         bashrc_exists=True,
         staging_dir="",
-        mesh_info={"baseline_drift_N": {"5.5kn": 0.0, "6.2kn": 0.0}},
+        mesh_info={"baseline_drift_N": {"5.5kn": 0.0, "6.2kn": 0.0}, "solver_identity": dict(_SAME_SOLVER)},
         speeds={"5.5kn": sp(5.5, delta_55, drift_55), "6.2kn": sp(6.2, delta_62, drift_62)},
         mode=PAIRED_MODE,
     )
@@ -370,7 +396,7 @@ def test_paired_result_is_judged_on_its_difference_not_on_absolute_drag(baseline
         for gate in ("drag_delta", "settled")
         for speed in (5.5, 6.2)
     }
-    assert report.reported == {"cfd_baseline_drift_5.5kn_N": 0.0, "cfd_baseline_drift_6.2kn_N": 0.0}
+    assert report.reported == {"cfd_baseline_drift_5.5kn_N": 0.0, "cfd_baseline_drift_6.2kn_N": 0.0, **_SOLVER_REPORTED}
     assert gates["cfd_drag_delta_5.5kn"] == pytest.approx(CFD_PAIRED_DRAG_TOL_N + 0.10)
     assert gates["cfd_drag_delta_6.2kn"] == pytest.approx(CFD_PAIRED_DRAG_TOL_N - 0.02)
     assert not [v for v in report.violations if v.gate.startswith("cfd_")]
@@ -394,7 +420,10 @@ def test_baseline_drift_is_reported_and_does_not_fail_the_result(baseline_and_me
     ref, metrics = baseline_and_metrics
     cfd = replace(
         _paired_metrics(-0.30, -0.30),
-        mesh_info={"baseline_drift_N": {"5.5kn": CFD_PAIRED_DRIFT_TOL_N, "6.2kn": -0.87}},
+        mesh_info={
+            "baseline_drift_N": {"5.5kn": CFD_PAIRED_DRIFT_TOL_N, "6.2kn": -0.87},
+            "solver_identity": dict(_SAME_SOLVER),
+        },
     )
     report = evaluate_gates(metrics, ref, cfd=cfd)
     assert not [v for v in report.violations if v.gate.startswith("cfd_")]
@@ -402,6 +431,7 @@ def test_baseline_drift_is_reported_and_does_not_fail_the_result(baseline_and_me
     assert report.reported == {
         "cfd_baseline_drift_5.5kn_N": CFD_PAIRED_DRIFT_TOL_N,
         "cfd_baseline_drift_6.2kn_N": -0.87,
+        **_SOLVER_REPORTED,
     }
     assert report.to_dict()["reported"]["cfd_baseline_drift_6.2kn_N"] == -0.87
     diagnosis = diagnose_candidate(metrics, report, cfd=cfd)
@@ -419,10 +449,20 @@ def test_baseline_drift_is_reported_and_does_not_fail_the_result(baseline_and_me
 )
 def test_paired_result_without_finite_reference_drift_reports_it_as_unmeasured(baseline_and_metrics, info) -> None:
     ref, metrics = baseline_and_metrics
+    info = None if info is None else {**info, "solver_identity": dict(_SAME_SOLVER)}
     report = evaluate_gates(metrics, ref, cfd=replace(_paired_metrics(0.0, 0.0), mesh_info=info))
-    assert not [v for v in report.violations if v.gate.startswith("cfd_")]
-    assert report.reported == {"cfd_baseline_drift_5.5kn_N": None, "cfd_baseline_drift_6.2kn_N": None}
-    assert report.to_dict()["reported"] == {"cfd_baseline_drift_5.5kn_N": None, "cfd_baseline_drift_6.2kn_N": None}
+    # Without mesh_info the solver identity is gone too: that is the unknown identity (version 15).
+    assert [v.gate for v in report.violations if v.gate.startswith("cfd_")] == (
+        ["cfd_reference_solver"] if info is None else []
+    )
+    solver = (
+        {"cfd_reference_interfoam_sha256": None, "cfd_candidate_interfoam_sha256": None, "cfd_foreign_reference_allowed": 0.0}
+        if info is None
+        else _SOLVER_REPORTED
+    )
+    expected = {"cfd_baseline_drift_5.5kn_N": None, "cfd_baseline_drift_6.2kn_N": None, **solver}
+    assert report.reported == expected
+    assert report.to_dict()["reported"] == expected
 
 
 def test_paired_result_with_a_missing_difference_fails_that_speed(baseline_and_metrics: tuple) -> None:
@@ -500,6 +540,16 @@ def _stand_in_openfoam(monkeypatch: pytest.MonkeyPatch, calls: dict[str, list]) 
     monkeypatch.setattr(run_openfoam_cfd, "build_mesh", fake_build_mesh)
     monkeypatch.setattr(run_openfoam_cfd, "run_interfoam_case", fake_cold_run)
     monkeypatch.setattr(paired, "run_pair_case", fake_pair_run)
+    # The solver binary of "this host": calls["host"] is its interFoam sha256 (a test changes it to
+    # move to another host); None is a host whose solver cannot be identified.
+    calls.setdefault("host", _SHA_A)
+
+    def fake_identity(bashrc):
+        if calls["host"] is None:
+            raise RuntimeError("interFoam not found in the OpenFOAM environment")
+        return _identity(calls["host"], bashrc=str(bashrc))
+
+    monkeypatch.setattr(paired, "solver_identity", fake_identity)
 
 
 def test_candidate_is_compared_with_the_baseline_on_the_baselines_own_mesh(
@@ -781,6 +831,7 @@ def test_a_run_that_left_the_baselines_flow_state_is_no_measurement_and_never_pa
         "cfd_drag_delta_block_jump_6.2kn_N": 0.1,
         "cfd_branch_change_6.2kn": 0.0,
         "cfd_attempts_6.2kn": 1.0,
+        **_SOLVER_REPORTED,
     }
     json.dumps(report.to_dict(), allow_nan=False)
     # a flagged run that is also "still moving" is named once, as what it is
@@ -954,3 +1005,335 @@ def test_a_flagged_speed_is_run_again_and_accepted_only_if_a_repeat_stays_and_se
         evaluate_tier2_cfd_paired(ref.hull, tmp_path / "work" / "x", ref, settings=settings, rerun_flagged=5)
     with pytest.raises(ValueError, match="rerun_flagged"):
         evaluate_tier2_cfd_paired(ref.hull, tmp_path / "work" / "x", ref, settings=settings, rerun_flagged=-1)
+
+
+# --- solver identity: which binary built the reference, which ran the candidate ---
+
+
+def _identity_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict, object, PairedCfdSettings, Path]:
+    bashrc = tmp_path / "bashrc"
+    bashrc.write_text("# stand-in\n")
+    monkeypatch.setenv("OPENFOAM_BASHRC", str(bashrc))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.delenv("KAYAK_RSI_NO_TIER2_CACHE", raising=False)
+    monkeypatch.delenv("KAYAK_RSI_CFD_REFERENCE_ROOT", raising=False)
+    calls: dict = {"mesh": [], "cold": [], "pair": []}
+    _stand_in_openfoam(monkeypatch, calls)
+    settings = PairedCfdSettings(ref_steps=20, settle_steps=14, pair_steps=12, tail_steps=6)
+    return calls, load_baseline_reference(), settings, bashrc
+
+
+def _variant(ref, drop_m: float):
+    from rsi.genome import DesignSpace, hull_to_vector, vector_to_hull
+
+    space = DesignSpace.default()
+    vec = list(hull_to_vector(ref.hull, space))
+    vec[[spec.name for spec in space.params].index("rocker_bow_end_m")] -= drop_m
+    return vector_to_hull(vec, ref.hull, space)
+
+
+def _forget_identity(ref_root: Path) -> None:
+    """Turn a reference into one built before identities were recorded."""
+    for path in [ref_root / "meta.json", *ref_root.rglob("stage.json")]:
+        data = json.loads(path.read_text())
+        data.pop("solver_identity", None)
+        path.write_text(json.dumps(data))
+
+
+def _cfd_violations(ref, metrics, cfd) -> list[str]:
+    return [v.gate for v in evaluate_gates(metrics, ref, cfd=cfd).violations if v.gate.startswith("cfd_")]
+
+
+def test_solver_identity_is_the_digest_of_the_binary_the_environment_resolves(tmp_path: Path) -> None:
+    import hashlib
+
+    from rsi.paired_cfd import solver_identity
+
+    bin_dir = tmp_path / "platforms" / "bin"
+    bin_dir.mkdir(parents=True)
+    solver = bin_dir / "interFoam"
+    solver.write_text("#!/bin/sh\necho 'Using: OpenFOAM-test'\necho 'Build: _fake-20260101'\n")
+    solver.chmod(0o755)
+    bashrc = tmp_path / "bashrc"
+    bashrc.write_text(f'export PATH="{bin_dir}:$PATH"\n')
+    ident = solver_identity(bashrc)
+    assert ident["interfoam_sha256"] == hashlib.sha256(solver.read_bytes()).hexdigest()
+    assert ident["interfoam_path"] == str(solver) and ident["build"] == "_fake-20260101"
+    assert ident["binary"] == "interFoam" and ident["platform"] and ident["bashrc"] == str(bashrc)
+    assert ident["package"] is None, "no package owns a file in a temporary directory"
+
+    # An environment without the solver has no identity. PATH is emptied so that a solver
+    # installed on the test host is not found instead.
+    empty = tmp_path / "empty_bashrc"
+    empty.write_text("export PATH=/nonexistent\n")
+    with pytest.raises(RuntimeError, match="interFoam not found"):
+        solver_identity(empty)
+
+
+def test_a_reference_records_the_solver_that_built_it_and_the_same_binary_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rsi.paired_cfd import evaluate_tier2_cfd_paired, read_reference_identity
+
+    calls, ref, settings, bashrc = _identity_setup(tmp_path, monkeypatch)
+    out = evaluate_tier2_cfd_paired(_variant(ref, 0.004), tmp_path / "work" / "a", ref, settings=settings)
+    assert out.valid, out.error
+    ref_root = Path(out.mesh_info["reference_dir"])
+    # The key is what it was: the identity is beside it, not in it, so older references stay found.
+    key, key_obj = reference_key(ref.design_hash, settings, bashrc)
+    assert ref_root.name == key and not [k for k in key_obj if "identity" in k or "sha256" in k]
+    meta = json.loads((ref_root / "meta.json").read_text())
+    assert meta["key"] == key_obj
+    assert meta["solver_identity"]["interfoam_sha256"] == _SHA_A and meta["solver_identity"]["source"] == "build"
+    for field in ("build", "package", "platform", "hostname"):
+        assert meta["solver_identity"][field] == _identity(_SHA_A)[field]
+    stages = sorted(ref_root.rglob("stage.json"))
+    assert len(stages) == 5, "cold, and settle and pair_base per speed"
+    assert all(json.loads(f.read_text())["solver_identity"]["interfoam_sha256"] == _SHA_A for f in stages)
+    assert read_reference_identity(ref_root)["interfoam_sha256"] == _SHA_A
+
+    block = out.mesh_info["solver_identity"]
+    assert block["status"] == "match" and block["foreign_reference_allowed"] is False
+    assert block["reference_interfoam_sha256"] == block["candidate_interfoam_sha256"] == _SHA_A
+    assert json.loads(Path(out.output_json_path).read_text())["mesh_info"]["solver_identity"]["status"] == "match"
+    metrics = evaluate_tier0_tier1(ref.hull, tmp_path / "t1", ref, skip_resistance=True)
+    report = evaluate_gates(metrics, ref, cfd=out)
+    assert "cfd_reference_solver" not in [v.gate for v in report.violations]
+    assert report.reported["cfd_reference_interfoam_sha256"] == _SHA_A
+    assert report.reported["cfd_candidate_interfoam_sha256"] == _SHA_A
+    assert report.to_dict()["reported"]["cfd_reference_interfoam_sha256"] == _SHA_A, "digests are text, kept as text"
+
+    # Using the reference again does not change what it records.
+    again = evaluate_tier2_cfd_paired(ref.hull, tmp_path / "work" / "b", ref, settings=settings)
+    assert again.valid and again.mesh_info["solver_identity"]["status"] == "match"
+    assert json.loads((ref_root / "meta.json").read_text())["solver_identity"] == meta["solver_identity"]
+
+
+def test_a_reference_built_by_another_solver_binary_is_refused_unless_explicitly_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rsi.paired_cfd import evaluate_tier2_cfd_paired
+
+    calls, ref, settings, _ = _identity_setup(tmp_path, monkeypatch)
+    first = _variant(ref, 0.004)
+    built = evaluate_tier2_cfd_paired(first, tmp_path / "work" / "a", ref, settings=settings)
+    assert built.valid, built.error
+    ref_root = Path(built.mesh_info["reference_dir"])
+    metrics = evaluate_tier0_tier1(ref.hull, tmp_path / "t1", ref, skip_resistance=True)
+    runs = len(calls["pair"])
+
+    # The reference is copied to a host with the same install path, package and Build string but
+    # another interFoam binary.
+    calls["host"] = _SHA_B
+    other = _variant(ref, 0.003)
+    refused = evaluate_tier2_cfd_paired(other, tmp_path / "work" / "b", ref, settings=settings)
+    assert refused.valid is False and refused.mode == PAIRED_MODE
+    assert "different solver binary" in refused.error and _SHA_A in refused.error and _SHA_B in refused.error
+    assert "--allow-foreign-cfd-reference" in refused.error
+    assert len(calls["pair"]) == runs, "nothing is run on a foreign reference"
+    block = refused.mesh_info["solver_identity"]
+    assert (block["status"], block["reference_interfoam_sha256"], block["candidate_interfoam_sha256"]) == (
+        "mismatch", _SHA_A, _SHA_B,
+    )
+    report = evaluate_gates(metrics, ref, cfd=refused)
+    assert [v.gate for v in report.violations if v.gate.startswith("cfd_")] == ["cfd_valid"]
+    assert _SHA_A in report.violations[-1].message and _SHA_B in report.violations[-1].message
+    assert report.reported["cfd_reference_interfoam_sha256"] == _SHA_A
+    assert report.reported["cfd_candidate_interfoam_sha256"] == _SHA_B
+    assert json.loads((ref_root / "meta.json").read_text())["solver_identity"]["interfoam_sha256"] == _SHA_A
+
+    # A pair that was computed by one binary stays valid wherever it is read.
+    kept = evaluate_tier2_cfd_paired(first, tmp_path / "work" / "c", ref, settings=settings)
+    assert kept.valid and kept.mesh_info["solver_identity"]["status"] == "match" and len(calls["pair"]) == runs
+
+    # The explicit override runs the candidate and records that it was used.
+    allowed = evaluate_tier2_cfd_paired(other, tmp_path / "work" / "d", ref, settings=settings, allow_foreign_reference=True)
+    assert allowed.valid, allowed.error
+    assert len(calls["pair"]) == runs + 2
+    block = allowed.mesh_info["solver_identity"]
+    assert block["status"] == "mismatch" and block["foreign_reference_allowed"] is True
+    assert (block["reference_interfoam_sha256"], block["candidate_interfoam_sha256"]) == (_SHA_A, _SHA_B)
+    report = evaluate_gates(metrics, ref, cfd=allowed)
+    assert "cfd_reference_solver" not in [v.gate for v in report.violations]
+    assert report.reported["cfd_foreign_reference_allowed"] == 1.0
+    assert report.reported["cfd_candidate_interfoam_sha256"] == _SHA_B
+
+    # The override is not inherited: the stored mixed pair is refused again without it, and not rerun.
+    later = evaluate_tier2_cfd_paired(other, tmp_path / "work" / "e", ref, settings=settings)
+    assert later.valid is False and "different solver binary" in later.error and len(calls["pair"]) == runs + 2
+    reused = evaluate_tier2_cfd_paired(other, tmp_path / "work" / "f", ref, settings=settings, allow_foreign_reference=True)
+    assert reused.valid and reused.mesh_info["solver_identity"]["foreign_reference_allowed"] is True
+    assert len(calls["pair"]) == runs + 2
+
+
+def test_a_reference_of_unknown_solver_identity_is_refused_until_stamped_or_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rsi.paired_cfd import evaluate_tier2_cfd_paired, read_reference_identity, stamp_reference_identity
+
+    calls, ref, settings, bashrc = _identity_setup(tmp_path, monkeypatch)
+    first = _variant(ref, 0.004)
+    built = evaluate_tier2_cfd_paired(first, tmp_path / "work" / "a", ref, settings=settings)
+    assert built.valid, built.error
+    ref_root = Path(built.mesh_info["reference_dir"])
+    metrics = evaluate_tier0_tier1(ref.hull, tmp_path / "t1", ref, skip_resistance=True)
+    _forget_identity(ref_root)  # a reference built before identities were recorded
+    assert read_reference_identity(ref_root) is None
+    runs = len(calls["pair"])
+
+    other = _variant(ref, 0.003)
+    refused = evaluate_tier2_cfd_paired(other, tmp_path / "work" / "b", ref, settings=settings)
+    assert refused.valid is False and "UNKNOWN" in refused.error and "stamp-cfd-reference" in refused.error
+    assert "--allow-foreign-cfd-reference" in refused.error and _SHA_A in refused.error, "this host's digest is named"
+    assert refused.mesh_info["solver_identity"]["status"] == "unknown"
+    assert refused.mesh_info["solver_identity"]["reference_interfoam_sha256"] is None
+    assert len(calls["pair"]) == runs
+    assert _cfd_violations(ref, metrics, refused) == ["cfd_valid"]
+
+    allowed = evaluate_tier2_cfd_paired(other, tmp_path / "work" / "c", ref, settings=settings, allow_foreign_reference=True)
+    assert allowed.valid, allowed.error
+    block = allowed.mesh_info["solver_identity"]
+    assert block["status"] == "unknown" and block["foreign_reference_allowed"] is True
+    assert block["reference_interfoam_sha256"] is None and block["candidate_interfoam_sha256"] == _SHA_A
+    assert "cfd_reference_solver" not in _cfd_violations(ref, metrics, allowed)
+    # Using it does not make this host the reference's builder.
+    assert read_reference_identity(ref_root) is None
+    assert sorted(ref_root.rglob("stage.json")) and calls["cold"] == [5.5, 6.2], "no stage was run again"
+    runs = len(calls["pair"])
+
+    # Stamped on the host that built it, the reference is known, under the same key.
+    key = ref_root.name
+    stamp = stamp_reference_identity(ref_root)
+    assert stamp["changed"] is True and stamp["previous"] is None
+    assert stamp["solver_identity"]["interfoam_sha256"] == _SHA_A and stamp["solver_identity"]["source"] == "stamp"
+    meta = json.loads((ref_root / "meta.json").read_text())
+    assert meta["solver_identity"]["stamped_utc"] and meta["key"] == reference_key(ref.design_hash, settings, bashrc)[1]
+    assert ref_root.name == key and stamp_reference_identity(ref_root)["changed"] is False
+    third = evaluate_tier2_cfd_paired(_variant(ref, 0.002), tmp_path / "work" / "d", ref, settings=settings)
+    assert third.valid and third.mesh_info["solver_identity"]["status"] == "match"
+    assert read_reference_identity(ref_root)["source"] == "stamp", "using the reference keeps the stamp"
+    assert len(calls["pair"]) == runs + 2
+
+    # The pair stored while the identity was unknown now shows one binary on both sides.
+    known = evaluate_tier2_cfd_paired(other, tmp_path / "work" / "e", ref, settings=settings)
+    assert known.valid and known.mesh_info["solver_identity"]["status"] == "match"
+    assert known.mesh_info["solver_identity"]["foreign_reference_allowed"] is False and len(calls["pair"]) == runs + 2
+
+    # A pair stored before identities were recorded does not say which binary ran the candidate.
+    # On the host that built the reference it is run again; anywhere else it is refused.
+    cache_file = next((tmp_path / "cache").rglob("cfdpair_*/openfoam_cfd_metrics.json"))
+    for path in (tmp_path / "cache").rglob("cfdpair_*/openfoam_cfd_metrics.json"):
+        stored = json.loads(path.read_text())
+        stored["mesh_info"].pop("solver_identity")
+        path.write_text(json.dumps(stored))
+    rerun = evaluate_tier2_cfd_paired(first, tmp_path / "work" / "f", ref, settings=settings)
+    assert rerun.valid and rerun.mesh_info["solver_identity"]["status"] == "match" and len(calls["pair"]) == runs + 4
+    assert cache_file.is_file()
+    calls["host"] = _SHA_B
+    elsewhere = evaluate_tier2_cfd_paired(other, tmp_path / "work" / "g", ref, settings=settings)
+    assert elsewhere.valid is False and "UNKNOWN" in elsewhere.error and len(calls["pair"]) == runs + 4
+    # The other host cannot stamp over the recorded binary by accident.
+    with pytest.raises(ValueError, match="already records"):
+        stamp_reference_identity(ref_root)
+    assert stamp_reference_identity(ref_root, force=True)["solver_identity"]["interfoam_sha256"] == _SHA_B
+    with pytest.raises(ValueError, match="not a finished paired-CFD reference"):
+        stamp_reference_identity(tmp_path / "nothing_here")
+
+
+def test_a_reference_finished_by_another_binary_has_no_identity() -> None:
+    from rsi.paired_cfd import _reference_identity_from_stages
+
+    a, b = _identity(_SHA_A), _identity(_SHA_B)
+    stamp = {**a, "source": "stamp"}
+    same, note = _reference_identity_from_stages([a, a, a], None)
+    assert same["interfoam_sha256"] == _SHA_A and same["source"] == "build" and note is None
+    assert _reference_identity_from_stages([None, None], None) == (None, None)
+    assert _reference_identity_from_stages([None, None], stamp) == (stamp, None)
+    mixed, note = _reference_identity_from_stages([a, b, a], stamp)
+    assert mixed is None and _SHA_A in note and _SHA_B in note
+    # A reference built before the record and finished later: known only if the stamp agrees.
+    assert _reference_identity_from_stages([None, a], stamp) == (stamp, None)
+    partial, note = _reference_identity_from_stages([None, b], stamp)
+    assert partial is None and "do not record" in note
+    assert _reference_identity_from_stages([None, a], None)[0] is None
+
+
+def test_stamp_cfd_reference_command_records_this_hosts_solver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from typer.testing import CliRunner
+
+    from rsi.cli import app
+    from rsi.paired_cfd import ensure_cfd_reference, read_reference_identity
+
+    calls, ref, settings, bashrc = _identity_setup(tmp_path, monkeypatch)
+    root = tmp_path / "cache" / "kayak-10-9" / "cfd-reference"
+    reference = ensure_cfd_reference(ref.hull, settings, bashrc, root)
+    assert reference.solver_identity["interfoam_sha256"] == _SHA_A
+    _forget_identity(reference.root)
+    runner = CliRunner()
+    done = runner.invoke(app, ["stamp-cfd-reference", "--reference-dir", str(reference.root), "--json"])
+    assert done.exit_code == 0, done.output
+    payload = json.loads(done.stdout)
+    assert payload["command"] == "stamp-cfd-reference" and payload["changed"] is True
+    assert payload["solver_identity"]["interfoam_sha256"] == _SHA_A
+    assert read_reference_identity(reference.root)["source"] == "stamp"
+    text = runner.invoke(app, ["stamp-cfd-reference", "--reference-dir", str(reference.root)])
+    assert text.exit_code == 0 and "already records" in text.output and _SHA_A in text.output
+    calls["host"] = _SHA_B
+    other = runner.invoke(app, ["stamp-cfd-reference", "--reference-dir", str(reference.root)])
+    assert other.exit_code == 1 and "already records" in other.output
+    assert read_reference_identity(reference.root)["interfoam_sha256"] == _SHA_A
+    missing = runner.invoke(app, ["stamp-cfd-reference", "--reference-dir", str(tmp_path / "no_reference")])
+    assert missing.exit_code == 1 and "not a finished paired-CFD reference" in missing.output
+
+
+def test_gates_fail_a_paired_result_whose_solver_identity_differs_or_is_unknown(baseline_and_metrics: tuple) -> None:
+    from rsi.gates import GATES_VERSION
+    from rsi.paired_cfd import allow_foreign_reference, clear_foreign_allowance, result_identity_status
+
+    assert int(GATES_VERSION) >= 15
+    ref, metrics = baseline_and_metrics
+    good = _paired_metrics(-0.1, -0.1)
+    assert result_identity_status(good)["status"] == "match" and allow_foreign_reference(good) is good
+
+    def with_block(block: dict | None) -> CfdMetrics:
+        info = {"baseline_drift_N": {"5.5kn": 0.0, "6.2kn": 0.0}}
+        return replace(good, mesh_info=info if block is None else {**info, "solver_identity": block})
+
+    foreign = with_block({"reference_interfoam_sha256": _SHA_A, "candidate_interfoam_sha256": _SHA_B, "status": "match"})
+    report = evaluate_gates(metrics, ref, cfd=foreign)
+    assert not report.passed and _cfd_violations(ref, metrics, foreign) == ["cfd_reference_solver"]
+    message = next(v.message for v in report.violations if v.gate == "cfd_reference_solver")
+    assert "different solver binary" in message and _SHA_A in message and _SHA_B in message
+    assert result_identity_status(foreign)["status"] == "mismatch", "the digests decide, not the stored status"
+    from rsi.diagnose import diagnose_candidate
+
+    items = [i for i in diagnose_candidate(metrics, report, cfd=foreign).items if i.gate == "cfd_reference_solver"]
+    assert [(i.code, i.groups, i.parameters) for i in items] == [("cfd_reference_solver", (), ())], "not the hull's fault"
+
+    for unknown in (
+        with_block(None),  # stored before identities were recorded
+        with_block({"reference_interfoam_sha256": None, "candidate_interfoam_sha256": _SHA_A}),
+        with_block({"reference_interfoam_sha256": _SHA_A, "candidate_interfoam_sha256": ""}),
+    ):
+        report = evaluate_gates(metrics, ref, cfd=unknown)
+        message = next(v.message for v in report.violations if v.gate == "cfd_reference_solver")
+        assert "unknown" in message and "not recorded" in message
+        assert result_identity_status(unknown)["status"] == "unknown"
+        accepted = allow_foreign_reference(unknown)
+        assert accepted.mesh_info["solver_identity"]["foreign_reference_allowed"] is True
+        assert _cfd_violations(ref, metrics, accepted) == []
+        assert evaluate_gates(metrics, ref, cfd=accepted).reported["cfd_foreign_reference_allowed"] == 1.0
+        # ... and the override can be taken off a result read back from disk
+        assert _cfd_violations(ref, metrics, clear_foreign_allowance(accepted)) == ["cfd_reference_solver"]
+
+    accepted = allow_foreign_reference(foreign)
+    report = evaluate_gates(metrics, ref, cfd=accepted)
+    assert _cfd_violations(ref, metrics, accepted) == []
+    assert report.reported["cfd_reference_interfoam_sha256"] == _SHA_A
+    assert report.reported["cfd_candidate_interfoam_sha256"] == _SHA_B
+    json.dumps(report.to_dict(), allow_nan=False)
+    # The limits are untouched: an allowed foreign pair still fails on its drag difference.
+    worse = replace(accepted, speeds=_paired_metrics(-0.1, CFD_PAIRED_DRAG_TOL_N + 0.01).speeds)
+    assert _cfd_violations(ref, metrics, worse) == ["cfd_drag_delta_6.2kn"]
+    # A cold-start result has no reference and is not judged by this gate.
+    assert "cfd_reference_solver" not in _cfd_violations(ref, metrics, replace(with_block(None), mode=COLD_MODE))

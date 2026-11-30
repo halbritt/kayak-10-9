@@ -696,3 +696,184 @@ def test_cli_verify_finalists_accepts_hull_files_and_a_baseline_hull(tmp_path: P
     assert res.exit_code == 0, res.output
     assert seen["campaign_dir"] is None and seen["baseline_hull"] == REPO_HULL and seen["candidates"] == [a, b]
     assert "NOT RUN" in res.output
+
+
+# --- stage 2 with no hull that cleared the bar, and seakeeping of such hulls as a report ---
+
+
+def _uncleared_ranking(out: Path) -> dict[str, Any]:
+    """A ranking on disk, against the repository baseline, in which no hull cleared the bar."""
+    from rsi.baseline import load_baseline_reference
+
+    stage1 = _stage1([("x1", False), ("x2", False)])
+    stage1["baseline"] = {"design_hash": load_baseline_reference().design_hash, "is_repository_baseline": True}
+    stage1["finalists"][0]["bar_failures"] = [
+        "unseen_4grid: gain at 5.5 kn not above the bar in the level pose",
+        "shifted_5grid: gain at 5.5 kn not above the bar in the running pose",
+    ]
+    out.mkdir(parents=True, exist_ok=True)
+    (out / fin.STAGE1_FILE).write_text(json.dumps(stage1))
+    return stage1
+
+
+def test_stage2_alone_with_no_eligible_hull_says_so_and_does_not_claim_it_ran(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    _uncleared_ranking(out)
+    log: list[str] = []
+
+    def must_not_run(*args: Any) -> Any:
+        raise AssertionError("seakeeping ran for a hull that did not clear the bar")
+
+    summary = fin.verify_finalists(
+        None, out, stage="2", candidates=[REPO_HULL], seakeeping_fn=must_not_run, gate_fn=must_not_run, log=log.append
+    )
+    # the log names the situation and each hull's reason
+    text = "\n".join(log)
+    assert "NO ELIGIBLE HULL" in text and "none of the 2 finalist(s) cleared the stage-1 drag bar" in text
+    assert "x1: not eligible for stage 2: did not clear the drag bar in stage 1: unseen_4grid: gain at 5.5 kn" in text
+    assert "running pose" in text and "x2: not eligible for stage 2" in text and "--seakeeping-for-uncleared" in text
+
+    # the summary does not say that stage 1 or stage 2 ran
+    assert summary["stages_requested"] == [2] and summary["stages_run"] == []
+    assert summary["stage1_source"].startswith("read back")
+    assert summary["stage2_status"] == "no_eligible_hull" and "NO ELIGIBLE HULL" in summary["stage2_note"]
+    assert summary["stage2_run_for"] == [] and summary["stage2_report_only_for"] == []
+    assert [n["candidate_id"] for n in summary["stage2_not_run_for"]] == ["x1", "x2"]
+    assert "level pose" in summary["stage2_not_run_for"][0]["reason"]
+    assert "loses at 5 kn" in summary["stage2_not_run_for"][1]["reason"]
+    assert summary["verified"] == [] and summary["seakeeping_passed"] == [] and summary["seakeeping_failed"] == []
+    for hull in summary["hulls"]:
+        assert hull["stage2"] == "not_run" and hull["seakeeping"] == "not_run"
+        assert hull["stage2_not_run_reason"].startswith(fin.NOT_CLEARED_REASON + ": ")
+        assert hull["seakeeping_not_run_reason"] == fin.NOT_CLEARED_REASON
+        assert "seakeeping not run" in hull["verdict"]
+    assert "5.5 kn not above the bar in the level pose" in summary["hulls"][0]["verdict"]
+    stage2 = summary["stage2"]
+    assert stage2["eligible"] == [] and stage2["checked"] == [] and stage2["seakeeping_for_uncleared"] is False
+    assert [n["candidate_id"] for n in stage2["not_eligible"]] == ["x1", "x2"]
+
+    lines = "\n".join(fin.summary_lines(summary))
+    assert "stage 2 had NO ELIGIBLE HULL" in lines and "verified: none" in lines and "--seakeeping-for-uncleared" in lines
+    written = json.loads((out / fin.SUMMARY_FILE).read_text())
+    assert written["stages_run"] == [] and written["stage2_status"] == "no_eligible_hull"
+    assert written["hulls"][0]["stage2_not_run_reason"] == summary["hulls"][0]["stage2_not_run_reason"]
+
+
+def test_stages_run_lists_only_what_ran(tmp_path: Path) -> None:
+    calls: list[str] = []
+    seak_fn, gate_fn = _stage2_stubs(set(), calls)
+    none_cleared = _stage1([("x1", False)])
+    both = fin.build_summary(none_cleared, fin.run_stage2(none_cleared, {}, tmp_path, object(), seakeeping_fn=seak_fn, gate_fn=gate_fn, log=lambda _: None))
+    # --stage all behaves the same when no hull cleared the bar: stage 1 ran, stage 2 did not
+    assert both["stages_requested"] == [1, 2] and both["stages_run"] == [1] and both["stage2_status"] == "no_eligible_hull"
+    assert calls == []
+
+    some = _stage1([("s1", True), ("x1", False)])
+    stage2 = fin.run_stage2(some, {}, tmp_path, object(), seakeeping_fn=seak_fn, gate_fn=gate_fn, log=lambda _: None)
+    ran = fin.build_summary(some, stage2)
+    assert ran["stages_run"] == [1, 2] and ran["stage2_status"] == "run" and ran["stage2_run_for"] == ["s1"]
+    assert fin.build_summary(some, stage2, stage="2")["stages_run"] == [2]
+    by_cid = {h["candidate_id"]: h for h in ran["hulls"]}
+    assert by_cid["s1"]["stage2"] == "run" and by_cid["x1"]["stage2"] == "not_run"
+    assert "NO ELIGIBLE" not in "\n".join(fin.summary_lines(ran))
+    only1 = fin.build_summary(some, None, stage="1")
+    assert only1["stages_run"] == [1] and only1["stage2_status"] == "not_requested"
+    assert {h["candidate_id"]: h["stage2_not_run_reason"] for h in only1["hulls"]}["s1"] == fin.STAGE1_ONLY_REASON
+
+
+def test_seakeeping_for_uncleared_is_a_report_and_verifies_nothing(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    _uncleared_ranking(out)
+    calls: list[str] = []
+    log: list[str] = []
+    seak_fn, gate_fn = _stage2_stubs({"x2"}, calls)
+
+    def seak_rows(hull_path: Path, work_dir: Path, baseline: Any, n_jobs: int) -> _Seak:
+        seak_fn(hull_path, work_dir, baseline, n_jobs)
+        return _SeakRows(rows=tuple(_seak_rows({(5.5, "head"): {"seat_acc_rms_ms2": 1.10}})))
+
+    summary = fin.verify_finalists(
+        None, out, stage="2", candidates=[REPO_HULL], seakeeping_for_uncleared=True,
+        seakeeping_fn=seak_rows, gate_fn=gate_fn, log=log.append,
+    )
+    assert calls == ["x1", "x2"], "the seakeeping of the hulls that did not clear the bar was computed"
+    text = "\n".join(log)
+    assert "NO ELIGIBLE HULL" in text and "REPORT ONLY" in text and "NOT VERIFIED" in text
+    assert "change against the comparison baseline" in text
+
+    stage2 = summary["stage2"]
+    assert stage2["seakeeping_for_uncleared"] is True and stage2["eligible"] == []
+    assert stage2["passed"] == [] and stage2["failed"] == [], "a report is neither a pass nor a fail of stage 2"
+    assert stage2["report_only_passed"] == ["x1"] and stage2["report_only_failed"] == ["x2"]
+    assert all(c["report_only"] is True for c in stage2["checked"])
+    assert stage2["checked"][0]["seakeeping_vs_baseline"]["conditions"], "the change against the baseline is reported"
+
+    assert summary["stages_run"] == [2] and summary["stage2_status"] == "report_only"
+    assert summary["stage2_run_for"] == [] and summary["stage2_report_only_for"] == ["x1", "x2"]
+    assert summary["verified"] == [] and summary["seakeeping_passed"] == [] and summary["seakeeping_failed"] == []
+    assert summary["seakeeping_not_run"] == [] and summary["cleared_bar"] == []
+    assert summary["seakeeping_report_only"] == [
+        {"candidate_id": "x1", "gates": "passed"},
+        {"candidate_id": "x2", "gates": "failed"},
+    ]
+    x1, x2 = summary["hulls"]
+    assert x1["stage2"] == "report_only" and x1["seakeeping"] == "report_only_passed" and x1["clears_bar"] is False
+    assert "NOT VERIFIED" in x1["verdict"] and "report only" in x1["verdict"] and "not resolved" in x1["verdict"]
+    assert x1["seakeeping_worst_vs_baseline"], "numbers for a held hull"
+    assert x2["seakeeping"] == "report_only_failed" and x2["seakeeping_violations"] == ["seakeeping_bow_dip"]
+    assert "FAILED (seakeeping_bow_dip)" in x2["verdict"]
+    lines = "\n".join(fin.summary_lines(summary))
+    assert "report only (not verified): 2" in lines and "verified: none" in lines and "NO ELIGIBLE HULL" in lines
+    assert "worst against the baseline" in lines
+
+    # promote reads the hull's bar verdict, which a report does not change
+    assert json.loads((out / fin.SUMMARY_FILE).read_text())["hulls"][0]["clears_bar"] is False
+
+
+def test_report_only_hulls_do_not_count_as_passes(tmp_path: Path) -> None:
+    stage1 = _stage1([("s1", True), ("s2", True), ("x1", False)])
+    calls: list[str] = []
+    seak_fn, gate_fn = _stage2_stubs(set(), calls)
+    stage2 = fin.run_stage2(
+        stage1, {}, tmp_path, object(), stop_after_passes=1, seakeeping_for_uncleared=True,
+        seakeeping_fn=seak_fn, gate_fn=gate_fn, log=lambda _: None,
+    )
+    assert calls == ["s1", "x1"], "eligible hulls first; the stop applies to them only"
+    assert stage2["passed"] == ["s1"] and stage2["report_only_passed"] == ["x1"]
+    assert [n["candidate_id"] for n in stage2["not_run"]] == ["s2"]
+    summary = fin.build_summary(stage1, stage2)
+    assert summary["verified"] == ["s1"] and summary["stage2_status"] == "run"
+    assert summary["stage2_run_for"] == ["s1"] and summary["stage2_report_only_for"] == ["x1"]
+    # without the option nothing changes for a hull that did not clear the bar
+    calls.clear()
+    plain = fin.run_stage2(stage1, {}, tmp_path, object(), seakeeping_fn=seak_fn, gate_fn=gate_fn, log=lambda _: None)
+    assert calls == ["s1", "s2"] and plain["report_only_passed"] == [] and plain["seakeeping_for_uncleared"] is False
+
+
+def test_cli_stage2_with_no_eligible_hull_exits_as_stage_all_does(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+    stage1 = _stage1([("x1", False)])
+
+    def fake_verify(campaign_dir: Any, out_dir: Any, **kw: Any) -> dict[str, Any]:
+        seen.update(kw)
+        stage2 = fin.run_stage2(stage1, {}, tmp_path, object(), log=kw["log"])
+        return {**fin.build_summary(stage1, stage2, stage=kw["stage"]), "out_dir": str(out_dir)}
+
+    monkeypatch.setattr(fin, "verify_finalists", fake_verify)
+    runner = CliRunner()
+    base = ["verify-finalists", "--out-dir", str(tmp_path / "o"), "--candidate", str(REPO_HULL)]
+    codes = {}
+    for stage in ("2", "all"):
+        res = runner.invoke(app, [*base, "--stage", stage])
+        codes[stage] = res.exit_code
+        assert "NO ELIGIBLE HULL" in res.output and "x1: not eligible for stage 2" in res.output
+        assert "stage 2 had NO ELIGIBLE HULL" in res.output and "verified: none" in res.output
+        assert seen["seakeeping_for_uncleared"] is False
+    assert codes == {"2": 0, "all": 0}, "a completed run exits 0; 'verified' in the summary says what was verified"
+    res = runner.invoke(app, [*base, "--stage", "2", "--seakeeping-for-uncleared"])
+    assert res.exit_code == 0 and seen["seakeeping_for_uncleared"] is True
+    res = runner.invoke(app, [*base, "--stage", "1", "--seakeeping-for-uncleared"])
+    assert res.exit_code == 2 and "needs stage 2" in res.output
+    monkeypatch.undo()
+    with pytest.raises(ValueError, match="needs stage 2"):
+        fin.verify_finalists(None, tmp_path / "o", stage="1", candidates=[REPO_HULL], seakeeping_for_uncleared=True)

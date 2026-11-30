@@ -571,6 +571,54 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
     assert "[SKIPPED] unseen-grid drag check" in "\n".join(rep_skip.follow_up_lines())
     target_hull.write_bytes(original_bytes)  # put the staged repository back for the next case
 
+    # 4d. A paired CFD result against a reference built by another solver binary, or by an unknown
+    # one, fails its own gate: nothing is applied. The explicit override applies and is recorded.
+    drift = {"baseline_drift_N": {"5.5kn": 0.0, "6.2kn": 0.0}}
+    foreign_block = {"reference_interfoam_sha256": "b" * 64, "candidate_interfoam_sha256": "9" * 64}
+    foreign = replace(_paired_cfd(0.0, 0.0), mesh_info={**drift, "solver_identity": foreign_block})
+    unknown = replace(_paired_cfd(0.0, 0.0), mesh_info=drift)  # stored before identities were recorded
+    for status, result in (("mismatch", foreign), ("unknown", unknown)):
+        rep_foreign = promote_candidate(
+            cand_path, TEST_WORK_ROOT / f"prom_foreign_{status}", repo_root=staged_repo, dry_run=False, apply=True,
+            metrics=metrics, seakeeping=seak, cfd=result, finalist_verification=verification,
+        )
+        assert rep_foreign.applied is False and rep_foreign.passed is False and rep_foreign.promotion_eligible is False
+        assert [v.gate for v in rep_foreign.comparison.gate_report.violations] == ["cfd_reference_solver"], status
+        foreign_dict = rep_foreign.to_dict()
+        assert foreign_dict["cfd_reference_solver"]["status"] == status
+        assert foreign_dict["cfd_reference_solver"]["override_requested"] is False
+        assert foreign_dict["foreign_cfd_reference_allowed"] is False
+        assert target_hull.read_bytes() == original_bytes, status
+    allowed_work = TEST_WORK_ROOT / "prom_foreign_allowed"
+    rep_allowed = promote_candidate(
+        cand_path, allowed_work, repo_root=staged_repo, dry_run=False, apply=True,
+        metrics=metrics, seakeeping=seak, cfd=foreign, finalist_verification=verification,
+        allow_foreign_cfd_reference=True,
+    )
+    assert rep_allowed.applied is True and "ACCEPTED (--allow-foreign-cfd-reference)" in rep_allowed.reason
+    allowed_dict = rep_allowed.to_dict()
+    assert allowed_dict["foreign_cfd_reference_allowed"] is True
+    assert allowed_dict["comparison"]["foreign_cfd_reference_allowed"] is True
+    chk = allowed_dict["cfd_reference_solver"]
+    assert (chk["status"], chk["override_requested"], chk["override_used"]) == ("mismatch", True, True)
+    assert (chk["reference_interfoam_sha256"], chk["candidate_interfoam_sha256"]) == ("b" * 64, "9" * 64)
+    assert allowed_dict["gates"]["reported"]["cfd_foreign_reference_allowed"] == 1.0
+    assert allowed_dict["gates"]["reported"]["cfd_reference_interfoam_sha256"] == "b" * 64
+    assert allowed_dict["comparison"]["candidate"]["cfd"]["mesh_info"]["solver_identity"]["foreign_reference_allowed"] is True
+    first = rep_allowed.follow_up[0]
+    assert first["item"] == "paired-CFD reference solver" and first["status"] == "accepted"
+    assert "b" * 64 in first["why"] and "9" * 64 in first["why"]
+    assert "[ACCEPTED] paired-CFD reference solver" in "\n".join(rep_allowed.follow_up_lines())
+    target_hull.write_bytes(original_bytes)
+    # Asked for where the binaries match: recorded as requested, not as used.
+    rep_same = promote_candidate(
+        cand_path, TEST_WORK_ROOT / "prom_foreign_same", repo_root=staged_repo, dry_run=True,
+        metrics=metrics, seakeeping=seak, cfd=_paired_cfd(0.0, 0.0), allow_foreign_cfd_reference=True,
+    )
+    same_chk = rep_same.to_dict()["cfd_reference_solver"]
+    assert (same_chk["status"], same_chk["override_requested"], same_chk["override_used"]) == ("match", True, False)
+    assert rep_same.to_dict()["foreign_cfd_reference_allowed"] is False
+
     # 5. Only executed paired CFD can qualify a passing candidate for promotion.
     builder_calls: list[str] = []
 
@@ -737,7 +785,11 @@ def _paired_cfd(delta_55: float, delta_62: float) -> CfdMetrics:
         bashrc=str(resolve_openfoam_bashrc()),
         bashrc_exists=True,
         staging_dir="",
-        mesh_info={"baseline_drift_N": {"5.5kn": 0.0, "6.2kn": 0.0}},
+        mesh_info={
+            "baseline_drift_N": {"5.5kn": 0.0, "6.2kn": 0.0},
+            # one solver binary built the reference and ran the candidate (gates version 15)
+            "solver_identity": {"reference_interfoam_sha256": "a" * 64, "candidate_interfoam_sha256": "a" * 64},
+        },
         speeds={"5.5kn": sp(5.5, delta_55), "6.2kn": sp(6.2, delta_62)},
         mode="paired_warm_start",
     )
@@ -805,7 +857,7 @@ def test_a_paired_result_is_reused_by_its_branch_change_verdict(
         if verdict_55 is not None:
             speeds["5.5kn"]["branch_change"] = verdict_55
             speeds["6.2kn"]["branch_change"] = False
-        cfd_file.write_text(json.dumps({"mode": plain.mode, "posed": {}, "mesh_info": {}, "speeds": speeds}))
+        cfd_file.write_text(json.dumps({"mode": plain.mode, "posed": {}, "mesh_info": plain.mesh_info, "speeds": speeds}))
 
     def lookup(check: str | None) -> CfdMetrics | None:
         return _lookup_verified_tier2_cache(
@@ -828,10 +880,11 @@ def test_a_paired_result_is_reused_by_its_branch_change_verdict(
     store(True)
     asked: list[int] = []
 
-    def fake_cfd(hull, work_dir, baseline, *, mode, dry_run, rerun_flagged):
+    def fake_cfd(hull, work_dir, baseline, *, mode, dry_run, rerun_flagged, allow_foreign_reference):
         asked.append(rerun_flagged)
+        assert allow_foreign_reference is False
         speeds = {k: {**v, "branch_change": False} for k, v in plain.speeds.items()}
-        return replace(plain, speeds=speeds, mesh_info={"reference": "x", "baseline_drift_N": {}})
+        return replace(plain, speeds=speeds, mesh_info={**plain.mesh_info, "reference": "x", "baseline_drift_N": {}})
 
     monkeypatch.setattr(promote_mod, "evaluate_tier2_cfd_mode", fake_cfd)
     monkeypatch.setattr(promote_mod, "current_reference_key", lambda baseline: None)
@@ -843,6 +896,69 @@ def test_a_paired_result_is_reused_by_its_branch_change_verdict(
     store(False)
     compare_candidate(ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0])
     assert asked == [2], "a stored result whose speeds all stayed is used as it is"
+
+    # A stored pair that does not show one solver binary goes back to the evaluation too, which
+    # decides with the reference as it is now. With the override it is taken as it is, and recorded.
+    foreign_info = {"solver_identity": {"reference_interfoam_sha256": "b" * 64, "candidate_interfoam_sha256": "9" * 64}}
+    for info in (foreign_info, {}):
+        speeds = {k: {**v, "branch_change": False} for k, v in plain.speeds.items()}
+        cfd_file.write_text(json.dumps({"mode": plain.mode, "posed": {}, "mesh_info": info, "speeds": speeds}))
+        before = len(asked)
+        compare_candidate(ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0])
+        assert len(asked) == before + 1
+        taken = compare_candidate(
+            ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0],
+            allow_foreign_cfd_reference=True,
+        )
+        assert len(asked) == before + 1 and taken.cfd_reference_solver["override_used"] is True
+        assert taken.to_dict()["foreign_cfd_reference_allowed"] is True
+        assert "cfd_reference_solver" not in [v.gate for v in taken.gate_report.violations]
+
+
+def test_a_stored_paired_result_never_brings_an_earlier_override_with_it(baseline_eval: tuple, tmp_path: Path) -> None:
+    from rsi.paired_cfd import allow_foreign_reference
+    from rsi.promote import _lookup_verified_tier2_cache, cfd_reference_solver_report
+
+    ref, metrics = baseline_eval
+    d_hash = ref.hull.design_hash()
+    cand_dir = tmp_path / "compare" / d_hash.split(":")[-1][:16]
+    (cand_dir / "cfd").mkdir(parents=True)
+    (cand_dir / "candidate.hull.json").write_text(ref.hull.model_dump_json(indent=2) + "\n")
+    foreign = replace(
+        _paired_cfd(-0.1, -0.1),
+        mesh_info={"solver_identity": {"reference_interfoam_sha256": "b" * 64, "candidate_interfoam_sha256": "9" * 64}},
+    )
+    accepted = allow_foreign_reference(foreign)  # as a run with --allow-foreign-cfd-reference wrote it
+    assert accepted.mesh_info["solver_identity"]["foreign_reference_allowed"] is True
+    (cand_dir / "cfd" / "openfoam_cfd_metrics.json").write_text(
+        json.dumps({"mode": accepted.mode, "posed": {}, "mesh_info": accepted.mesh_info, "speeds": accepted.speeds})
+    )
+
+    def lookup(**kw) -> CfdMetrics | None:
+        return _lookup_verified_tier2_cache(
+            tmp_path, d_hash, require_full_seakeeping=True, require_executed_cfd=True, cfd_result_mode="paired_warm_start", **kw
+        )[1]
+
+    found = lookup()
+    assert found is not None and found.mesh_info["solver_identity"]["foreign_reference_allowed"] is False
+    assert lookup(paired_solver_check=True) is None
+    # promote without Tier 2 reads the stored result: the gate names it, and only the flag accepts it
+    seak = _synthetic_full_tier2(ref)[0]
+    plain = compare_candidate(ref.hull, ref, tmp_path, metrics=metrics, seakeeping=seak, cfd=found)
+    assert [v.gate for v in plain.gate_report.violations] == ["cfd_reference_solver"] and plain.promotion_eligible is False
+    assert plain.cfd_reference_solver["status"] == "mismatch" and plain.cfd_reference_solver["override_used"] is False
+    assert "MISMATCH" in plain.cfd_reference_solver_line() and "b" * 64 in plain.cfd_reference_solver_line()
+    # even handed a result that still carries the old override
+    carried = compare_candidate(ref.hull, ref, tmp_path, metrics=metrics, seakeeping=seak, cfd=accepted)
+    assert [v.gate for v in carried.gate_report.violations] == ["cfd_reference_solver"]
+    allowed = compare_candidate(
+        ref.hull, ref, tmp_path, metrics=metrics, seakeeping=seak, cfd=found, allow_foreign_cfd_reference=True
+    )
+    assert allowed.passed and allowed.promotion_eligible and "ACCEPTED" in allowed.cfd_reference_solver_line()
+    assert allowed.gate_report.reported["cfd_reference_interfoam_sha256"] == "b" * 64
+    assert allowed.gate_report.reported["cfd_candidate_interfoam_sha256"] == "9" * 64
+    assert cfd_reference_solver_report(None, False) is None
+    assert cfd_reference_solver_report(replace(found, mode="cold_start"), False) is None
 
 
 def test_a_paired_result_is_reported_by_its_own_differences(baseline_eval: tuple) -> None:

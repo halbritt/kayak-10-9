@@ -97,7 +97,7 @@ def _passing_metrics(ref, hull, *, gain_kn: float = 0.002) -> CandidateMetrics:
 
 
 def test_gate_relaxation_validation_and_gates_version_unchanged() -> None:
-    assert GATES_VERSION == "14"
+    assert GATES_VERSION == "15"
     r = GateRelaxation(gate="entry_zone_turn_deg", delta=0.03)
     assert r.to_dict() == {
         "gates": [{"gate": "entry_zone_turn_deg", "delta": 0.03, "direction": "upper", "unit": "deg"}]
@@ -310,7 +310,10 @@ def test_probe_campaign_provenance_resume_and_promote_refusal(tmp_path: Path) ->
             "5.5kn": {"drag_delta_N": -0.05, "drag_delta_drift_N": 0.01},
             "6.2kn": {"drag_delta_N": -0.05, "drag_delta_drift_N": 0.01},
         },
-        mesh_info={"reference": {"design_hash": ref.design_hash}},
+        mesh_info={
+            "reference": {"design_hash": ref.design_hash},
+            "solver_identity": {"reference_interfoam_sha256": "a" * 64, "candidate_interfoam_sha256": "a" * 64},
+        },
     )
 
     best_path = work_dir / "best_candidate.hull.json"
@@ -610,7 +613,10 @@ def _cfd_pass(ref, tmp_path: Path) -> CfdMetrics:
             "5.5kn": {"drag_delta_N": -0.05, "drag_delta_drift_N": 0.01},
             "6.2kn": {"drag_delta_N": -0.05, "drag_delta_drift_N": 0.01},
         },
-        mesh_info={"reference": {"design_hash": ref.design_hash}},
+        mesh_info={
+            "reference": {"design_hash": ref.design_hash},
+            "solver_identity": {"reference_interfoam_sha256": "a" * 64, "candidate_interfoam_sha256": "a" * 64},
+        },
     )
 
 

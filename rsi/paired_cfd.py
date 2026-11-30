@@ -33,13 +33,17 @@ import fcntl
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -201,6 +205,10 @@ class CfdReference:
     state_dirs: dict[str, Path]
     baseline_force_files: dict[str, Path]
     settle_drift_N: dict[str, float]
+    # The solver binary that built this reference (``solver_identity``), or None when that is not
+    # known: built before the identity was recorded and not stamped, or built in parts by
+    # different binaries.
+    solver_identity: dict[str, Any] | None = None
 
 
 def resolve_cfd_reference_root() -> Path:
@@ -285,6 +293,287 @@ def reference_key(
     }
     digest = hashlib.sha256(json.dumps(key_obj, sort_keys=True).encode("utf-8")).hexdigest()[:24]
     return f"cfdref_{digest}", key_obj
+
+
+# --- Which solver binary built a reference, and which one ran a candidate -------------------------
+# The reference key holds the OpenFOAM install path ("bashrc"), which does not identify the solver.
+# On 2026-11-29 two hosts had the same path, the same package version (openfoam2606 2606.0~rc2-1)
+# and the same "Build: _481094f-20260618", but different interFoam binaries (sha256 b1c3459610eab2ff
+# on the Ubuntu 24.04 rented nodes, 9be7b1cf5d0da58a on proximal's Ubuntu 26.04 build). A reference
+# copied from one to the other was accepted, and a candidate continuation was then paired with a
+# baseline continuation computed by another binary.
+#
+# The key itself is unchanged, because a reference costs hours and those that exist must stay
+# usable. Instead the reference's meta.json records ``solver_identity`` when it is built (every
+# stage.json records the binary that ran that stage), a pair result records the binary that ran
+# the candidate, and the two interFoam sha256 digests must be equal for the pair to count
+# (rsi.gates, cfd_reference_solver). A reference without a recorded identity is "unknown", which is
+# refused like a mismatch; ``stamp_reference_identity`` records it afterwards, on the host that
+# built the reference. ``allow_foreign_reference`` accepts a mismatch or an unknown identity and
+# is recorded in the result.
+SOLVER_BINARY = "interFoam"
+IDENTITY_MATCH = "match"
+IDENTITY_MISMATCH = "mismatch"
+IDENTITY_UNKNOWN = "unknown"
+ALLOW_FOREIGN_FLAG = "--allow-foreign-cfd-reference"
+STAMP_COMMAND = "python -m rsi stamp-cfd-reference"
+
+
+def _foam_shell(bashrc: Path, shell_cmd: str, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+    """Run a short shell command with the OpenFOAM environment of ``bashrc``."""
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c", 'setup=$1; cmd=$2; source "$setup" "" >/dev/null 2>&1; eval "$cmd"', "foam", str(bashrc), shell_cmd],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+@lru_cache(maxsize=8)
+def _solver_identity_cached(bashrc: str) -> tuple[tuple[str, Any], ...]:
+    found = _foam_shell(Path(bashrc), f'p=$(command -v {SOLVER_BINARY}) && readlink -f "$p"')
+    lines = found.stdout.strip().splitlines()
+    binary = Path(lines[-1]) if found.returncode == 0 and lines else None
+    if binary is None or not binary.is_file():
+        raise RuntimeError(f"{SOLVER_BINARY} not found in the OpenFOAM environment of {bashrc}")
+    digest = hashlib.sha256()
+    with open(binary, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    build: str | None = None
+    package: str | None = None
+    try:  # the banner the solver prints: "Build: _481094f-20260618"
+        banner = _foam_shell(Path(bashrc), f"{SOLVER_BINARY} -help 2>&1")
+        match = re.search(r"^Build:\s*(\S.*?)\s*$", banner.stdout, re.M)
+        build = match.group(1) if match else None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:  # Debian package that owns the binary, where there is one
+        owner = subprocess.run(["dpkg-query", "-S", str(binary)], capture_output=True, text=True, timeout=30, check=False)
+        if owner.returncode == 0 and ":" in owner.stdout:
+            name = owner.stdout.split(": ", 1)[0].split(",")[0].strip()
+            ver = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Package} ${Version}", name], capture_output=True, text=True, timeout=30, check=False
+            )
+            package = ver.stdout.strip() or None if ver.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return (
+        ("binary", SOLVER_BINARY),
+        ("interfoam_sha256", digest.hexdigest()),
+        ("interfoam_path", str(binary)),
+        ("build", build),
+        ("package", package),
+        ("platform", platform.platform()),
+        ("hostname", socket.gethostname()),
+        ("bashrc", str(bashrc)),
+    )
+
+
+def solver_identity(bashrc: Path) -> dict[str, Any]:
+    """Which solver this host runs for the OpenFOAM environment of ``bashrc``.
+
+    ``interfoam_sha256`` (the digest of the interFoam executable the environment resolves) is
+    what two identities are compared by. ``build`` (the solver's "Build:" banner), ``package``
+    (the Debian package and version that own the binary), ``platform`` and ``hostname`` say where
+    it came from; they were equal on two hosts whose binaries differed, so they decide nothing.
+    The digest covers the executable only, not the OpenFOAM libraries it loads. Raises
+    RuntimeError when the environment has no interFoam.
+    """
+    return dict(_solver_identity_cached(str(bashrc)))
+
+
+def identity_digest(identity: Any) -> str | None:
+    """The interFoam sha256 of a recorded identity, or None when it holds none."""
+    digest = identity.get("interfoam_sha256") if isinstance(identity, dict) else None
+    return digest if isinstance(digest, str) and digest else None
+
+
+def _host_identity(bashrc: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """This host's solver identity, or (None, why it could not be read)."""
+    try:
+        return solver_identity(bashrc), None
+    except Exception as exc:  # noqa: BLE001 - no solver, no bash: the pair is then "unknown"
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def read_reference_identity(ref_dir: Path) -> dict[str, Any] | None:
+    """The solver identity recorded in a reference's meta.json, or None (identity unknown)."""
+    meta = _read_stage(Path(ref_dir) / "meta.json") or {}
+    ident = meta.get("solver_identity")
+    return dict(ident) if identity_digest(ident) is not None else None
+
+
+def _describe_identity(identity: Any) -> str:
+    digest = identity_digest(identity)
+    if digest is None:
+        return "not recorded"
+    extra = [str(identity[k]) for k in ("build", "package", "platform", "hostname") if identity.get(k)]
+    return f"interFoam sha256 {digest}" + (f" ({', '.join(extra)})" if extra else "")
+
+
+def identity_check(
+    ref_key: str,
+    reference: dict[str, Any] | None,
+    candidate: dict[str, Any] | None,
+    *,
+    candidate_note: str | None = None,
+) -> dict[str, Any]:
+    """Compare the binary that built a reference with the binary that ran (or will run) a candidate.
+
+    ``status`` is "match" when both interFoam digests are recorded and equal, "mismatch" when
+    both are recorded and differ, and "unknown" when either is missing. ``detail`` is the
+    sentence shown to the user; it names both digests.
+    """
+    ref_sha, cand_sha = identity_digest(reference), identity_digest(candidate)
+    both = f"reference: {_describe_identity(reference)}; candidate run: {_describe_identity(candidate)}"
+    if ref_sha is not None and ref_sha == cand_sha:
+        status, detail = IDENTITY_MATCH, f"paired-CFD reference {ref_key} and the candidate run used the same solver binary ({both})"
+    elif ref_sha is not None and cand_sha is not None:
+        status = IDENTITY_MISMATCH
+        detail = (
+            f"paired-CFD reference {ref_key} was built by a different solver binary than the one that "
+            f"ran the candidate ({both}). A difference between two binaries' continuations is not a "
+            f"measurement of the hull: run the pair on the host that built the reference, rebuild the "
+            f"reference here, or accept it with {ALLOW_FOREIGN_FLAG} (recorded)"
+        )
+    else:
+        status = IDENTITY_UNKNOWN
+        missing = []
+        if ref_sha is None:
+            missing.append(
+                "the reference does not record the solver binary that built it "
+                f"(record it on the host that built it: {STAMP_COMMAND})"
+            )
+        if cand_sha is None:
+            missing.append(candidate_note or "the solver binary that ran the candidate is not recorded")
+        detail = (
+            f"paired-CFD reference {ref_key}: solver identity UNKNOWN ({both}): {'; '.join(missing)}. "
+            f"Whether baseline and candidate were computed by the same binary cannot be shown; "
+            f"accept it with {ALLOW_FOREIGN_FLAG} (recorded)"
+        )
+    return {
+        "reference_key": ref_key,
+        "status": status,
+        "reference_interfoam_sha256": ref_sha,
+        "candidate_interfoam_sha256": cand_sha,
+        "reference": dict(reference) if ref_sha is not None else None,
+        "candidate": dict(candidate) if cand_sha is not None else None,
+        "detail": detail,
+    }
+
+
+def _identity_block(check: dict[str, Any], allow_foreign: bool) -> dict[str, Any]:
+    """What a pair result stores under ``mesh_info["solver_identity"]``."""
+    return {**check, "foreign_reference_allowed": bool(allow_foreign and check["status"] != IDENTITY_MATCH)}
+
+
+def result_identity_status(cfd: CfdMetrics) -> dict[str, Any]:
+    """The solver-identity verdict of a stored paired result, as rsi.gates judges it.
+
+    A result stored before identities were recorded has no block: both digests are None and the
+    status is "unknown". ``allowed`` says the result carries the recorded override.
+    """
+    info = cfd.mesh_info if isinstance(cfd.mesh_info, dict) else {}
+    block = info.get("solver_identity")
+    block = block if isinstance(block, dict) else {}
+    ref_sha = block.get("reference_interfoam_sha256")
+    cand_sha = block.get("candidate_interfoam_sha256")
+    ref_sha = ref_sha if isinstance(ref_sha, str) and ref_sha else None
+    cand_sha = cand_sha if isinstance(cand_sha, str) and cand_sha else None
+    if ref_sha is not None and ref_sha == cand_sha:
+        status = IDENTITY_MATCH
+    elif ref_sha is not None and cand_sha is not None:
+        status = IDENTITY_MISMATCH
+    else:
+        status = IDENTITY_UNKNOWN
+    return {
+        "reference_key": info.get("reference"),
+        "status": status,
+        "reference_interfoam_sha256": ref_sha,
+        "candidate_interfoam_sha256": cand_sha,
+        "allowed": bool(status != IDENTITY_MATCH and block.get("foreign_reference_allowed") is True),
+        "detail": block.get("detail")
+        or "the stored paired result records no solver identity (it was computed before identities were recorded)",
+    }
+
+
+def allow_foreign_reference(cfd: CfdMetrics) -> CfdMetrics:
+    """``cfd`` with the override recorded, for a paired result whose identities do not match.
+
+    This is what ``--allow-foreign-cfd-reference`` does to a result that was read back from disk
+    instead of being computed. A matching result, and anything but a valid paired result, is
+    returned as it is.
+    """
+    if cfd.mode != PAIRED_MODE or not cfd.valid or cfd.dry_run:
+        return cfd
+    verdict = result_identity_status(cfd)
+    if verdict["status"] == IDENTITY_MATCH:
+        return cfd
+    info = dict(cfd.mesh_info) if isinstance(cfd.mesh_info, dict) else {}
+    block = dict(info["solver_identity"]) if isinstance(info.get("solver_identity"), dict) else {}
+    block.update(
+        {
+            "status": verdict["status"],
+            "reference_interfoam_sha256": verdict["reference_interfoam_sha256"],
+            "candidate_interfoam_sha256": verdict["candidate_interfoam_sha256"],
+            "detail": verdict["detail"],
+            "foreign_reference_allowed": True,
+        }
+    )
+    info["solver_identity"] = block
+    return replace(cfd, mesh_info=info)
+
+
+def clear_foreign_allowance(cfd: CfdMetrics) -> CfdMetrics:
+    """``cfd`` without a recorded override. The override belongs to the invocation that asked for
+    it: a result read back from disk must not carry an earlier invocation's into the gates."""
+    info = cfd.mesh_info if isinstance(cfd.mesh_info, dict) else None
+    block = info.get("solver_identity") if info is not None else None
+    if not isinstance(block, dict) or not block.get("foreign_reference_allowed"):
+        return cfd
+    return replace(cfd, mesh_info={**info, "solver_identity": {**block, "foreign_reference_allowed": False}})
+
+
+def stamp_reference_identity(ref_dir: Path, bashrc: Path | None = None, *, force: bool = False) -> dict[str, Any]:
+    """Record THIS host's solver identity in an existing reference's meta.json.
+
+    For a reference built before identities were recorded. Run it on the host that built the
+    reference, with the OpenFOAM installation that built it: it records what this host runs
+    today and cannot tell whether that is what ran then. Only meta.json changes; the key and the
+    stages stay as they are. A reference that already records another binary is refused unless
+    ``force`` is set. Returns ``{"reference_dir", "previous", "solver_identity", "changed"}``.
+    """
+    ref_dir = Path(ref_dir)
+    meta_path = ref_dir / "meta.json"
+    meta = _read_stage(meta_path)
+    key_obj = (meta or {}).get("key")
+    if meta is None or not isinstance(key_obj, dict) or key_obj.get("solver") != "openfoam_cfd_reference":
+        raise ValueError(f"{ref_dir} is not a finished paired-CFD reference (no meta.json with a reference key)")
+    resolved = resolve_openfoam_bashrc(bashrc)
+    recorded_bashrc = key_obj.get("bashrc")
+    if recorded_bashrc and str(resolved) != str(recorded_bashrc) and not force:
+        raise ValueError(
+            f"the reference was built with the OpenFOAM environment {recorded_bashrc}, not {resolved}; "
+            "stamp it with that environment (or force)"
+        )
+    with _reference_lock(ref_dir):
+        meta = _read_stage(meta_path) or meta
+        previous = meta.get("solver_identity") if identity_digest(meta.get("solver_identity")) else None
+        ident = solver_identity(resolved)
+        if previous is not None and identity_digest(previous) != ident["interfoam_sha256"] and not force:
+            raise ValueError(
+                f"{ref_dir} already records {_describe_identity(previous)}; this host runs "
+                f"{_describe_identity(ident)}. Not overwritten (force to overwrite)"
+            )
+        changed = previous is None or identity_digest(previous) != ident["interfoam_sha256"]
+        if changed:
+            stamped = {**ident, "source": "stamp", "stamped_utc": _utc_now()}
+            _atomic_write_json(meta_path, {**meta, "solver_identity": stamped})
+        else:
+            stamped = dict(previous)  # type: ignore[arg-type]
+    return {"reference_dir": str(ref_dir), "previous": previous, "solver_identity": stamped, "changed": changed}
 
 
 def _pair_key(
@@ -716,6 +1005,10 @@ def _ensure_cfd_reference(
     cold = ref_root / "cold"
     state_step, end_step = settings.state_step, settings.end_step
 
+    def _built_by() -> dict[str, Any] | None:
+        """The binary that runs a stage here; None (unknown) when it cannot be read."""
+        return _host_identity(bashrc)[0]
+
     if not _cold_stage_complete(cold, key, settings):
         if cold.exists():
             shutil.rmtree(cold)
@@ -743,7 +1036,8 @@ def _ensure_cfd_reference(
                 settings,
             )
         _atomic_write_json(
-            cold / "stage.json", {"key": key, "completed_utc": _utc_now(), "source": "live_openfoam"}
+            cold / "stage.json",
+            {"key": key, "completed_utc": _utc_now(), "source": "live_openfoam", "solver_identity": _built_by()},
         )
         if not _cold_stage_complete(cold, key, settings):
             raise RuntimeError(f"reference run from rest did not complete in {cold}")
@@ -767,6 +1061,7 @@ def _ensure_cfd_reference(
                 "completed_utc": _utc_now(),
                 "source": "live_openfoam",
                 "force_file": str(force_file.relative_to(case)),
+                "solver_identity": _built_by(),
             },
         )
 
@@ -805,7 +1100,18 @@ def _ensure_cfd_reference(
             raise RuntimeError(f"baseline continuation did not complete in {case}")
         force_files[speed_key(sp)] = force
         drift[speed_key(sp)] = settle_drift(force, window=settings.tail_steps)
-    _atomic_write_json(ref_root / "meta.json", {"key": key_obj, "updated_utc": _utc_now()})
+    stage_files = [cold / "stage.json"]
+    if settings.settle_steps > 0:
+        stage_files += [ref_root / "settle" / _speed_tag(sp) / "stage.json" for sp in settings.speeds_kn]
+    stage_files += [ref_root / "pair_base" / _speed_tag(sp) / "stage.json" for sp in settings.speeds_kn]
+    identity, note = _reference_identity_from_stages(
+        [(_read_stage(f) or {}).get("solver_identity") for f in stage_files],
+        (_read_stage(ref_root / "meta.json") or {}).get("solver_identity"),
+    )
+    meta: dict[str, Any] = {"key": key_obj, "updated_utc": _utc_now(), "solver_identity": identity}
+    if note:
+        meta["solver_identity_note"] = note
+    _atomic_write_json(ref_root / "meta.json", meta)
     return CfdReference(
         root=ref_root,
         key=key,
@@ -815,6 +1121,39 @@ def _ensure_cfd_reference(
         state_dirs=state_dirs,
         baseline_force_files=force_files,
         settle_drift_N=drift,
+        solver_identity=identity,
+    )
+
+
+def _reference_identity_from_stages(
+    stage_identities: list[Any], recorded: Any
+) -> tuple[dict[str, Any] | None, str | None]:
+    """The identity a reference's meta.json holds, from its stages and what meta.json held before.
+
+    * every stage records the same binary: that binary (source "build");
+    * no stage records one (a reference built before identities were recorded): what meta.json
+      already held, which is a stamp or nothing;
+    * some stages record one and some do not: the stamp, if every recorded stage agrees with it
+      (a stamped reference finished later on the same binary); otherwise nothing;
+    * stages record different binaries: nothing.
+
+    "Nothing" is the unknown identity, with a note that says why.
+    """
+    digests = [identity_digest(i) for i in stage_identities]
+    known = sorted({d for d in digests if d is not None})
+    recorded = dict(recorded) if identity_digest(recorded) is not None else None
+    if not known:
+        return recorded, None
+    if len(known) > 1:
+        return None, f"stages of this reference were run by different solver binaries: {', '.join(known)}"
+    if all(d is not None for d in digests):
+        first = next(i for i in stage_identities if identity_digest(i) is not None)
+        return {**first, "source": "build"}, None
+    if recorded is not None and identity_digest(recorded) == known[0]:
+        return recorded, None
+    return None, (
+        f"some stages of this reference were run by {known[0]} and the others do not record their "
+        "solver binary"
     )
 
 
@@ -834,6 +1173,7 @@ def _invalid(
     *,
     dry_run: bool = False,
     posed: dict[str, Any] | None = None,
+    mesh_info: dict[str, Any] | None = None,
 ) -> CfdMetrics:
     return CfdMetrics(
         valid=False,
@@ -844,6 +1184,7 @@ def _invalid(
         bashrc_exists=bashrc.is_file(),
         staging_dir=str(work),
         posed=posed,
+        mesh_info=mesh_info,
         output_json_path=str(out_json),
         mode=PAIRED_MODE,
     )
@@ -859,8 +1200,15 @@ def evaluate_tier2_cfd_paired(
     reference_root: Path | None = None,
     keep_fields: bool = False,
     rerun_flagged: int = DEFAULT_RERUN_FLAGGED,
+    allow_foreign_reference: bool = False,
 ) -> CfdMetrics:
     """Drag of ``hull`` relative to the baseline, both on one mesh from one flow state.
+
+    The reference and the candidate's continuation must come from the same solver binary (see
+    ``solver_identity``). A reference built by another binary, or one whose binary is not
+    recorded, gives an invalid result that names both digests, before anything is run.
+    ``allow_foreign_reference`` accepts it; the result then records the override under
+    ``mesh_info["solver_identity"]["foreign_reference_allowed"]``.
 
     A speed whose run left the baseline's flow state (``branch_change_indicators``) is run again
     up to ``rerun_flagged`` times, each time with the next shift of ``RERUN_SHIFTS_X_M``. The
@@ -884,6 +1232,25 @@ def evaluate_tier2_cfd_paired(
     ref_root = Path(reference_root) if reference_root is not None else resolve_cfd_reference_root()
     ref_key, _ = reference_key(baseline.design_hash, settings, resolved_bashrc)
     pair_key, pair_key_obj = _pair_key(hull, ref_key, settings)
+    ref_dir = ref_root / ref_key
+    host, host_error = _host_identity(resolved_bashrc)
+    host_note = (
+        None if host is not None else f"the solver binary of this host could not be identified ({host_error})"
+    )
+
+    def _refused(check: dict[str, Any]) -> CfdMetrics:
+        return _invalid(
+            check["detail"],
+            t0,
+            resolved_bashrc,
+            work,
+            out_json,
+            mesh_info={
+                "reference": ref_key,
+                "reference_dir": str(ref_dir),
+                "solver_identity": _identity_block(check, False),
+            },
+        )
 
     # A stored result whose flagged speeds have repeats left under ``rerun_flagged`` is not final:
     # its finished speeds and attempts are kept and only the missing repeats are run.
@@ -895,26 +1262,64 @@ def evaluate_tier2_cfd_paired(
         meta = _read_stage(cache_root / pair_key / "meta.json")
         if cached is not None and meta is not None and meta.get("key") == pair_key_obj:
             prior = cached
+        # The binary that ran the stored candidate, and the reference's binary: as recorded in
+        # the reference now (it may have been stamped since), else as the result stored it.
+        stored_block = ((prior or {}).get("mesh_info") or {}).get("solver_identity")
+        stored_block = stored_block if isinstance(stored_block, dict) else {}
+        stored_cand = stored_block.get("candidate")
         if prior is not None and not any(
             _wants_rerun(prior["speeds"].get(speed_key(sp)), rerun_flagged) for sp in settings.speeds_kn
         ):
-            work.mkdir(parents=True, exist_ok=True)
-            (work / f"{HULL_NAME}.hull.json").write_text(hull.model_dump_json(indent=2) + "\n")
-            _atomic_write_json(out_json, cached)
-            return CfdMetrics(
-                valid=True,
-                error=None,
-                dry_run=False,
-                elapsed_s=round(time.monotonic() - t0, 3),
-                bashrc=str(resolved_bashrc),
-                bashrc_exists=True,
-                staging_dir=str(work),
-                posed=cached.get("posed"),
-                mesh_info=cached.get("mesh_info"),
-                speeds=cached.get("speeds"),
-                output_json_path=str(out_json),
-                mode=PAIRED_MODE,
+            ref_ident = read_reference_identity(ref_dir) or stored_block.get("reference")
+            check = identity_check(ref_key, ref_ident, stored_cand)
+            if check["status"] == IDENTITY_MATCH or allow_foreign_reference:
+                stored_payload = {
+                    **prior,
+                    "mesh_info": {
+                        **(prior.get("mesh_info") or {}),
+                        "solver_identity": _identity_block(check, allow_foreign_reference),
+                    },
+                }
+                work.mkdir(parents=True, exist_ok=True)
+                (work / f"{HULL_NAME}.hull.json").write_text(hull.model_dump_json(indent=2) + "\n")
+                _atomic_write_json(out_json, stored_payload)
+                return CfdMetrics(
+                    valid=True,
+                    error=None,
+                    dry_run=False,
+                    elapsed_s=round(time.monotonic() - t0, 3),
+                    bashrc=str(resolved_bashrc),
+                    bashrc_exists=True,
+                    staging_dir=str(work),
+                    posed=stored_payload.get("posed"),
+                    mesh_info=stored_payload.get("mesh_info"),
+                    speeds=stored_payload.get("speeds"),
+                    output_json_path=str(out_json),
+                    mode=PAIRED_MODE,
+                )
+            here = identity_check(ref_key, ref_ident, host, candidate_note=host_note)
+            if identity_digest(stored_cand) is not None or here["status"] != IDENTITY_MATCH:
+                return _refused(check)
+            # The stored result does not say which binary ran the candidate (it predates the
+            # record), and this host runs the binary that built the reference: run it again here.
+            print(
+                f"paired CFD: the stored result {pair_key} does not record the solver binary that ran "
+                "the candidate; running it again with this host's binary, which built the reference",
+                file=sys.stderr,
             )
+            prior = None
+        elif prior is not None:
+            # Repeats are added to a stored result only if this host's binary ran its other
+            # attempts (or the user accepts a result that does not say).
+            same_binary = host is not None and identity_digest(stored_cand) == host["interfoam_sha256"]
+            if not same_binary and not (allow_foreign_reference and identity_digest(stored_cand) is None):
+                prior = None
+
+    # A finished reference is checked before anything is run on it.
+    if (ref_dir / "meta.json").is_file():
+        check = identity_check(ref_key, read_reference_identity(ref_dir), host, candidate_note=host_note)
+        if check["status"] != IDENTITY_MATCH and not allow_foreign_reference:
+            return _refused(check)
 
     posed: dict[str, Any] | None = None
     try:
@@ -928,6 +1333,12 @@ def evaluate_tier2_cfd_paired(
 
         with contextlib.redirect_stdout(sys.stderr):
             reference = ensure_cfd_reference(baseline_hull, settings, resolved_bashrc, ref_root)
+        # Again, now that the reference is complete: one built or finished here records this
+        # host's binary, one whose stages came from different binaries records none.
+        check = identity_check(ref_key, reference.solver_identity, host, candidate_note=host_note)
+        if check["status"] != IDENTITY_MATCH and not allow_foreign_reference:
+            return _refused(check)
+        with contextlib.redirect_stdout(sys.stderr):
             work.mkdir(parents=True, exist_ok=True)
             (work / f"{HULL_NAME}.hull.json").write_text(hull.model_dump_json(indent=2) + "\n")
             posed = stage_posed_hull_stl(hull, work, hull_name=HULL_NAME)
@@ -1005,6 +1416,9 @@ def evaluate_tier2_cfd_paired(
                 # Difference between the final two means of the baseline continuation. Each
                 # uses tail_steps or half the available history, whichever is shorter.
                 "baseline_drift_N": reference.settle_drift_N,
+                # Which binary built the reference and which ran this candidate (rsi.gates,
+                # cfd_reference_solver).
+                "solver_identity": _identity_block(check, allow_foreign_reference),
                 "settings": asdict(settings),
                 "surface_change": surface_change_report(base_tri, cand_tri),
                 "mesh_move": next(
@@ -1063,14 +1477,18 @@ def evaluate_tier2_cfd_mode(
     mode: str = "paired",
     dry_run: bool = False,
     rerun_flagged: int = DEFAULT_RERUN_FLAGGED,
+    allow_foreign_reference: bool = False,
 ) -> CfdMetrics:
     """Tier 2 CFD in the requested mode. A dry run only stages the cold-start case.
 
-    ``rerun_flagged`` applies to the paired mode only (see ``evaluate_tier2_cfd_paired``).
+    ``rerun_flagged`` and ``allow_foreign_reference`` apply to the paired mode only (see
+    ``evaluate_tier2_cfd_paired``).
     """
     if expected_result_mode(mode, dry_run) == COLD_MODE:
         return evaluate_tier2_cfd(hull, work_dir, baseline, dry_run=dry_run)
-    return evaluate_tier2_cfd_paired(hull, work_dir, baseline, rerun_flagged=rerun_flagged)
+    return evaluate_tier2_cfd_paired(
+        hull, work_dir, baseline, rerun_flagged=rerun_flagged, allow_foreign_reference=allow_foreign_reference
+    )
 
 
 def paired_result_is_assessed(cfd: CfdMetrics, *, stayed: bool = True) -> bool:

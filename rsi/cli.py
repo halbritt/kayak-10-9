@@ -35,6 +35,12 @@ from rsi.promote import (
     promote_candidate,
 )
 
+ALLOW_FOREIGN_CFD_HELP = (
+    "Accept a paired CFD result whose reference was built by another solver binary than the one "
+    "that ran the candidate (different interFoam sha256), or by one that is not recorded. Without "
+    "it such a result fails the gate cfd_reference_solver. Recorded in the summary JSON "
+    "(cfd_reference_solver, foreign_cfd_reference_allowed) and in the follow-up list"
+)
 CFD_MODE_HELP = (
     "Tier 2 CFD: 'paired' compares with the baseline on one mesh from one flow state; "
     "'cold' meshes the hull alone and runs it from rest. Promotion requires paired CFD."
@@ -454,6 +460,9 @@ def compare(
     cfd_mode: Annotated[str, typer.Option("--cfd-mode", help=CFD_MODE_HELP)] = "paired",
     skip_resistance: Annotated[bool, typer.Option("--skip-resistance", help="Skip resistance curve")] = False,
     tier2_n_jobs: Annotated[int, typer.Option("--tier2-n-jobs", help="Capytaine worker threads")] = 12,
+    allow_foreign_cfd_reference: Annotated[
+        bool, typer.Option("--allow-foreign-cfd-reference", help=ALLOW_FOREIGN_CFD_HELP)
+    ] = False,
     emit_json: Annotated[bool, typer.Option("--json", help="Emit JSON to stdout")] = False,
 ) -> None:
     """Compare a candidate hull against baseline v0.2.3 metrics and gates."""
@@ -480,8 +489,10 @@ def compare(
         cfd_mode=cfd_mode,
         skip_resistance=skip_resistance,
         tier2_n_jobs=tier2_n_jobs,
+        allow_foreign_cfd_reference=allow_foreign_cfd_reference,
     )
     payload = {"command": "compare", **report.to_dict()}
+    solver_line = report.cfd_reference_solver_line()
     _emit_output(
         payload,
         out=out,
@@ -491,6 +502,7 @@ def compare(
             f"compare passed={report.passed} promotion_eligible={report.promotion_eligible} "
             f"delta_SR={report.deltas['class_form']['sr_4in_exact']} "
             f"delta_speed_kn={report.deltas['kn_225']['mean_speed_gain_kn']}"
+            + (f"\n{solver_line}" if solver_line else "")
         ),
     )
 
@@ -535,6 +547,9 @@ def promote(
             help="With --apply: apply without the unseen-grid drag check. Recorded in the summary JSON "
             "and in the follow-up list",
         ),
+    ] = False,
+    allow_foreign_cfd_reference: Annotated[
+        bool, typer.Option("--allow-foreign-cfd-reference", help=ALLOW_FOREIGN_CFD_HELP)
     ] = False,
     tier2: Annotated[bool, typer.Option("--tier2", help="Run/verify Tier 2 Capytaine & OpenFOAM")] = False,
     quick_tier2: Annotated[bool, typer.Option("--quick-tier2", help="Use quick Capytaine subset (disallowed for --apply)")] = False,
@@ -603,12 +618,14 @@ def promote(
             refresh_reference_files=refresh_references,
             finalist_verification=finalist_verification,
             skip_unseen_grid_check=skip_unseen_grid_check,
+            allow_foreign_cfd_reference=allow_foreign_cfd_reference,
         )
     except Exception as exc:  # noqa: BLE001
         _err(f"Promotion check failed: {exc}", code=1)
 
     payload = {"command": "promote", **report.to_dict()}
-    follow_up = [report.unseen_grid_line(), *report.follow_up_lines()]
+    solver_line = report.comparison.cfd_reference_solver_line()
+    follow_up = [report.unseen_grid_line(), *([solver_line] if solver_line else []), *report.follow_up_lines()]
     json_on_stdout = emit_json or (out is None and json_out is None)
     _emit_output(
         payload,
@@ -757,6 +774,15 @@ def verify_finalists_cmd(
         int | None,
         typer.Option("--stop-after-passes", help="Stop stage 2 once this many hulls passed the seakeeping gates"),
     ] = None,
+    seakeeping_for_uncleared: Annotated[
+        bool,
+        typer.Option(
+            "--seakeeping-for-uncleared",
+            help="Stage 2 also runs the seakeeping gates and the change against the comparison baseline "
+            "for hulls that did NOT clear the drag bar. Report only: such a hull stays not verified, "
+            "and promote does not accept it",
+        ),
+    ] = False,
     backend: Annotated[
         str,
         typer.Option(
@@ -778,6 +804,10 @@ def verify_finalists_cmd(
     hull's change against the comparison baseline in every gated seakeeping measure. That change
     is reported only: it never fails a hull.
 
+    If no hull cleared the bar, stage 2 has nothing to run: the output says so, with each hull's
+    reason, and the exit code is 0 as for any completed run (read "verified" in the summary).
+    --seakeeping-for-uncleared computes the seakeeping of such hulls anyway, as a report.
+
     promote --apply reads the result: pass it the finalist_verification.json written here.
     """
     from rsi import finalists as fin
@@ -796,6 +826,8 @@ def verify_finalists_cmd(
         _err(f"--stage must be one of {', '.join(fin.STAGES)}, got {stage}", code=2)
     if backend not in fin.BACKENDS:
         _err(f"--backend must be one of {', '.join(fin.BACKENDS)}, got {backend}", code=2)
+    if seakeeping_for_uncleared and stage == "1":
+        _err("--seakeeping-for-uncleared needs stage 2: use --stage all or --stage 2", code=2)
     if top < 1 or cpu_workers < 1 or cpu_threads < 1 or (stop_after_passes is not None and stop_after_passes < 1):
         _err("--top, --cpu-workers, --cpu-threads and --stop-after-passes must be at least 1", code=2)
 
@@ -809,6 +841,7 @@ def verify_finalists_cmd(
             top=top,
             stage=stage,
             stop_after_passes=stop_after_passes,
+            seakeeping_for_uncleared=seakeeping_for_uncleared,
             backend=backend,
             cpu_workers=cpu_workers,
             cpu_threads=cpu_threads,
@@ -819,6 +852,51 @@ def verify_finalists_cmd(
         _err(f"verify-finalists failed: {exc}", code=1)
     lines = fin.summary_lines(summary) + [f"wrote {Path(summary['out_dir']) / fin.SUMMARY_FILE}"]
     typer.echo(json.dumps(summary, indent=2, allow_nan=False) if emit_json else "\n".join(lines))
+
+
+@app.command("stamp-cfd-reference")
+def stamp_cfd_reference_cmd(
+    reference_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--reference-dir",
+            help="A paired-CFD reference directory (cfdref_<key>). Default: the reference of the "
+            "baseline now in the repository, under the reference root",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Overwrite an identity that names another binary, or stamp with another OpenFOAM path"),
+    ] = False,
+    emit_json: Annotated[bool, typer.Option("--json", help="Emit the result as JSON")] = False,
+) -> None:
+    """Record THIS host's solver binary in an existing paired-CFD reference (its meta.json).
+
+    For a reference built before the solver identity was recorded: such a reference is "unknown"
+    and promote/compare refuse its results without --allow-foreign-cfd-reference. Run this on the
+    host that built the reference, with the OpenFOAM installation that built it. It records what
+    this host runs now (interFoam sha256, Build string, package, platform, hostname) and cannot
+    tell whether that binary is the one that ran then: that is yours to know. A reference copied
+    to another host keeps the stamp, and is then refused there as built by a different binary.
+    """
+    from rsi.paired_cfd import current_reference_key, resolve_cfd_reference_root, stamp_reference_identity
+
+    if reference_dir is None:
+        reference_dir = resolve_cfd_reference_root() / current_reference_key(load_baseline_reference())
+    try:
+        result = stamp_reference_identity(reference_dir, force=force)
+    except (ValueError, RuntimeError, OSError) as exc:
+        _err(f"stamp-cfd-reference failed: {exc}", code=1)
+    ident = result["solver_identity"]
+    if emit_json:
+        typer.echo(json.dumps({"command": "stamp-cfd-reference", **result}, indent=2, allow_nan=False))
+        return
+    typer.echo(
+        f"{result['reference_dir']}: "
+        + ("recorded" if result["changed"] else "already records")
+        + f" interFoam sha256 {ident['interfoam_sha256']} (Build {ident.get('build')}, {ident.get('package')}, "
+        f"{ident.get('platform')}, host {ident.get('hostname')})"
+    )
 
 
 if __name__ == "__main__":

@@ -17,6 +17,12 @@ top of a campaign ledger, or the hull files given as ``candidates``.
 
 ``verify_finalists`` runs both and writes a summary that names, per hull, what was checked and
 what was not. A hull whose seakeeping was not run is never reported as verified.
+
+When no hull cleared the bar, stage 2 has nothing to run. The log, the summary lines and the
+summary JSON then say so, with each hull's reason, and the summary does not list stage 2 as run
+(``stages_run``, ``stage2_status``; per hull ``stage2`` and ``stage2_not_run_reason``).
+``seakeeping_for_uncleared`` runs the seakeeping gates and the change against the comparison
+baseline for those hulls as well. That is a report: such a hull stays "not verified".
 """
 
 from __future__ import annotations
@@ -1192,6 +1198,7 @@ def run_stage2(
     baseline: Any,
     *,
     stop_after_passes: int | None = None,
+    seakeeping_for_uncleared: bool = False,
     n_jobs: int = 8,
     seakeeping_fn: Callable[[Path, Path, Any, int], Any] = _default_seakeeping_fn,
     gate_fn: Callable[[dict[str, Any], Any, Any], Any] = _default_gate_fn,
@@ -1202,18 +1209,43 @@ def run_stage2(
     ``baseline`` is the repository's baseline reference: the gates are the repository's (the Epic
     18X floor). Each checked hull also gets its change against the comparison baseline of stage 1
     in every gated measure; that change is reported and decides nothing.
+
+    A hull that did not clear the bar is not eligible: it is listed under ``not_eligible`` with
+    its reason, and when no hull is eligible the log says that nothing was run.
+    ``seakeeping_for_uncleared`` runs the same gates and the same change report for those hulls
+    after the eligible ones. Their records carry ``report_only`` and are kept out of ``passed``
+    and ``failed`` (see ``report_only_passed`` and ``report_only_failed``); they do not count
+    towards ``stop_after_passes``.
     """
     if stop_after_passes is not None and stop_after_passes < 1:
         raise ValueError("stop_after_passes must be at least 1")
     survivors = [r for r in stage1["finalists"] if r["clears_bar"]]
+    uncleared = [r for r in stage1["finalists"] if not r["clears_bar"]]
+    not_eligible = [{"candidate_id": r["candidate_id"], "reason": not_cleared_reason(r)} for r in uncleared]
+    if not survivors:
+        log(
+            f"stage 2: NO ELIGIBLE HULL: none of the {len(stage1['finalists'])} finalist(s) cleared the "
+            "stage-1 drag bar, so the seakeeping gates are not run for verification"
+        )
+    for item in not_eligible:
+        log(f"  {item['candidate_id']}: not eligible for stage 2: {item['reason']}")
+    if uncleared:
+        log(
+            "stage 2: --seakeeping-for-uncleared: seakeeping of the hull(s) above is run as a REPORT ONLY; "
+            "they stay not verified"
+            if seakeeping_for_uncleared
+            else "stage 2: seakeeping numbers for the hull(s) above without clearing the bar: --seakeeping-for-uncleared (report only)"
+        )
     checked: list[dict[str, Any]] = []
     not_run: list[dict[str, str]] = []
     passes = 0
     comparison: dict[str, Any] | None = None
     against_repo = bool(stage1["baseline"].get("is_repository_baseline", True))
-    for row in survivors:
+    for row, report_only in [(r, False) for r in survivors] + (
+        [(r, True) for r in uncleared] if seakeeping_for_uncleared else []
+    ):
         cid = row["candidate_id"]
-        if stop_after_passes is not None and passes >= stop_after_passes:
+        if not report_only and stop_after_passes is not None and passes >= stop_after_passes:
             not_run.append({"candidate_id": cid, "reason": f"stopped after {stop_after_passes} seakeeping pass(es)"})
             continue
         if comparison is None:
@@ -1222,7 +1254,7 @@ def run_stage2(
             )
             if comparison["error"]:
                 log(f"  NOTE: no seakeeping change against the comparison baseline: {comparison['error']}")
-        log(f"stage 2: seakeeping gates for {cid}")
+        log(f"stage 2: seakeeping gates for {cid}" + (" (REPORT ONLY: it did not clear the drag bar)" if report_only else ""))
         seak = seakeeping_fn(Path(row["hull_path"]), Path(out_dir) / "seakeeping" / cid, baseline, n_jobs)
         entry = ledger_by_cid.get(cid)
         metrics_source = "ledger"
@@ -1264,6 +1296,8 @@ def run_stage2(
         )
         rec = {
             "candidate_id": cid,
+            # True: the hull did not clear the drag bar; this is a report and verifies nothing.
+            "report_only": report_only,
             "seakeeping_valid": bool(seak.valid),
             "seakeeping_error": seak.error,
             "passed": passed,
@@ -1278,10 +1312,11 @@ def run_stage2(
             "seakeeping_vs_baseline": changes,
         }
         checked.append(rec)
-        passes += int(passed)
+        passes += int(passed and not report_only)
         log(
             f"  {cid}: seakeeping {'PASSED' if passed else 'FAILED'}"
-            f" violations={[v['gate'] for v in rec['violations']]}"
+            + (" (report only; NOT VERIFIED: it did not clear the drag bar)" if report_only else "")
+            + f" violations={[v['gate'] for v in rec['violations']]}"
             f" irregular_points_repaired={len(rec['irregular_points_repaired'])}"
         )
         if changes is not None:
@@ -1291,7 +1326,11 @@ def run_stage2(
             log(f"  {cid}: worst per measure: {worst_changes_text(changes['worst']) or 'nothing to compare'}")
     return {
         "stage": 2,
+        # The hulls stage 2 verifies: those that cleared the bar, in ranking order.
         "order": [r["candidate_id"] for r in survivors],
+        "eligible": [r["candidate_id"] for r in survivors],
+        "not_eligible": not_eligible,
+        "seakeeping_for_uncleared": bool(seakeeping_for_uncleared),
         "stop_after_passes": stop_after_passes,
         "gates_reference": {
             "design_hash": getattr(baseline, "design_hash", None),
@@ -1304,8 +1343,10 @@ def run_stage2(
         ),
         "baseline_seakeeping_rows": None if comparison is None else comparison["rows"],
         "checked": checked,
-        "passed": [c["candidate_id"] for c in checked if c["passed"]],
-        "failed": [c["candidate_id"] for c in checked if not c["passed"]],
+        "passed": [c["candidate_id"] for c in checked if c["passed"] and not c["report_only"]],
+        "failed": [c["candidate_id"] for c in checked if not c["passed"] and not c["report_only"]],
+        "report_only_passed": [c["candidate_id"] for c in checked if c["passed"] and c["report_only"]],
+        "report_only_failed": [c["candidate_id"] for c in checked if not c["passed"] and c["report_only"]],
         "not_run": not_run,
     }
 
@@ -1316,10 +1357,25 @@ def run_stage2(
 
 STAGE1_ONLY_REASON = "stage 2 was not requested (--stage 1)"
 NOT_CLEARED_REASON = "did not clear the drag bar in stage 1"
+REPORT_ONLY_NOTE = "report only (--seakeeping-for-uncleared): the hull did not clear the drag bar and is NOT verified"
 
 
-def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None) -> dict[str, Any]:
-    """Per hull: whether it cleared the bar, whether seakeeping passed, or why it was not run."""
+def not_cleared_reason(row: dict[str, Any]) -> str:
+    """Why a stage-1 row is not eligible for stage 2: the bar checks it failed (grid family, speed
+    and pose of each)."""
+    failures = [str(f) for f in (row.get("bar_failures") or [])]
+    return NOT_CLEARED_REASON + (f": {'; '.join(failures)}" if failures else "")
+
+
+def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None, *, stage: str = "all") -> dict[str, Any]:
+    """Per hull: whether it cleared the bar, whether seakeeping passed, or why it was not run.
+
+    ``stage`` is what the invocation asked for ("all", "1" or "2"). ``stages_run`` lists the
+    stages that did work in this invocation: stage 1 unless its ranking was read back
+    (``stage="2"``), and stage 2 only if the seakeeping of at least one hull was computed.
+    ``stage2_status`` says which: "run", "report_only" (only hulls that did not clear the bar,
+    with seakeeping_for_uncleared), "no_eligible_hull" or "not_requested".
+    """
     checked = {c["candidate_id"]: c for c in (stage2 or {}).get("checked", [])}
     skipped = {s["candidate_id"]: s["reason"] for s in (stage2 or {}).get("not_run", [])}
     hulls: list[dict[str, Any]] = []
@@ -1335,6 +1391,11 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None) -> dict
             "clears_by_family": row.get("clears_by_family"),
             "worst_dnet_at_gain_speed_N": row.get("worst_dnet_at_gain_speed_N"),
             "bar_failures": row.get("bar_failures", []),
+            # "run": the seakeeping gates were run to verify this hull. "report_only": they were run
+            # although it did not clear the bar, and verify nothing. "not_run": not run, see
+            # stage2_not_run_reason.
+            "stage2": "not_run",
+            "stage2_not_run_reason": None,
             "seakeeping": "not_run",
             "seakeeping_not_run_reason": None,
             "seakeeping_violations": [],
@@ -1342,11 +1403,28 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None) -> dict
             # Worst change per gated measure against the comparison baseline. Reported only.
             "seakeeping_worst_vs_baseline": None,
         }
-        if not row["clears_bar"]:
+        if not row["clears_bar"] and cid in checked:
+            # Run on request for a hull that is not eligible: reported, never "passed"/"failed".
+            c = checked[cid]
+            not_deciding = list(c.get("violations_not_deciding") or [])
+            item["stage2"] = "report_only"
+            item["seakeeping"] = "report_only_passed" if c["passed"] else "report_only_failed"
+            item["seakeeping_violations"] = [v["gate"] for v in c["violations"] if v["gate"] not in not_deciding]
+            item["violations_not_deciding"] = not_deciding
+            item["irregular_points_repaired"] = c["irregular_points_repaired"]
+            item["seakeeping_worst_vs_baseline"] = (c.get("seakeeping_vs_baseline") or {}).get("worst")
+            why = c["seakeeping_error"] or ", ".join(item["seakeeping_violations"]) or "invalid"
+            item["verdict"] = (
+                f"not resolved on unseen grids ({not_cleared_reason(row)}); NOT VERIFIED. Seakeeping gates, "
+                f"{REPORT_ONLY_NOTE}: " + ("passed" if c["passed"] else f"FAILED ({why})")
+            )
+        elif not row["clears_bar"]:
             item["seakeeping_not_run_reason"] = NOT_CLEARED_REASON
-            item["verdict"] = "not resolved on unseen grids; seakeeping not run"
+            item["stage2_not_run_reason"] = not_cleared_reason(row)
+            item["verdict"] = f"not resolved on unseen grids ({not_cleared_reason(row)}); seakeeping not run"
         elif cid in checked:
             c = checked[cid]
+            item["stage2"] = "run"
             item["seakeeping"] = "passed" if c["passed"] else "failed"
             not_deciding = list(c.get("violations_not_deciding") or [])
             item["seakeeping_violations"] = [v["gate"] for v in c["violations"] if v["gate"] not in not_deciding]
@@ -1366,12 +1444,46 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None) -> dict
         else:
             reason = skipped.get(cid, STAGE1_ONLY_REASON)
             item["seakeeping_not_run_reason"] = reason
+            item["stage2_not_run_reason"] = reason
             item["verdict"] = f"clears the drag bar in both poses; seakeeping NOT RUN ({reason}); not verified"
         hulls.append(item)
+    ran = [h["candidate_id"] for h in hulls if h["stage2"] == "run"]
+    report_only = [h["candidate_id"] for h in hulls if h["stage2"] == "report_only"]
+    cleared = [h["candidate_id"] for h in hulls if h["clears_bar"]]
+    if stage2 is None:
+        stage2_status, stage2_note = "not_requested", STAGE1_ONLY_REASON
+    elif ran:
+        stage2_status = "run"
+        stage2_note = f"seakeeping gates run for {len(ran)} of {len(cleared)} hull(s) that cleared the drag bar"
+    else:
+        # stop_after_passes is at least 1, so the first hull that cleared the bar always runs:
+        # nothing ran because no hull cleared it.
+        stage2_status = "report_only" if report_only else "no_eligible_hull"
+        stage2_note = (
+            f"stage 2 had NO ELIGIBLE HULL: none of the {len(hulls)} finalist(s) cleared the stage-1 drag "
+            "bar, so no seakeeping gate was run for verification and nothing is verified"
+        )
+        stage2_note += (
+            f". Seakeeping was computed as a report only (--seakeeping-for-uncleared) for: {', '.join(report_only)}"
+            if report_only
+            else ". --seakeeping-for-uncleared computes seakeeping for such hulls as a report only"
+        )
     return {
         "command": "verify-finalists",
         "campaign_dir": stage1["campaign_dir"],
-        "stages_run": [1] + ([2] if stage2 is not None else []),
+        "stages_requested": {"all": [1, 2], "1": [1], "2": [2]}[stage],
+        # Stages that did work in this invocation (see the docstring).
+        "stages_run": ([] if stage == "2" else [1]) + ([2] if ran or report_only else []),
+        "stage1_source": "read back from the ranking in the output directory (--stage 2)" if stage == "2" else "computed",
+        "stage2_status": stage2_status,
+        "stage2_note": stage2_note,
+        "stage2_run_for": ran,
+        "stage2_report_only_for": report_only,
+        "stage2_not_run_for": [
+            {"candidate_id": h["candidate_id"], "reason": h["stage2_not_run_reason"]}
+            for h in hulls
+            if h["stage2"] == "not_run"
+        ],
         "baseline": stage1["baseline"],
         "selection": stage1.get("selection"),
         "bar": stage1["bar"],
@@ -1384,6 +1496,12 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None) -> dict
             {"candidate_id": h["candidate_id"], "reason": h["seakeeping_not_run_reason"]}
             for h in hulls
             if h["seakeeping"] == "not_run"
+        ],
+        # Hulls that did not clear the bar whose seakeeping was run on request. Not verified.
+        "seakeeping_report_only": [
+            {"candidate_id": h["candidate_id"], "gates": "passed" if h["seakeeping"] == "report_only_passed" else "failed"}
+            for h in hulls
+            if h["stage2"] == "report_only"
         ],
         "verified": [h["candidate_id"] for h in hulls if h["clears_bar"] and h["seakeeping"] == "passed"],
         "hulls": hulls,
@@ -1409,13 +1527,18 @@ def summary_lines(summary: dict[str, Any]) -> list[str]:
         worst = h.get("seakeeping_worst_vs_baseline")
         if worst:
             line += f" | worst against the baseline (reported, not a gate): {worst_changes_text(worst)}"
-        elif h.get("seakeeping") in ("passed", "failed"):
+        elif h.get("seakeeping") in ("passed", "failed", "report_only_passed", "report_only_failed"):
             line += " | change against the baseline: not available"
         lines.append(line)
+    if summary.get("stage2_status") in ("no_eligible_hull", "report_only"):
+        lines.append(summary["stage2_note"])
+    report_only = summary.get("seakeeping_report_only") or []
     lines.append(
         f"cleared bar: {len(summary['cleared_bar'])}/{len(summary['hulls'])}; "
         f"seakeeping passed: {len(summary['seakeeping_passed'])}, failed: {len(summary['seakeeping_failed'])}, "
-        f"not run: {len(summary['seakeeping_not_run'])}; verified: {summary['verified'] or 'none'}"
+        f"not run: {len(summary['seakeeping_not_run'])}"
+        + (f", report only (not verified): {len(report_only)}" if report_only else "")
+        + f"; verified: {summary['verified'] or 'none'}"
     )
     return lines
 
@@ -1464,6 +1587,7 @@ def verify_finalists(
     top: int = 10,
     stage: str = "all",
     stop_after_passes: int | None = None,
+    seakeeping_for_uncleared: bool = False,
     backend: str = "auto",
     cpu_workers: int = 3,
     cpu_threads: int = 3,
@@ -1480,6 +1604,12 @@ def verify_finalists(
     ``out_dir`` and runs only the seakeeping gates. ``baseline_hull`` replaces the repository
     baseline as the hull the finalists are compared with; ``candidates`` are hull files to verify
     instead of the ledger's top (``campaign_dir`` may then be None, with ``out_dir`` given).
+
+    When no hull cleared the stage-1 bar, stage 2 runs nothing; the summary says so
+    (``stage2_status`` "no_eligible_hull", each hull's ``stage2_not_run_reason``) and the call
+    returns normally, as it does when stage 1 and 2 are run together. ``seakeeping_for_uncleared``
+    also runs the seakeeping gates and the change report for the hulls that did not clear the bar,
+    as a report: none of them is verified by it.
     """
     if stage not in STAGES:
         raise ValueError(f"stage must be one of {', '.join(STAGES)}, got {stage!r}")
@@ -1487,6 +1617,8 @@ def verify_finalists(
         raise ValueError("Give a campaign directory or at least one candidate hull file")
     if campaign_dir is None and out_dir is None:
         raise ValueError("An output directory is needed when no campaign directory is given")
+    if seakeeping_for_uncleared and stage == "1":
+        raise ValueError("seakeeping_for_uncleared needs stage 2 (stage 'all' or '2')")
     campaign_dir = Path(campaign_dir) if campaign_dir is not None else None
     out = Path(out_dir) if out_dir is not None else campaign_dir / "finalist_verification"  # type: ignore[operator]
     out.mkdir(parents=True, exist_ok=True)
@@ -1529,13 +1661,14 @@ def verify_finalists(
             out,
             baseline,
             stop_after_passes=stop_after_passes,
+            seakeeping_for_uncleared=seakeeping_for_uncleared,
             n_jobs=tier2_n_jobs,
             seakeeping_fn=seakeeping_fn,
             gate_fn=gate_fn,
             log=log,
         )
 
-    summary = build_summary(stage1, stage2)
+    summary = build_summary(stage1, stage2, stage=stage)
     summary["out_dir"] = str(out)
     _write_json(out / SUMMARY_FILE, summary)
     return summary

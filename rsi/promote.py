@@ -31,12 +31,17 @@ from rsi.fidelity import (
 from rsi.gates import RACE_PACE_POWERS_W, GateReport, evaluate_gates
 from rsi.genome import DesignSpace, hull_to_vector
 from rsi.paired_cfd import (
+    ALLOW_FOREIGN_FLAG,
     DEFAULT_RERUN_FLAGGED,
+    IDENTITY_MATCH,
     PAIRED_MODE,
+    allow_foreign_reference,
+    clear_foreign_allowance,
     current_reference_key,
     evaluate_tier2_cfd_mode,
     expected_result_mode,
     paired_result_is_assessed,
+    result_identity_status,
 )
 
 
@@ -447,8 +452,15 @@ def _lookup_verified_tier2_cache(
     cfd_result_mode: str | None = None,
     paired_reference: str | None = None,
     paired_branch_check: str | None = None,
+    paired_solver_check: bool = False,
 ) -> tuple[SeakeepingMetrics | None, CfdMetrics | None]:
     """Safely look up cached Tier 2 artifacts matching exact design_hash.
+
+    ``paired_solver_check`` refuses a paired result that does not record the same solver binary
+    for the reference and for the candidate's run (``rsi.paired_cfd.result_identity_status``), so
+    that the evaluation decides again with the reference as it is now. Without it such a result
+    comes back and the gates name it (cfd_reference_solver). A stored result never brings an
+    earlier invocation's --allow-foreign-cfd-reference with it.
 
     ``paired_branch_check`` restricts a paired result by its branch-change verdict
     (``rsi.paired_cfd.paired_result_is_assessed``): "checked" refuses a result stored before the
@@ -466,6 +478,8 @@ def _lookup_verified_tier2_cache(
         if c.mode == PAIRED_MODE and paired_reference is not None:
             if (c.mesh_info or {}).get("reference") != paired_reference:
                 return False
+        if c.mode == PAIRED_MODE and paired_solver_check and result_identity_status(c)["status"] != IDENTITY_MATCH:
+            return False
         if c.mode == PAIRED_MODE and paired_branch_check is not None:
             return paired_result_is_assessed(c, stayed=paired_branch_check == "stayed")
         return True
@@ -498,7 +512,7 @@ def _lookup_verified_tier2_cache(
             pass
 
     if seak_found is not None and cfd_found is not None:
-        return seak_found, cfd_found
+        return seak_found, clear_foreign_allowance(cfd_found)
 
     # Check direct work_dir, evaluate/<hash16>/, and compare/<hash16>/ when candidate.hull.json matches design_hash
     hash16 = design_hash.split(":")[-1][:16]
@@ -573,7 +587,26 @@ def _lookup_verified_tier2_cache(
         except Exception:  # noqa: BLE001
             continue
 
-    return seak_found, cfd_found
+    return seak_found, clear_foreign_allowance(cfd_found) if cfd_found is not None else None
+
+
+def cfd_reference_solver_report(cfd: CfdMetrics | None, override_requested: bool) -> dict[str, Any] | None:
+    """For the summary JSON: whether a paired CFD result's reference and candidate run share one
+    solver binary, both digests, and whether --allow-foreign-cfd-reference was asked for and used.
+    None when there is no paired result."""
+    if cfd is None or cfd.mode != PAIRED_MODE or cfd.dry_run:
+        return None
+    verdict = result_identity_status(cfd)
+    return {
+        "status": verdict["status"],
+        "reference_key": verdict["reference_key"],
+        "reference_interfoam_sha256": verdict["reference_interfoam_sha256"],
+        "candidate_interfoam_sha256": verdict["candidate_interfoam_sha256"],
+        "detail": verdict["detail"],
+        "override_requested": bool(override_requested),
+        # The override decided something only where the identities do not match.
+        "override_used": bool(verdict["allowed"]),
+    }
 
 
 @dataclass(frozen=True)
@@ -595,6 +628,21 @@ class ComparisonReport:
     diagnostic: DiagnosticReport
     deltas: dict[str, Any]
     baseline_ref: BaselineReference | None = None
+    # Paired CFD only: did one solver binary build the reference and run the candidate
+    # (cfd_reference_solver_report). "override_used" records --allow-foreign-cfd-reference.
+    cfd_reference_solver: dict[str, Any] | None = None
+
+    def cfd_reference_solver_line(self) -> str | None:
+        chk = self.cfd_reference_solver
+        if chk is None:
+            return None
+        line = f"paired-CFD reference solver: {str(chk['status']).upper()}"
+        if chk["override_used"]:
+            line += f" (ACCEPTED with {ALLOW_FOREIGN_FLAG})"
+        return (
+            f"{line}: reference interFoam sha256 {chk['reference_interfoam_sha256'] or 'not recorded'}, "
+            f"candidate run {chk['candidate_interfoam_sha256'] or 'not recorded'}"
+        )
 
     def to_dict(self) -> dict[str, Any]:
         base_section: dict[str, Any] = {"design_hash": self.baseline_design_hash}
@@ -632,6 +680,8 @@ class ComparisonReport:
             "tier2_complete": self.tier2_complete,
             "tier2_passed": self.tier2_passed,
             "promotion_eligible": self.promotion_eligible,
+            "cfd_reference_solver": self.cfd_reference_solver,
+            "foreign_cfd_reference_allowed": bool((self.cfd_reference_solver or {}).get("override_used")),
             "candidate": {
                 "design_hash": self.design_hash,
                 "path": self.candidate_path,
@@ -696,6 +746,8 @@ class PromotionReport:
             "reference_refresh": self.reference_refresh,
             "unseen_grid_check": self.unseen_grid_check,
             "unseen_grid_check_skipped": bool(self.unseen_grid_check.get("skipped")),
+            "cfd_reference_solver": comp_dict["cfd_reference_solver"],
+            "foreign_cfd_reference_allowed": comp_dict["foreign_cfd_reference_allowed"],
             "comparison": comp_dict,
             "gates": comp_dict["gates"],
             "deltas": comp_dict["deltas"],
@@ -933,8 +985,14 @@ def compare_candidate(
     metrics: CandidateMetrics | None = None,
     seakeeping: SeakeepingMetrics | None = None,
     cfd: CfdMetrics | None = None,
+    allow_foreign_cfd_reference: bool = False,
 ) -> ComparisonReport:
-    """Evaluate (or accept precomputed) Tier 0/1 & optional Tier 2 metrics and compute deltas."""
+    """Evaluate (or accept precomputed) Tier 0/1 & optional Tier 2 metrics and compute deltas.
+
+    A paired CFD result passes the gates only if one solver binary built the reference and ran
+    the candidate. ``allow_foreign_cfd_reference`` accepts a result where that is not so or not
+    known; the report records it (``cfd_reference_solver``).
+    """
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
     d_hash = candidate_hull.design_hash()
@@ -971,6 +1029,9 @@ def compare_candidate(
             # Tier 2 is being run here, so a paired result that is flagged or unassessed goes back
             # to the evaluation, which repeats flagged speeds up to cfd_rerun_flagged times.
             paired_branch_check="stayed",
+            # With the override a stored result is taken as it is; without it, one that does not
+            # show a single solver binary goes back to the evaluation.
+            paired_solver_check=not allow_foreign_cfd_reference,
         )
         if eff_seak is None:
             eff_seak = (
@@ -995,9 +1056,13 @@ def compare_candidate(
                     mode=cfd_mode,
                     dry_run=cfd_dry_run,
                     rerun_flagged=cfd_rerun_flagged,
+                    allow_foreign_reference=allow_foreign_cfd_reference,
                 )
             )
 
+    if eff_cfd is not None:
+        # The override is this invocation's: applied here, and never inherited from a stored result.
+        eff_cfd = allow_foreign_reference(eff_cfd) if allow_foreign_cfd_reference else clear_foreign_allowance(eff_cfd)
     gate_report = evaluate_gates(eval_metrics, baseline, seakeeping=eff_seak, cfd=eff_cfd)
     space = DesignSpace.default()
     vec: list[float] | None = None
@@ -1046,6 +1111,7 @@ def compare_candidate(
         diagnostic=diagnostic,
         deltas=deltas,
         baseline_ref=baseline,
+        cfd_reference_solver=cfd_reference_solver_report(eff_cfd, allow_foreign_cfd_reference),
     )
 
 
@@ -1278,6 +1344,7 @@ def promote_candidate(
     reference_runner: ReferenceRunner | None = None,
     finalist_verification: Path | None = None,
     skip_unseen_grid_check: bool = False,
+    allow_foreign_cfd_reference: bool = False,
 ) -> PromotionReport:
     """Safely check and optionally apply a verified candidate hull to hull/kayak-10-9.hull.json.
 
@@ -1290,6 +1357,11 @@ def promote_candidate(
     design hash cleared the drag bar in both poses against the hull now in the repository (see
     ``unseen_grid_check``). ``skip_unseen_grid_check`` applies without it and is recorded in the
     report. A dry run reports the state of the check and refuses nothing.
+
+    A paired CFD result whose reference was built by another solver binary than the one that ran
+    the candidate, or by an unrecorded one, fails the gates (cfd_reference_solver), so nothing is
+    applied on it. ``allow_foreign_cfd_reference`` accepts it; the report records that
+    (``cfd_reference_solver``, ``foreign_cfd_reference_allowed``) and the follow-up list names it.
     """
     if apply and dry_run:
         raise ValueError("Cannot pass both dry_run=True and apply=True")
@@ -1342,6 +1414,7 @@ def promote_candidate(
         metrics=metrics,
         seakeeping=eff_seak,
         cfd=eff_cfd,
+        allow_foreign_cfd_reference=allow_foreign_cfd_reference,
     )
 
     if probe_info is not None:
@@ -1459,6 +1532,31 @@ def promote_candidate(
         if grid_check["skipped"]
         else " It cleared the unseen-grid drag bar in both poses against the previous baseline."
     )
+    solver_chk = comp.cfd_reference_solver or {}
+    if solver_chk.get("override_used"):
+        follow_up.insert(
+            0,
+            {
+                "item": "paired-CFD reference solver",
+                "paths": [str(target_hull_path)],
+                "status": "accepted",
+                "why": (
+                    f"the hull was applied with {ALLOW_FOREIGN_FLAG}: the paired-CFD reference's solver "
+                    f"identity is {solver_chk.get('status')} (reference interFoam sha256 "
+                    f"{solver_chk.get('reference_interfoam_sha256') or 'not recorded'}, candidate run "
+                    f"{solver_chk.get('candidate_interfoam_sha256') or 'not recorded'}), so the CFD drag "
+                    "difference may be between two solver binaries. Repeat the paired CFD on one host"
+                ),
+                "commands": [
+                    f"python -m rsi compare --candidate {target_hull_path} --tier2 "
+                    f"(with the previous baseline, {backup_path}, in place)"
+                ],
+            },
+        )
+        applied_reason += (
+            f" The paired-CFD reference's solver identity is {str(solver_chk.get('status')).upper()} and was "
+            f"ACCEPTED ({ALLOW_FOREIGN_FLAG})."
+        )
 
     return PromotionReport(
         candidate_path=str(candidate_path),
@@ -1483,6 +1581,7 @@ __all__ = [
     "PromotionReport",
     "augment_metrics_dict",
     "build_hydro_3load_payload",
+    "cfd_reference_solver_report",
     "compare_candidate",
     "follow_up_lines",
     "genome_default_mismatches",

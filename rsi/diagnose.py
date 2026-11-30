@@ -1059,6 +1059,22 @@ def diagnose_candidate(
                 ("cfd_missing_", "cfd_settled_")
             ):
                 code = g_id if g_id in ("cfd_valid", "cfd_dry_run") else "cfd_metrics_incomplete"
+            elif g_id == "cfd_reference_solver":
+                # The reference and the candidate's run came from different (or unrecorded) solver
+                # binaries: that says nothing about the hull, so no parameter is blamed.
+                items.append(
+                    DiagnosticItem(
+                        code="cfd_reference_solver",
+                        source="cfd",
+                        gate=g_id,
+                        severity="error",
+                        groups=(),
+                        parameters=(),
+                        message=v.message,
+                        margin=margin,
+                    )
+                )
+                continue
             elif g_id.startswith("cfd_no_measurement_"):
                 # The run left the baseline's flow state: nothing was learned about the hull, so
                 # no parameter is blamed and no direction is proposed.

@@ -397,6 +397,33 @@ def test_cli_compare_and_promote_gating() -> None:
     assert Path("hull/kayak-10-9.hull.json").read_bytes() == base_bytes
 
 
+def test_allow_foreign_cfd_reference_reaches_promote_and_compare(monkeypatch) -> None:
+    """--allow-foreign-cfd-reference is off unless given, on promote and on compare."""
+    import rsi.cli as cli
+
+    seen: list[tuple[str, bool]] = []
+
+    def fake_promote(candidate, work, **kwargs):
+        seen.append(("promote", kwargs["allow_foreign_cfd_reference"]))
+        raise RuntimeError("stop here")
+
+    class _Stop(Exception):
+        pass
+
+    def fake_compare(hull, baseline, work, **kwargs):
+        seen.append(("compare", kwargs["allow_foreign_cfd_reference"]))
+        raise _Stop
+
+    monkeypatch.setattr(cli, "promote_candidate", fake_promote)
+    monkeypatch.setattr(cli, "compare_candidate", fake_compare)
+    tail = ["--candidate", "hull/kayak-10-9.hull.json", "--work-dir", str(TEST_WORK_ROOT / "foreign")]
+    assert RUNNER.invoke(app, ["promote", *tail, "--dry-run"]).exit_code == 1
+    assert RUNNER.invoke(app, ["promote", *tail, "--dry-run", "--allow-foreign-cfd-reference"]).exit_code == 1
+    assert isinstance(RUNNER.invoke(app, ["compare", *tail]).exception, _Stop)
+    assert isinstance(RUNNER.invoke(app, ["compare", *tail, "--allow-foreign-cfd-reference"]).exception, _Stop)
+    assert seen == [("promote", False), ("promote", True), ("compare", False), ("compare", True)]
+
+
 def test_promote_passes_the_cfd_repeat_count_on(monkeypatch) -> None:
     """--cfd-rerun-flagged reaches promote_candidate; the default is one repeat."""
     import rsi.cli as cli
