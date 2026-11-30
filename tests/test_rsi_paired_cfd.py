@@ -341,6 +341,14 @@ _SOLVER_REPORTED = {
 }
 
 
+
+def _turns_reported(metrics) -> dict:
+    """The readings of the two entry gates of gates versions up to 15, reported since version 16."""
+    return {
+        "fwd_wl_turn_deg": float(metrics.fwd_wl_max_turn_deg),
+        "entry_zone_turn_deg": float(metrics.entry_zone_max_turn_deg),
+    }
+
 def _identity(sha: str, **extra) -> dict:
     """A solver identity as rsi.paired_cfd.solver_identity returns it. Build, package and path are
     those both hosts shared on 2026-11-29: only the digest tells the binaries apart."""
@@ -396,7 +404,12 @@ def test_paired_result_is_judged_on_its_difference_not_on_absolute_drag(baseline
         for gate in ("drag_delta", "settled")
         for speed in (5.5, 6.2)
     }
-    assert report.reported == {"cfd_baseline_drift_5.5kn_N": 0.0, "cfd_baseline_drift_6.2kn_N": 0.0, **_SOLVER_REPORTED}
+    assert report.reported == {
+        "cfd_baseline_drift_5.5kn_N": 0.0,
+        "cfd_baseline_drift_6.2kn_N": 0.0,
+        **_SOLVER_REPORTED,
+        **_turns_reported(metrics),
+    }
     assert gates["cfd_drag_delta_5.5kn"] == pytest.approx(CFD_PAIRED_DRAG_TOL_N + 0.10)
     assert gates["cfd_drag_delta_6.2kn"] == pytest.approx(CFD_PAIRED_DRAG_TOL_N - 0.02)
     assert not [v for v in report.violations if v.gate.startswith("cfd_")]
@@ -432,6 +445,7 @@ def test_baseline_drift_is_reported_and_does_not_fail_the_result(baseline_and_me
         "cfd_baseline_drift_5.5kn_N": CFD_PAIRED_DRIFT_TOL_N,
         "cfd_baseline_drift_6.2kn_N": -0.87,
         **_SOLVER_REPORTED,
+        **_turns_reported(metrics),
     }
     assert report.to_dict()["reported"]["cfd_baseline_drift_6.2kn_N"] == -0.87
     diagnosis = diagnose_candidate(metrics, report, cfd=cfd)
@@ -460,7 +474,7 @@ def test_paired_result_without_finite_reference_drift_reports_it_as_unmeasured(b
         if info is None
         else _SOLVER_REPORTED
     )
-    expected = {"cfd_baseline_drift_5.5kn_N": None, "cfd_baseline_drift_6.2kn_N": None, **solver}
+    expected = {"cfd_baseline_drift_5.5kn_N": None, "cfd_baseline_drift_6.2kn_N": None, **solver, **_turns_reported(metrics)}
     assert report.reported == expected
     assert report.to_dict()["reported"] == expected
 
@@ -832,6 +846,7 @@ def test_a_run_that_left_the_baselines_flow_state_is_no_measurement_and_never_pa
         "cfd_branch_change_6.2kn": 0.0,
         "cfd_attempts_6.2kn": 1.0,
         **_SOLVER_REPORTED,
+        **_turns_reported(metrics),
     }
     json.dumps(report.to_dict(), allow_nan=False)
     # a flagged run that is also "still moving" is named once, as what it is
