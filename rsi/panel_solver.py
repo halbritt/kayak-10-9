@@ -96,6 +96,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as _wait_all
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 import gc
 import math
 import os
@@ -376,6 +377,59 @@ def _panel_edges(xp: Any, pan: PanelSet, dtype: Any) -> tuple[Any, Any, Any, Any
     return c, nrm, d, nu
 
 
+# Match the float32 CuPy operations in _influence_block below. Each thread keeps
+# the four corners of one point-panel pair in registers. Disabling implicit FMA
+# preserves intermediate rounding. Leave the four-edge einsum to CuPy so its
+# reduction order still matches the reference for each batch shape.
+_GPU_INFLUENCE_SOURCE = r"""
+__device__ float dot3(float3 a, float3 b) {
+    return a.x*b.x + a.y*b.y + a.z*b.z;
+}
+__device__ float3 cross3(float3 a, float3 b) {
+    return make_float3(a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x);
+}
+__device__ float solid_angle(float3 a, float3 b, float3 c, float ra, float rb, float rc) {
+    float numerator = dot3(a, cross3(b,c));
+    float denominator = ra*rb*rc + dot3(a,b)*rc + dot3(a,c)*rb + dot3(b,c)*ra;
+    return atan2f(numerator, denominator);
+}
+extern "C" __global__ void influence(const float3* points, const float3* corners,
+        const float* lengths, int npoints, int npanels, int coplanar,
+        float* logs, float* angles) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= (size_t)npoints * npanels) return;
+    int j = index % npanels;
+    float3 p = points[index / npanels];
+    float3 v[4];
+    float r[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float3 c = corners[4*j + k];
+        v[k] = make_float3(c.x-p.x, c.y-p.y, c.z-p.z);
+        r[k] = sqrtf(dot3(v[k], v[k]));
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float s = r[k] + r[(k+1)%4];
+        float d = lengths[4*j+k];
+        float lg = logf((s+d)/fmaxf(s-d, 1.1754943508222875e-38f));
+        logs[index*4+k] = lg;
+    }
+    if (!coplanar) {
+        float omega = 2*(solid_angle(v[0],v[1],v[2],r[0],r[1],r[2]) +
+                         solid_angle(v[0],v[2],v[3],r[0],r[2],r[3]));
+        angles[index] = omega;
+    }
+}
+"""
+
+
+@lru_cache(maxsize=1)
+def _gpu_edge_kernel(xp: Any) -> Any:
+    return xp.RawKernel(_GPU_INFLUENCE_SOURCE, "influence", options=("--fmad=false",))
+
+
 def _influence_block(
     xp: Any,
     pts: Any,
@@ -398,22 +452,37 @@ def _influence_block(
     tiny = float(np.finfo(dtype).tiny)
     step = max(1, pair_budget // max(n, 1))
 
+    gpu_kernel = None
+    if xp is not np and dtype == np.float32 and n:
+        gpu_kernel = _gpu_edge_kernel(xp)
+        pts, c, d = (xp.ascontiguousarray(v) for v in (pts, c, d))
+
     def chunk(s: int) -> None:
         p = pts[s : s + step]
-        rv = c[None, :, :, :] - p[:, None, None, :]
-        r = xp.sqrt((rv * rv).sum(-1))
-        ssum = r + xp.roll(r, -1, axis=2)
-        lg = xp.log((ssum + d[None]) / xp.maximum(ssum - d[None], tiny))
+        if gpu_kernel is not None:
+            pairs = len(p) * n
+            lg = xp.empty((len(p), n, 4), dtype=dtype)
+            omega = xp.empty(0 if coplanar else (len(p), n), dtype=dtype)
+            gpu_kernel(
+                ((pairs + 127) // 128,), (128,),
+                (p, c, d, np.int32(len(p)), np.int32(n), np.int32(coplanar), lg, omega),
+            )
+        else:
+            rv = c[None, :, :, :] - p[:, None, None, :]
+            r = xp.sqrt((rv * rv).sum(-1))
+            ssum = r + xp.roll(r, -1, axis=2)
+            lg = xp.log((ssum + d[None]) / xp.maximum(ssum - d[None], tiny))
+            if not coplanar:
+                a, b, cc, e = rv[:, :, 0], rv[:, :, 1], rv[:, :, 2], rv[:, :, 3]
+                ra, rb, rc, re = r[:, :, 0], r[:, :, 1], r[:, :, 2], r[:, :, 3]
+                ac = (a * cc).sum(-1)
+                num1 = (a * xp.cross(b, cc)).sum(-1)
+                den1 = ra * rb * rc + (a * b).sum(-1) * rc + ac * rb + (b * cc).sum(-1) * ra
+                num2 = (a * xp.cross(cc, e)).sum(-1)
+                den2 = ra * rc * re + ac * re + (a * e).sum(-1) * rc + (cc * e).sum(-1) * ra
+                omega = 2.0 * (xp.arctan2(num1, den1) + xp.arctan2(num2, den2))
         v = xp.einsum("mnk,nkc->mnc", lg, nu)
         if not coplanar:
-            a, b, cc, e = rv[:, :, 0], rv[:, :, 1], rv[:, :, 2], rv[:, :, 3]
-            ra, rb, rc, re = r[:, :, 0], r[:, :, 1], r[:, :, 2], r[:, :, 3]
-            ac = (a * cc).sum(-1)
-            num1 = (a * xp.cross(b, cc)).sum(-1)
-            den1 = ra * rb * rc + (a * b).sum(-1) * rc + ac * rb + (b * cc).sum(-1) * ra
-            num2 = (a * xp.cross(cc, e)).sum(-1)
-            den2 = ra * rc * re + ac * re + (a * e).sum(-1) * rc + (cc * e).sum(-1) * ra
-            omega = 2.0 * (xp.arctan2(num1, den1) + xp.arctan2(num2, den2))
             v -= omega[:, :, None] * nrm[None, :, :]
         out[s : s + step] = v
 
