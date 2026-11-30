@@ -201,3 +201,57 @@ def test_campaign_skips_michell_tier0_hydro_gz_and_records_stage_seconds(
         assert m["michell_kn_225_exact"] is None
         assert m["kg_high_angle_gz_mm"] is None
         assert m["kg_sinkage_m"] is None
+
+
+def test_free_trim_gz_computes_each_pose_once_and_returns_the_same_levers() -> None:
+    import trimesh
+    from scipy.optimize import root
+    from scipy.spatial.transform import Rotation
+
+    from rsi import evaluator as ev
+
+    ev._ensure_cad_on_path()
+    from check_fairing_controls import immersed
+
+    box = trimesh.creation.box(extents=(4.0, 0.6, 0.4))
+    box.apply_translation((0.0, 0.0, 0.2))  # keel on z = 0
+    volume = 100.0 / 1025.0
+    upright_height = volume / (4.0 * 0.6)
+    lcg, z0 = 0.05, 0.0  # off centre, so every heel angle settles at a trim
+
+    def levers_as_before_the_poses_were_kept(immersed_fn) -> tuple[float, ...]:
+        cg = np.array([lcg, 0.0, z0 + ev.KG_M], dtype=float)
+        out = []
+        for deg in ev.HEEL_DEGS:
+            heel = Rotation.from_euler("x", deg, degrees=True)
+
+            def balance(pose, heel=heel):
+                rot = heel * Rotation.from_euler("y", float(pose[1]))
+                vol, buoyancy = immersed_fn(box, rot, float(pose[0]))
+                lever = rot.apply(cg) - buoyancy
+                return [vol / volume - 1.0, float(lever[0])]
+
+            sol = root(balance, [upright_height, 0.0])
+            assert sol.success and float(np.max(np.abs(balance(sol.x)))) <= 1e-6
+            rot = heel * Rotation.from_euler("y", float(sol.x[1]))
+            _, buoyancy = immersed_fn(box, rot, float(sol.x[0]))
+            out.append(float(1000.0 * (rot.apply(cg) - buoyancy)[1]))
+        return tuple(out)
+
+    def counting(log: list[bytes]):
+        def immersed_fn(mesh, rotation, height):
+            log.append(rotation.as_quat().tobytes() + np.float64(height).tobytes())
+            return immersed(mesh, rotation, height)
+
+        return immersed_fn
+
+    before_log: list[bytes] = []
+    after_log: list[bytes] = []
+    want = levers_as_before_the_poses_were_kept(counting(before_log))
+    got = ev._solve_free_trim_gz_mm(box, counting(after_log), volume, upright_height, lcg, z0)
+
+    assert got == want  # the same floats, not close ones
+    assert all(abs(g) > 1.0 for g in got)
+    assert len(set(after_log)) == len(after_log)
+    assert set(after_log) == set(before_log)
+    assert len(before_log) > len(after_log)

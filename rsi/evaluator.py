@@ -353,11 +353,24 @@ def _solve_free_trim_gz_mm(
     gz_list: list[float] = []
     for deg in HEEL_DEGS:
         heel = Rotation.from_euler("x", deg, degrees=True)
+        # Each immersed volume cuts the whole mesh, and two poses of every heel angle are asked
+        # for three times: scipy's root evaluates the start pose three times, and the pose it
+        # returns is the last one it evaluated, which is asked for again for the residual and
+        # for the lever. Keep the answers of this heel angle, keyed on the exact bits of the pose
+        # (0.0 and -0.0 are different rotations).
+        poses: dict[tuple[str, str], tuple[Rotation, Any, Any]] = {}
+
+        def immersed_at(h: float, trim: float) -> tuple[Rotation, Any, Any]:
+            key = (h.hex(), trim.hex())
+            hit = poses.get(key)
+            if hit is None:
+                rot = heel * Rotation.from_euler("y", trim)
+                vol, buoyancy = immersed_fn(closed, rot, h)
+                hit = poses[key] = (rot, vol, buoyancy)
+            return hit
 
         def balance(pose: np.ndarray) -> list[float]:
-            h, trim = float(pose[0]), float(pose[1])
-            rot = heel * Rotation.from_euler("y", trim)
-            vol, buoyancy = immersed_fn(closed, rot, h)
+            rot, vol, buoyancy = immersed_at(float(pose[0]), float(pose[1]))
             if not np.isfinite(vol) or vol <= 0.0 or not np.all(np.isfinite(buoyancy)):
                 raise ValueError(f"Degenerate immersed volume at heel={deg} deg")
             lever = rot.apply(cg) - buoyancy
@@ -367,8 +380,7 @@ def _solve_free_trim_gz_mm(
         resid = balance(sol.x)
         if not sol.success or float(np.max(np.abs(resid))) > 1e-6:
             raise ValueError(f"Free-trim balance failed at {deg} deg: {sol.message}")
-        rot = heel * Rotation.from_euler("y", float(sol.x[1]))
-        _, buoyancy = immersed_fn(closed, rot, float(sol.x[0]))
+        rot, _, buoyancy = immersed_at(float(sol.x[0]), float(sol.x[1]))
         lever = rot.apply(cg) - buoyancy
         gz_list.append(float(1000.0 * lever[1]))
     return (gz_list[0], gz_list[1], gz_list[2])
