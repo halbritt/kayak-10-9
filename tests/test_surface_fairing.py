@@ -113,10 +113,11 @@ class SurfaceFairingTests(unittest.TestCase):
             with self.subTest(height=z):
                 y = cut_line(self.shell, x_full, [0, 1], z)
                 depth, _, pinch, _ = entry_readings((x_full - bow)[forebody], y[forebody], 0.002)
-                # v0.2.5 reads at most 0.13 mm and 0.15 deg; half of each limit is the margin
-                # asked of the finished shell.
-                self.assertLess(depth, 0.5 * FAIRNESS_ENTRY_HOLLOW_DEPTH_MAX_MM)
-                self.assertLess(pinch, 0.5 * FAIRNESS_ENTRY_PINCH_MAX_DEG)
+                # The finished shell is held to the gate limits themselves, the limits a hull is
+                # promoted under (rsi.gates entry_hollow_depth_mm, entry_pinch_deg). v0.2.5 reads
+                # at most 0.13 mm and 0.15 deg; a promoted hull may read anything below the limits.
+                self.assertLess(depth, FAIRNESS_ENTRY_HOLLOW_DEPTH_MAX_MM)
+                self.assertLess(pinch, FAIRNESS_ENTRY_PINCH_MAX_DEG)
         # 75 mm buttock aft.
         ang_b75 = turns(cut_line(self.shell, x_full, [1, 0], 0.075), 0.002)
         it = np.flatnonzero(np.isfinite(ang_b75))

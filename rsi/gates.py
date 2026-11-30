@@ -89,7 +89,14 @@ from rsi.fidelity import CfdMetrics, SeakeepingMetrics
 #      New gates, on waterlines 50 to 101.6 mm from the bow to mid-length less the stem:
 #      entry_pinch_deg (change of waterline turn within 50 mm, below 0.35 deg) and
 #      entry_hollow_depth_mm (gap under a taut string, below 1.0 mm). Measurements and margins:
-#      rsi.baseline FAIRNESS_ENTRY_*. No other limit changes.
+#      rsi.baseline FAIRNESS_ENTRY_*.
+#      kayakgen_waterline_hollow is unchanged: it still forbids an outward turn of 0.02 deg
+#      across 50 mm spans from 0.49 m aft of the bow to 0.49 m before the stern. Freeing it was
+#      measured and dropped (campaign k109_rsi_v14_cloud, 2026-11-30): the best hulls of the arms
+#      with that rule freed do not use it (they read 0.000 to 0.006 deg under it; entry_x4_wl
+#      reaches +0.0095 kn against +0.0096 kn for entry_x4 without it), and freeing it would also
+#      allow hollows 1 to 2.7 m aft of the bow, which the owner did not ask for.
+#      No other limit changes.
 GATES_VERSION = "16"
 
 # Class limits (owner, 2026-11-27): "it's just an 18ft cap. USCA is 18ft and 8.5% beam at 4 in.
