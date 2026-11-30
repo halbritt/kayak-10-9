@@ -93,6 +93,7 @@ LU was seen to round differently on some of them (CuPy 14.2, cuSOLVER 11.7).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as _wait_all
 from dataclasses import asdict, dataclass, field
@@ -620,8 +621,24 @@ def static_pose(vertices: np.ndarray, faces: np.ndarray, volume_m3: float, trim:
     w = np.asarray(vertices, dtype=float) @ _rot_trim(trim).T
     lo, hi = float(w[:, 2].min()) + 1e-6, float(w[:, 2].max()) - 1e-6
 
+    tris = w[np.asarray(faces, dtype=int)]
+    z = tris[:, :, 2].copy()
+    z_low, z_high = z.min(axis=1), z.max(axis=1)
+    a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]
+    area_z = np.cross(b - a, c - a)[:, 2] / 2.0
+
     def f(h: float) -> float:
-        return hydrostatics(pose_triangles(vertices, faces, h, trim))["vol"] - volume_m3
+        # Fully immersed triangles keep their projected area through every trial heave.
+        # Clip only the waterline cut, preserving hydrostatics' triangle and summation order.
+        submerged = z_high < h
+        inside = area_z[submerged] * (z[submerged] - h).mean(axis=1)
+        cut = tris[(z_low < h) & ~submerged]
+        cut[:, :, 2] -= h
+        cut = _clip(cut, 2, 1.0)
+        a, b, c = cut[:, 0], cut[:, 1], cut[:, 2]
+        cut_area_z = np.cross(b - a, c - a)[:, 2] / 2.0
+        surface = cut_area_z * cut[:, :, 2].mean(axis=1)
+        return abs(float(np.concatenate((inside, surface)).sum())) - volume_m3
 
     if f(hi) < 0.0:
         raise ValueError("the mesh cannot displace the requested volume")
@@ -678,7 +695,9 @@ def _section(half_tris: np.ndarray, xc: float) -> np.ndarray:
     return pts[chain]
 
 
-def _end_section(half: np.ndarray, x0: float, x1: float, bow: bool, nz: int) -> np.ndarray:
+def _end_section(
+    section_at: Callable[[float], np.ndarray], x0: float, x1: float, bow: bool, nz: int
+) -> np.ndarray:
     """Section at a waterline end, drawn onto the centreplane: a point or a vertical stem line.
 
     The cut is taken just inside the end. A mesh can be ragged there on the scale of micrometres
@@ -689,7 +708,7 @@ def _end_section(half: np.ndarray, x0: float, x1: float, bow: bool, nz: int) -> 
     err: ValueError | None = None
     for inset in (1e-6, 1e-5, 1e-4, 1e-3):
         try:
-            sec = _resample(_section(half, x0 + inset * lwl if bow else x1 - inset * lwl), nz)
+            sec = _resample(section_at(x0 + inset * lwl if bow else x1 - inset * lwl), nz)
         except ValueError as exc:
             err = exc
             continue
@@ -769,7 +788,14 @@ def _build_grid(tris_water: np.ndarray, cfg: PanelConfig) -> _Grid:
         raise ValueError("the hull does not cut the waterplane")
     x0, x1 = float(wl_x.min()), float(wl_x.max())
     lwl = x1 - x0
-    lo, hi = float(half[:, :, 0].min()), float(half[:, :, 0].max())
+    tri_x = half[:, :, 0]
+    tri_lo, tri_hi = tri_x.min(axis=1), tri_x.max(axis=1)
+    lo, hi = float(tri_lo.min()), float(tri_hi.max())
+
+    def section_at(xc: float) -> np.ndarray:
+        # A face intersects this station if some vertices precede it and others reach it.
+        return _section(half[(tri_lo < xc) & (tri_hi >= xc)], xc)
+
     if x0 - lo > 1e-3 * lwl or hi - x1 > 1e-3 * lwl:
         raise ValueError(
             "the immersed hull reaches beyond the waterline ends (bulb or overhang under water); "
@@ -783,9 +809,9 @@ def _build_grid(tris_water: np.ndarray, cfg: PanelConfig) -> _Grid:
     nodes = np.zeros((nx + 1, nz + 1, 3))
     for i, xc in enumerate(xs):
         if i in (0, nx):
-            sec = _end_section(half, x0, x1, i == 0, nz)
+            sec = _end_section(section_at, x0, x1, i == 0, nz)
         else:
-            sec = _resample(_section(half, xc), nz)
+            sec = _resample(section_at(xc), nz)
         nodes[i, :, 0] = xc
         nodes[i, :, 1:] = sec
     a = nodes[:-1, :-1].reshape(-1, 3)
