@@ -1,8 +1,8 @@
 {
  "version": 1,
  "design_hash": "distribution_v2_v2:096b37dcb356d66fd0c1577ed0e0d96f001348e7c97456c54ebf1aa35da0794a",
- "panel_solver_git_sha": "5e8182726d6b9cf69743e9f8d71d1255c881ed2f",
- "panel_solver_sha256": "d31382789a38ab9f52f722299ce4d03440833121dc9bc835aafc6a6806df2da5",
+ "panel_solver_git_sha": "d408ceb23cd99db9ef42841c22c5855bcd8d7ea9",
+ "panel_solver_sha256": "010478b8d13df001b3c5ad3eb91d6cb336c9d4b51189ae243dc3e317ed536dda",
  "panel_config_defaults": {
   "end_cluster": 0.8,
   "end_growth": 1.15,
@@ -20,7 +20,10 @@
   "ff_ny": 64,
   "ff_nz": 20,
   "ff_depth_wavelengths": 2.0,
-  "pair_budget": 250000
+  "pair_budget": 250000,
+  "lowpass": 0.0,
+  "lowpass_order": 6,
+  "wave_field": false
  },
  "mesh_resolution": [
   441,
