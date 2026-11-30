@@ -815,7 +815,7 @@ def diagnose_candidate(
             acc.add_direction("rocker_bow_end_m", -0.8, weight=1.5)
             acc.add_direction("draft_a2", +0.6, weight=1.0)
 
-        elif g_id in ("kayakgen_waterline_hollow", "fwd_wl_turn_deg", "entry_zone_turn_deg"):
+        elif g_id in ("kayakgen_waterline_hollow", "entry_hollow_depth_mm", "entry_pinch_deg"):
             groups = ("waterline", "fairing", "section")
             params = ("wl_a1", "wl_a2", "wl_a3", "wl_a0", "target_beam_m", "bilge_fwd_m")
             items.append(
@@ -1165,8 +1165,8 @@ def diagnose_candidate(
             ("lcb_225_mm", LCB_225_TOL_MM, ("waterline", "rocker"), ("wl_a1", "rocker_bow_end_m", "rocker_stern_end_m")),
             ("catch_width_mm", CATCH_WIDTH_TOL_MM, ("section",), ("sec_side_fwd", "sec_side_fwd_xi")),
             ("kayakgen_waterline_hollow", WATERLINE_HOLLOW_MAX_DEG, ("waterline",), ("wl_a1", "wl_a2")),
-            ("fwd_wl_turn_deg", 0.05, ("waterline",), ("wl_a1", "wl_a2")),
-            ("entry_zone_turn_deg", 0.01, ("waterline", "section"), ("wl_a1", "bilge_fwd_m")),
+            ("entry_hollow_depth_mm", 0.25, ("waterline", "section"), ("wl_a1", "bilge_fwd_m")),
+            ("entry_pinch_deg", 0.10, ("waterline",), ("wl_a1", "wl_a2")),
             ("buttock_0075_peak_deg", 0.50, ("rocker", "section"), ("sec_side_aft", "wl_a1", "sheer_aft_exp")),
             ("forebody_k_min", 0.50, ("section",), ("bilge_fwd_m", "sec_side_fwd")),
             ("forebody_dk_ds_max", 25.0, ("section",), ("bilge_fwd_m", "bilge_fwd_xi")),

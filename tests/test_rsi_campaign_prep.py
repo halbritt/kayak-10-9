@@ -157,6 +157,8 @@ def _make_dummy_passing_metrics(
         has_surface_fairing=True,
         fwd_wl_max_turn_deg=-0.02,
         entry_zone_max_turn_deg=0.01,
+        entry_hollow_depth_mm=0.13,
+        entry_pinch_max_deg=0.15,
         buttock_0075_peak_deg=2.5,
         forebody_max_keel_groove_mm=0.0,
         forebody_min_k=0.5,
@@ -231,7 +233,7 @@ def test_proposal_gate_repair_runs_precheck_and_records_summary(
         stage2_calls["count"] += 1
         # Fail the initial 4-candidate Stage-2 chunk so contraction repair runs.
         if stage2_calls["count"] <= 4:
-            return False, ("entry_zone_turn_deg",), {}
+            return False, ("entry_pinch_deg",), {}
         return True, (), {}
 
     monkeypatch.setattr("rsi.loop.check_geometric_proposal_gates", fake_geom)

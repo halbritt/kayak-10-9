@@ -30,7 +30,7 @@ def test_early_stop_geometric_gates_matches_full_and_skips_downstream(tmp_path: 
     space = DesignSpace.default()
     vec = hull_to_vector(ref.hull, space)
     idx = space.index_by_name()
-    # Aggressive forward fullness triggers entry_zone_turn_deg in mesh-only geometric gates.
+    # Aggressive forward fullness fails the mesh-only geometric gates.
     vec[idx["wl_a1"]] = space.params[idx["wl_a1"]].upper
     vec[idx["wl_a2"]] = space.params[idx["wl_a2"]].upper
     bad_hull = vector_to_hull(vec, ref.hull, space, clamp=True)
@@ -74,7 +74,7 @@ def test_early_stop_geometric_gates_matches_full_and_skips_downstream(tmp_path: 
     early_viol_gates = [v.gate for v in early_rep.violations]
     assert "load_225_present" not in early_viol_gates
     assert "kn_225_missing" not in early_viol_gates
-    assert any(g in early_viol_gates for g in ("entry_zone_turn_deg", "fwd_wl_turn_deg", "kayakgen_waterline_hollow"))
+    assert any(g in early_viol_gates for g in ("entry_hollow_depth_mm", "entry_pinch_deg", "kayakgen_waterline_hollow"))
     for gate_name in early_viol_gates:
         assert early_rep.margins[gate_name] == pytest.approx(full_rep.margins[gate_name], abs=1e-12)
 
@@ -124,6 +124,8 @@ def test_gates_stage_aware_hydrostatics_and_gz_roundtrip(tmp_path: Path) -> None
         has_surface_fairing=True,
         fwd_wl_max_turn_deg=ref.fairness.fwd_wl_turn_max_deg - 0.1,
         entry_zone_max_turn_deg=0.0,
+        entry_hollow_depth_mm=0.13,
+        entry_pinch_max_deg=0.15,
         buttock_0075_peak_deg=0.0,
         forebody_max_keel_groove_mm=0.0,
         forebody_min_k=ref.fairness.forebody_k_min_per_m + 0.1,
@@ -161,7 +163,7 @@ def test_campaign_skips_michell_tier0_hydro_gz_and_records_stage_seconds(
     import rsi.evaluator as ev_mod
 
     ref = load_baseline_reference(REPO_ROOT)
-    assert GATES_VERSION == "15"
+    assert GATES_VERSION == "16"
     assert ref.panel_wave is not None
     base_rw = np.asarray(ref.panel_wave.baseline_panel_rw_N[225], dtype=float)
 

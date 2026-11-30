@@ -69,6 +69,11 @@ FOREBODY_STATIONS_M = (-2.10, -1.65, -1.35, -0.95)
 BUTTOCK_0075_WINDOW_AFT_M = (0.651, 5.075)
 BUTTOCK_0075_STEP_M = 0.002
 BUTTOCK_0075_SPAN_SAMPLES = 25  # turn change over 50 mm
+# Waterlines, in metres above the keel, on which the entry is judged (rsi.gates
+# entry_hollow_depth_mm and entry_pinch_deg), each from the bow to mid-length less the stem
+# (cad/inspect_fairness.py entry_readings). They are the six waterlines of the forward-waterline
+# gate of gates versions up to 15.
+ENTRY_HEIGHTS_M = (0.050, 0.060, 0.070, 0.080, 0.090, 0.1016)
 # Fixed level-pose Dawson panel solver family used for Tier-1 wave drag when panel_wave is active.
 PANEL_WAVE_GRID_FAMILY: tuple[tuple[int, int, int], ...] = (
     (45, 27, 8),
@@ -188,8 +193,14 @@ class CandidateMetrics:
     catch_beams_225_cm: dict[str, float] | None = None
     transition_dB_per_20cm: tuple[float, ...] | None = None
     has_surface_fairing: bool = False
+    # Reported since gates version 16; they were gated up to version 15.
     fwd_wl_max_turn_deg: float | None = None
     entry_zone_max_turn_deg: float | None = None
+    # Gated since version 16: the deepest hollow under a string pulled taut along a forward
+    # waterline, and the largest change of waterline turn within 50 mm (rsi.baseline
+    # FAIRNESS_ENTRY_*).
+    entry_hollow_depth_mm: float | None = None
+    entry_pinch_max_deg: float | None = None
     buttock_0075_peak_deg: float | None = None
     forebody_max_keel_groove_mm: float | None = None
     forebody_min_k: float | None = None
@@ -392,7 +403,8 @@ def _evaluate_mesh_fairness(
     cut_line_fn: Any,
     turns_fn: Any,
     section_curve_fn: Any,
-) -> tuple[float, float, float, float, float, float]:
+    entry_readings_fn: Any,
+) -> tuple[float, float, float, float, float, float, float, float]:
     x_span = np.arange(0.645, 1.075, 0.002) - hull_length_m / 2.0
     fwd_wl_turns: list[float] = []
     for z in (0.050, 0.060, 0.070, 0.080, 0.090, 0.1016):
@@ -408,14 +420,30 @@ def _evaluate_mesh_fairness(
     bow_x = float(closed.bounds[0, 0])
     stern_x = float(closed.bounds[1, 0])
     x_full = np.arange(bow_x + 0.001, stern_x, 0.002)
-    entry_zone = (x_full - bow_x >= 0.40) & (x_full - bow_x <= 0.70)
+    aft_full = x_full - bow_x
+    entry_zone = (aft_full >= 0.40) & (aft_full <= 0.70)
+    forebody = aft_full <= 0.5 * (stern_x - bow_x)
     entry_turns: list[float] = []
-    for z in (0.060, 0.070, 0.080, 0.090, 0.1016):
-        ang = turns_fn(cut_line_fn(closed, x_full, [0, 1], z + z_min_m), 0.002)
+    hollow_depths: list[float] = []
+    pinches: list[float] = []
+    for z in ENTRY_HEIGHTS_M:
+        y = cut_line_fn(closed, x_full, [0, 1], z + z_min_m)
+        try:
+            depth_mm, _, pinch_deg, _ = entry_readings_fn(aft_full[forebody], y[forebody], 0.002)
+        except ValueError as exc:
+            raise ValueError(f"Forward waterline at z={z}: {exc}") from exc
+        hollow_depths.append(depth_mm)
+        pinches.append(pinch_deg)
+        if z == ENTRY_HEIGHTS_M[0]:
+            # The entry-zone turn of gates versions up to 15 did not read the 50 mm waterline.
+            continue
+        ang = turns_fn(y, 0.002)
         if not np.isfinite(ang[entry_zone]).any():
             raise ValueError(f"Empty entry zone waterline cut at z={z}")
         entry_turns.append(float(np.nanmax(ang[entry_zone])))
     entry_zone_max_turn_deg = max(entry_turns)
+    entry_hollow_depth_mm = max(hollow_depths)
+    entry_pinch_max_deg = max(pinches)
 
     ang_b75 = turns_fn(cut_line_fn(closed, x_full, [1, 0], 0.075), BUTTOCK_0075_STEP_M)
     buttock_0075_peak_deg = _buttock_peak_turn_change(ang_b75, x_full - bow_x)
@@ -440,6 +468,8 @@ def _evaluate_mesh_fairness(
         max(grooves),
         min(k_mins),
         max(dk_maxes),
+        entry_hollow_depth_mm,
+        entry_pinch_max_deg,
     )
 
 
@@ -767,7 +797,7 @@ def prepare_tier0_tier1_cpu(
     from check_fairing_controls import immersed as controls_immersed
     from deck_geometry import SculptedKayakSurface
     from hydro import G, KN, NU_SEAWATER, float_at, half_breadth_grid, ittc57
-    from inspect_fairness import cut_line, section_curve, turns
+    from inspect_fairness import cut_line, entry_readings, section_curve, turns
 
     t_m0 = time.monotonic()
     try:
@@ -841,8 +871,10 @@ def prepare_tier0_tier1_cpu(
             forebody_max_keel_groove_mm,
             forebody_min_k,
             forebody_max_abs_dk_ds,
+            entry_hollow_depth_mm,
+            entry_pinch_max_deg,
         ) = _evaluate_mesh_fairness(
-            closed, surf.L, z_min_m, cut_line, turns, section_curve
+            closed, surf.L, z_min_m, cut_line, turns, section_curve, entry_readings
         )
     except Exception as exc:  # noqa: BLE001
         t_geom += time.monotonic() - t_g0
@@ -901,6 +933,8 @@ def prepare_tier0_tier1_cpu(
             has_surface_fairing=has_sf,
             fwd_wl_max_turn_deg=fwd_wl_max_turn_deg,
             entry_zone_max_turn_deg=entry_zone_max_turn_deg,
+            entry_hollow_depth_mm=entry_hollow_depth_mm,
+            entry_pinch_max_deg=entry_pinch_max_deg,
             buttock_0075_peak_deg=buttock_0075_peak_deg,
             forebody_max_keel_groove_mm=forebody_max_keel_groove_mm,
             forebody_min_k=forebody_min_k,
@@ -1409,7 +1443,7 @@ def check_geometric_proposal_gates(
     from check_fairing_controls import catch_widths as controls_catch_widths
     from deck_geometry import SculptedKayakSurface
     from hydro import float_at
-    from inspect_fairness import cut_line, section_curve, turns
+    from inspect_fairness import cut_line, entry_readings, section_curve, turns
 
     with tempfile.TemporaryDirectory(prefix="k109_prop_") as tmp_str:
         h_path = Path(tmp_str) / "candidate.hull.json"
@@ -1454,14 +1488,14 @@ def check_geometric_proposal_gates(
                 failures.append("usca_4in_pct")
 
     try:
-        fwd_wl, entry_turn, b75_peak, groove_mm, k_min, dk_max = _evaluate_mesh_fairness(
-            closed, surf.L, z_min_m, cut_line, turns, section_curve
+        _, _, b75_peak, groove_mm, k_min, dk_max, hollow_mm, pinch_deg = _evaluate_mesh_fairness(
+            closed, surf.L, z_min_m, cut_line, turns, section_curve, entry_readings
         )
         fair = baseline.fairness
-        if not (math.isfinite(fwd_wl) and fwd_wl < fair.fwd_wl_turn_max_deg + _rdelta("fwd_wl_turn_deg")):
-            failures.append("fwd_wl_turn_deg")
-        if not (math.isfinite(entry_turn) and entry_turn < fair.entry_zone_turn_max_deg + _rdelta("entry_zone_turn_deg")):
-            failures.append("entry_zone_turn_deg")
+        if not (math.isfinite(hollow_mm) and hollow_mm < fair.entry_hollow_depth_max_mm + _rdelta("entry_hollow_depth_mm")):
+            failures.append("entry_hollow_depth_mm")
+        if not (math.isfinite(pinch_deg) and pinch_deg < fair.entry_pinch_max_deg + _rdelta("entry_pinch_deg")):
+            failures.append("entry_pinch_deg")
         if not (math.isfinite(b75_peak) and b75_peak < fair.buttock_0075_peak_max_deg + _rdelta("buttock_0075_peak_deg")):
             failures.append("buttock_0075_peak_deg")
         if not (math.isfinite(groove_mm) and groove_mm < fair.forebody_keel_groove_max_mm + _rdelta("forebody_keel_groove_mm")):

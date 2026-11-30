@@ -4,6 +4,23 @@ The `v0.2.2`/`v0.2.3` hull and the promoted `v0.2.4` (`iter063_cand002`) and `v0
 
 ![Forward waterline tangent change](entry-waterline.png)
 
+## Entry: pinch and hollow depth
+
+Owner, 2026-11-30: "The issue wasn't so much fairness as there was a weird pinch in the boat. My solution was, 'make it fair'." Up to RSI gates version 15 the search kept the entry convex with two turn limits: below `0.03°` outward on waterlines `60..101.6 mm`, `0.40–0.70 m` aft of the bow, and no outward turn on `50..101.6 mm`, `0.645–1.075 m` aft. Those limits also rejected a smooth, slightly hollow entry. Since gates version 16 the search reads two other quantities on the waterlines `50..101.6 mm` above the keel, from the bow to mid-length:
+
+- **Pinch:** the largest change of the waterline's turn between places `50 mm` apart. A knuckle changes the turn by about its own angle within one span; a smooth hollow changes it slowly. Limit `0.35°`. It is read from `0.40 m` aft of the bow and at least `0.30 m` aft of the waterline's own forward end.
+- **Hollow depth:** the largest gap under a string pulled taut along the outside of the waterline, which is what shows under a batten laid along the hull. Limit `1.0 mm` (provisional). The string starts `0.15 m` aft of the bow; forward of that the stem is concave behind its rounded nose on every hull since `v0.2.1`.
+
+| Hull | Pinch | Hollow depth | Largest outward turn, `0.40 m` to mid-length |
+| --- | --- | --- | --- |
+| `v0.2.0` (knuckle `2.4 m` aft, `101.6 mm`) | `0.70°` | `0.20 mm` | `+0.355°` |
+| `v0.2.1` (knuckle `0.87 m` aft, `70 mm`) | `0.88°` | `0.26 mm` | `+0.515°` |
+| `v0.2.3` | `0.18°` | `0.16 mm` | `+0.031°` |
+| `v0.2.4` | `0.18°` | `0.15 mm` | `+0.030°` |
+| `v0.2.5` | `0.15°` | `0.13 mm` | `+0.029°` |
+
+Hollow depth does not tell a knuckle from a smooth hollow: `v0.2.1` is shallower than hulls the search found with relaxed turn limits (up to `0.76 mm` over about `0.5 m`, pinch at most `0.21°`). The pinch reading does. On the faired hulls most of it is the mesh: `0.11–0.14°` on the nearly straight waterlines aft of `1.2 m`. A knuckle below the limit is not seen. The deepest hollow of `v0.2.3`–`v0.2.5` is on the `60 mm` waterline `0.31 m` aft of the bow, behind the forefoot, and is `0.23–0.24 m` long. The two turn readings of the former gates are still reported for every hull. Limits and their margins: `rsi/baseline.py` (`FAIRNESS_ENTRY_*`); per-waterline readings: `python3 cad/inspect_entry.py v0.2.5=hull/kayak-10-9.hull.json --per-line`.
+
 ## Geometry and controls
 
 `hull/kayak-10-9.hull.json` (`v0.2.5`) sets `distribution_v2.surface_fairing.target_beam_m = 0.49971653976222286` (`0.4998827714209161` in `v0.2.4`, `0.500456` in `v0.2.3`). The design net has 441 longitudinal stations and 129 equal-girth samples per half section. The least-squares cubic surface uses 12 longitudinal and 22 transverse spans, excluding singular stem tips within 220 mm of the ends (`0.88 * end_preserve_m`, with `end_preserve_m = 0.25` m, `end_blend_m = 0.35` m, and `boundary_preserve_frac = 0.12`). Output tessellation, `kayakgen build-export` station offsets and molds, the outfitted assembly, finished station DXF, and all H2S/Voron female mold builders sample the same net. Use the finished outer shell (`a28ee6a1...`; `b9874f50...` in `v0.2.4`, `fcbf0bdb...` in `v0.2.3`) for sculpted-end hull measurements.
@@ -26,6 +43,7 @@ Extract each tagged release's outer-shell STL from its 3D assemblies archive and
 python3 cad/build_finished.py
 python3 cad/inspect_fairness.py v0.1.2=old-012.stl v0.2.1=old-021.stl v0.2.3=old-023.stl v0.2.4=old-024.stl v0.2.5=build/finished/kayak-10-9-outer-shell.stl --out build/fairness
 python3 cad/check_fairing_controls.py old-024.stl build/finished/kayak-10-9-outer-shell.stl > build/fairness/controls.json
+python3 cad/inspect_entry.py v0.2.1=old-021.stl v0.2.3=old-023.stl v0.2.4=old-024.stl v0.2.5=build/finished/kayak-10-9-outer-shell.stl --out build/fairness
 python3 -m unittest discover -s tests -v
 ```
 

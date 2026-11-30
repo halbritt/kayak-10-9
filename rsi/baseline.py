@@ -13,8 +13,55 @@ from rsi.panel_solver import PanelConfig
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
 
+# Limits of the two forward-waterline gates of gates versions up to 15. Their readings are still
+# reported (CandidateMetrics.fwd_wl_max_turn_deg, entry_zone_max_turn_deg); nothing is judged
+# against these two numbers since version 16.
 FAIRNESS_FWD_WL_TURN_MAX_DEG = 0.0
 FAIRNESS_ENTRY_ZONE_TURN_MAX_DEG = 0.03
+# Entry gates since gates version 16 (owner, 2026-11-30: "The issue wasn't so much fairness as
+# there was a weird pinch in the boat"). A smooth, gently hollow entry is allowed; a pinch is not.
+# Both are read on the waterlines 50 to 101.6 mm above the keel, from the bow to mid-length less
+# the stem (cad/inspect_fairness.py entry_readings):
+#   * pinch: the largest change, either way, of the waterline's turn between places 50 mm apart
+#     (the turn is the change of tangent angle across adjoining 50 mm spans). A knuckle of a given
+#     angle changes the turn by about that angle within one span; a smooth hollow changes it slowly;
+#   * hollow depth: the largest gap under a string pulled taut along the outside of the waterline,
+#     which is what shows under a batten laid along the hull.
+# Measured with cad/inspect_entry.py on the release outer shells (sha256 in
+# docs/surface-fairing/fairness.json; v0.2.0 9b534e7f...) and on hulls of campaign
+# k109_rsi_v14_cloud, 2026-11-30. Its arms relaxed the version-15 turn limits (arms.json), the
+# arms entry_x2, entry_x4 and entry_x8 to 0.12, 0.24 and 0.48 deg of outward entry turn:
+#
+#                                                   pinch            hollow depth
+#   v0.2.1 (knuckle 0.87 m aft of the bow, 70 mm)   0.88 deg         0.26 mm
+#   v0.2.0 (knuckle 2.4 m aft, 101.6 mm)            0.70 deg         0.20 mm
+#   v0.2.3, v0.2.4, v0.2.5                          0.15 to 0.18     0.13 to 0.16
+#   best hull of each of 11 search arms             0.14 to 0.18     0.19 to 0.66
+#   1,120 searched hulls of 6 arms, passed or not   at most 0.21     at most 1.08
+#     of them the 529 that passed their arm's gates at most 0.21     at most 0.76
+#
+# The pinch limit sits near the geometric middle of the gap, above the largest value of a hull
+# without a knuckle and at half the smaller of the two knuckles:
+#   0.35 deg = 1.6 x 0.21 deg = 0.70 deg / 2.0 = 0.88 deg / 2.5
+# A knuckle reads as its own angle, so one below 0.35 deg is not rejected. The readings of the
+# faired hulls are mostly the mesh: 0.11 to 0.14 deg on the nearly straight waterlines from 1.2 m
+# aft of the bow to mid-length, where the facets (about 12 mm long) beat against the 50 mm
+# spans. The fitted surface has 12 longitudinal spline spans over 5.47 m and none of the searched
+# hulls shows a knuckle, so this gate is a guard on the surface fit: it has not rejected a
+# searched hull.
+# Hollow depth does not tell a knuckle from a smooth hollow (v0.2.1 is shallower than the hulls of
+# the relaxed arms), so its limit only bounds how hollow the entry may become, and it is the
+# limit the search presses on. The deepest hollow is on the 50 and 60 mm waterlines 0.30 to
+# 0.40 m aft of the bow, behind the forefoot, 0.2 to 0.6 m long. Computed mean speed gain rises
+# with it (correlation 0.84 to 0.97 among the passing hulls of each entry_x arm): best passing
+# hull +0.0032 kn at 0.20 mm (strict arm), +0.0050 kn at 0.32 mm (entry), +0.0069 kn at 0.53 mm
+# (entry_x4), +0.0087 kn at 0.67 mm (entry_x2), the last two after one stage.
+# 1.0 mm is provisional and the owner's to set: about what shows under a batten, 1.3 times the
+# deepest passing hull so far (0.76 mm). Two of the 1,120 hulls exceed it (1.00 and 1.08 mm, both
+# rejected by other gates). The entry_x arms had run one stage when this was measured, so the
+# gain at 1.0 mm is not known.
+FAIRNESS_ENTRY_PINCH_MAX_DEG = 0.35
+FAIRNESS_ENTRY_HOLLOW_DEPTH_MAX_MM = 1.0
 FAIRNESS_BUTTOCK_0075_PEAK_MAX_DEG = 3.50
 FAIRNESS_FOREBODY_KEEL_GROOVE_MAX_MM = 1e-4  # 1e-7 m
 FAIRNESS_FOREBODY_K_MIN_PER_M = 0.0
@@ -111,6 +158,8 @@ class FairnessBaseline:
     sections: tuple[FairnessSectionBaseline, ...]
     fwd_wl_turn_max_deg: float = FAIRNESS_FWD_WL_TURN_MAX_DEG
     entry_zone_turn_max_deg: float = FAIRNESS_ENTRY_ZONE_TURN_MAX_DEG
+    entry_hollow_depth_max_mm: float = FAIRNESS_ENTRY_HOLLOW_DEPTH_MAX_MM
+    entry_pinch_max_deg: float = FAIRNESS_ENTRY_PINCH_MAX_DEG
     buttock_0075_peak_max_deg: float = FAIRNESS_BUTTOCK_0075_PEAK_MAX_DEG
     forebody_keel_groove_max_mm: float = FAIRNESS_FOREBODY_KEEL_GROOVE_MAX_MM
     forebody_k_min_per_m: float = FAIRNESS_FOREBODY_K_MIN_PER_M
@@ -124,6 +173,8 @@ class FairnessBaseline:
             "thresholds": {
                 "fwd_wl_turn_max_deg": self.fwd_wl_turn_max_deg,
                 "entry_zone_turn_max_deg": self.entry_zone_turn_max_deg,
+                "entry_hollow_depth_max_mm": self.entry_hollow_depth_max_mm,
+                "entry_pinch_max_deg": self.entry_pinch_max_deg,
                 "buttock_0075_peak_max_deg": self.buttock_0075_peak_max_deg,
                 "forebody_keel_groove_max_mm": self.forebody_keel_groove_max_mm,
                 "forebody_k_min_per_m": self.forebody_k_min_per_m,

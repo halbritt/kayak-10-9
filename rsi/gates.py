@@ -75,7 +75,22 @@ from rsi.fidelity import CfdMetrics, SeakeepingMetrics
 #      version and "Build:" string, and a candidate was paired with a baseline continuation
 #      computed by the other binary. The digests are reported (cfd_reference_interfoam_sha256,
 #      cfd_candidate_interfoam_sha256, cfd_foreign_reference_allowed). No limit changes.
-GATES_VERSION = "15"
+#  16: the two forward-waterline turn gates are replaced by a hollow-depth gate and a pinch gate
+#      (owner, 2026-11-30: "I'll give up the entry. I'm wondering if the gate shouldn't be
+#      reframed some other way and whether more speed can be found. The issue wasn't so much
+#      fairness as there was a weird pinch in the boat. My solution was, 'make it fair'.").
+#      Removed as gates: entry_zone_turn_deg (waterlines 60 to 101.6 mm, 0.40 to 0.70 m aft of
+#      the bow, outward turn below 0.03 deg) and fwd_wl_turn_deg (50 to 101.6 mm, 0.645 to
+#      1.075 m, no outward turn). They held the entry convex to stop a knuckle like v0.2.1's
+#      (0.506 deg at 70 mm, 0.867 m aft of the bow), and entry_zone_turn_deg was the sole reason
+#      for 1,560 of 4,800 rejections in stages 7 to 11 of the campaign before k109_rsi_v14_cloud.
+#      Their readings stay in the metrics and are reported (entry_zone_turn_deg, fwd_wl_turn_deg
+#      in GateReport.reported).
+#      New gates, on waterlines 50 to 101.6 mm from the bow to mid-length less the stem:
+#      entry_pinch_deg (change of waterline turn within 50 mm, below 0.35 deg) and
+#      entry_hollow_depth_mm (gap under a taut string, below 1.0 mm). Measurements and margins:
+#      rsi.baseline FAIRNESS_ENTRY_*. No other limit changes.
+GATES_VERSION = "16"
 
 # Class limits (owner, 2026-11-27): "it's just an 18ft cap. USCA is 18ft and 8.5% beam at 4 in.
 # I can't think of any reason to go stricter". USCA 2026 Sea Kayak: "Maximum overall length of 18'
@@ -193,8 +208,8 @@ PROBEABLE_GATES: dict[str, tuple[str, str]] = {
     "l4_m_min": ("lower", "m"),
     "catch_width_mm": ("upper", "mm"),
     "kayakgen_waterline_hollow": ("upper", "deg"),
-    "fwd_wl_turn_deg": ("upper", "deg"),
-    "entry_zone_turn_deg": ("upper", "deg"),
+    "entry_hollow_depth_mm": ("upper", "mm"),
+    "entry_pinch_deg": ("upper", "deg"),
     "buttock_0075_peak_deg": ("upper", "deg"),
     "forebody_keel_groove_mm": ("upper", "mm"),
     "forebody_k_min": ("lower", "1/m"),
@@ -713,27 +728,35 @@ def evaluate_gates(
     )
 
     fair = baseline.fairness
-    fwd_wl_lim = fair.fwd_wl_turn_max_deg + _relax_delta("fwd_wl_turn_deg")
-    entry_zone_lim = fair.entry_zone_turn_max_deg + _relax_delta("entry_zone_turn_deg")
+    hollow_depth_lim = fair.entry_hollow_depth_max_mm + _relax_delta("entry_hollow_depth_mm")
+    pinch_lim = fair.entry_pinch_max_deg + _relax_delta("entry_pinch_deg")
     b75_lim = fair.buttock_0075_peak_max_deg + _relax_delta("buttock_0075_peak_deg")
     groove_lim = fair.forebody_keel_groove_max_mm + _relax_delta("forebody_keel_groove_mm")
     k_min_lim = fair.forebody_k_min_per_m - _relax_delta("forebody_k_min")
     dk_ds_lim = fair.forebody_dk_ds_max_per_m2 + _relax_delta("forebody_dk_ds_max")
 
     _check_finite_lt(
-        "fwd_wl_turn_deg",
-        metrics.fwd_wl_max_turn_deg,
-        fwd_wl_lim,
-        "Forward waterline turn",
-        ".5f",
+        "entry_hollow_depth_mm",
+        metrics.entry_hollow_depth_mm,
+        hollow_depth_lim,
+        "Entry hollow depth under a taut string (mm)",
+        ".3f",
     )
     _check_finite_lt(
-        "entry_zone_turn_deg",
-        metrics.entry_zone_max_turn_deg,
-        entry_zone_lim,
-        "Entry zone turn",
-        ".5f",
+        "entry_pinch_deg",
+        metrics.entry_pinch_max_deg,
+        pinch_lim,
+        "Entry pinch, waterline turn change within 50 mm (deg)",
+        ".3f",
     )
+    # Gates up to version 15, now reported so that hulls stay comparable with stored campaigns.
+    for old_gate, old_val in (
+        ("fwd_wl_turn_deg", metrics.fwd_wl_max_turn_deg),
+        ("entry_zone_turn_deg", metrics.entry_zone_max_turn_deg),
+    ):
+        old_num = _finite_float(old_val)
+        if old_num is not None:
+            reported[old_gate] = old_num
     _check_finite_lt(
         "buttock_0075_peak_deg",
         metrics.buttock_0075_peak_deg,
@@ -779,8 +802,8 @@ def evaluate_gates(
 
     fairness_pairs = (
         ("kayakgen_waterline_hollow", max(wl_hollow_lim, 1e-4)),
-        ("fwd_wl_turn_deg", 0.05),
-        ("entry_zone_turn_deg", max(entry_zone_lim, 1e-4)),
+        ("entry_hollow_depth_mm", max(hollow_depth_lim, 1e-4)),
+        ("entry_pinch_deg", max(pinch_lim, 1e-4)),
         ("buttock_0075_peak_deg", max(b75_lim, 1e-4)),
         ("forebody_keel_groove_mm", max(groove_lim, 1e-4)),
         ("forebody_k_min", 1.0),

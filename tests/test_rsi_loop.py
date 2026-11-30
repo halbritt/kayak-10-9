@@ -125,6 +125,8 @@ def _surrogate_evaluator(hull: Hull, cand_dir: Path, baseline) -> CandidateMetri
         waterline_hollow_max_deg=0.005,
         fwd_wl_max_turn_deg=-0.01,
         entry_zone_max_turn_deg=0.02,
+        entry_hollow_depth_mm=0.13,
+        entry_pinch_max_deg=0.15,
         buttock_0075_peak_deg=b75,
         forebody_max_keel_groove_mm=0.0,
         forebody_min_k=0.5,

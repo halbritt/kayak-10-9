@@ -223,7 +223,7 @@ def test_diagnose_draft_a1_z_min_and_fairness_violations(baseline_eval: tuple) -
         metrics,
         z_min_m=-0.002,
         buttock_0075_peak_deg=4.2,
-        entry_zone_max_turn_deg=0.08,
+        entry_hollow_depth_mm=1.40,
         waterline_hollow_max_deg=0.05,
     )
     gate_rep = evaluate_gates(bad, ref)

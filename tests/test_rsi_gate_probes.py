@@ -80,6 +80,8 @@ def _passing_metrics(ref, hull, *, gain_kn: float = 0.002) -> CandidateMetrics:
         has_surface_fairing=True,
         fwd_wl_max_turn_deg=-0.02,
         entry_zone_max_turn_deg=0.01,
+        entry_hollow_depth_mm=0.13,
+        entry_pinch_max_deg=0.15,
         buttock_0075_peak_deg=2.5,
         forebody_max_keel_groove_mm=0.0,
         forebody_min_k=0.5,
@@ -97,22 +99,22 @@ def _passing_metrics(ref, hull, *, gain_kn: float = 0.002) -> CandidateMetrics:
 
 
 def test_gate_relaxation_validation_and_gates_version_unchanged() -> None:
-    assert GATES_VERSION == "15"
-    r = GateRelaxation(gate="entry_zone_turn_deg", delta=0.03)
+    assert GATES_VERSION == "16"
+    r = GateRelaxation(gate="entry_pinch_deg", delta=0.03)
     assert r.to_dict() == {
-        "gates": [{"gate": "entry_zone_turn_deg", "delta": 0.03, "direction": "upper", "unit": "deg"}]
+        "gates": [{"gate": "entry_pinch_deg", "delta": 0.03, "direction": "upper", "unit": "deg"}]
     }
-    assert r.gates == ("entry_zone_turn_deg",)
-    assert r.delta_for("entry_zone_turn_deg") == 0.03
+    assert r.gates == ("entry_pinch_deg",)
+    assert r.delta_for("entry_pinch_deg") == 0.03
     assert r.delta_for("gm_225_cm") == 0.0
     assert GateRelaxation.from_dict(r.to_dict()) == r
 
     for bad_gate, bad_delta in (
         ("nonexistent_gate", 0.1),
-        ("entry_zone_turn_deg", 0.0),
-        ("entry_zone_turn_deg", -0.01),
-        ("entry_zone_turn_deg", float("nan")),
-        ("entry_zone_turn_deg", float("inf")),
+        ("entry_pinch_deg", 0.0),
+        ("entry_pinch_deg", -0.01),
+        ("entry_pinch_deg", float("nan")),
+        ("entry_pinch_deg", float("inf")),
     ):
         with pytest.raises(ValueError):
             GateRelaxation(gate=bad_gate, delta=bad_delta)
@@ -134,7 +136,7 @@ def test_evaluate_gates_relaxes_only_named_gate() -> None:
     }
 
     cases = [
-        ("entry_zone_turn_deg", 0.03, replace(base_ok, entry_zone_max_turn_deg=0.045)),
+        ("entry_pinch_deg", 0.03, replace(base_ok, entry_pinch_max_deg=0.365)),
         ("kayakgen_waterline_hollow", 0.02, replace(base_ok, waterline_hollow_max_deg=0.032)),
         ("gm_225_cm", 0.05, replace(base_ok, loads=loads_low_gm)),
         ("forebody_keel_groove_mm", 0.05, replace(base_ok, forebody_max_keel_groove_mm=0.03)),
@@ -152,7 +154,7 @@ def test_evaluate_gates_relaxes_only_named_gate() -> None:
         assert relaxed.reported["probe_unrelaxed_passed"] == 0.0
 
         # Relaxing a different gate must NOT pass this candidate
-        other_gate = "l4_m_min" if gate_name != "l4_m_min" else "entry_zone_turn_deg"
+        other_gate = "l4_m_min" if gate_name != "l4_m_min" else "entry_pinch_deg"
         other = evaluate_gates(
             cand, ref, gate_relaxation=GateRelaxation(gate=other_gate, delta=0.02)
         )
@@ -225,7 +227,7 @@ def test_probe_campaign_provenance_resume_and_promote_refusal(tmp_path: Path) ->
         return _passing_metrics(base, hull, gain_kn=(0.0 if is_base else 0.002))
 
     work_dir = tmp_path / "probe_run"
-    relax = GateRelaxation("entry_zone_turn_deg", 0.03)
+    relax = GateRelaxation("entry_pinch_deg", 0.03)
     res = run_campaign(
         CampaignConfig(
             iterations=1,
@@ -334,7 +336,7 @@ def test_probe_campaign_provenance_resume_and_promote_refusal(tmp_path: Path) ->
         )
         assert rep_dry.promotion_eligible is False
         assert rep_dry.applied is False
-        assert "entry_zone_turn_deg" in rep_dry.reason
+        assert "entry_pinch_deg" in rep_dry.reason
 
         rep_apply = promote_candidate(
             target,
@@ -355,10 +357,10 @@ def test_probe_campaign_provenance_resume_and_promote_refusal(tmp_path: Path) ->
 def test_cli_relax_gate_validation(tmp_path: Path) -> None:
     runner = CliRunner()
     for extra in (
-        ["--relax-gate", "entry_zone_turn_deg"],
+        ["--relax-gate", "entry_pinch_deg"],
         ["--relax-by", "0.03"],
         ["--relax-gate", "bad_gate", "--relax-by", "0.03"],
-        ["--relax-gate", "entry_zone_turn_deg", "--relax-by", "0"],
+        ["--relax-gate", "entry_pinch_deg", "--relax-by", "0"],
         # lists of unequal length
         ["--relax-gate", "gm_225_cm,gz_225_10_mm", "--relax-by", "0.12"],
         ["--relax-gate", "gm_225_cm", "--relax-by", "0.12,0.3"],
@@ -391,8 +393,8 @@ def test_cli_relax_gate_lists_reach_the_campaign(
     runner = CliRunner()
     for extra, expected in (
         (
-            ["--relax-gate", "entry_zone_turn_deg", "--relax-by", "0.03"],
-            GateRelaxation("entry_zone_turn_deg", 0.03),
+            ["--relax-gate", "entry_pinch_deg", "--relax-by", "0.03"],
+            GateRelaxation("entry_pinch_deg", 0.03),
         ),
         (
             # given out of the canonical order, with spaces after the commas
@@ -436,8 +438,8 @@ def test_multi_gate_relaxation_spec_forms_and_errors() -> None:
     assert GateRelaxation.from_dict(json.loads(json.dumps(raw))) == multi
 
     # the single-gate form written by the first probe campaigns still reads
-    old_form = {"gate": "entry_zone_turn_deg", "delta": 0.03, "direction": "upper", "unit": "deg"}
-    assert GateRelaxation.from_dict(old_form) == GateRelaxation("entry_zone_turn_deg", 0.03)
+    old_form = {"gate": "entry_pinch_deg", "delta": 0.03, "direction": "upper", "unit": "deg"}
+    assert GateRelaxation.from_dict(old_form) == GateRelaxation("entry_pinch_deg", 0.03)
     assert GateRelaxation.from_dict({"gate": "gm_225_cm", "delta": 0.12}).deltas == (("gm_225_cm", 0.12),)
 
     for bad_args in (
@@ -487,12 +489,12 @@ def test_evaluate_gates_relaxes_every_listed_gate_and_reports_usage() -> None:
     drops = {"gm_225_cm": 0.08, "gz_225_10_mm": 0.2, "gz_225_20_mm": 0.25, "gz_225_30_mm": 0.0}
     cand = replace(
         _low_stability_metrics(ref, base_ok, drops),
-        entry_zone_max_turn_deg=float(ref.fairness.entry_zone_turn_max_deg) + 0.01,
+        entry_pinch_max_deg=float(ref.fairness.entry_pinch_max_deg) + 0.01,
     )
 
     strict = evaluate_gates(cand, ref)
     assert sorted(v.gate for v in strict.violations) == [
-        "entry_zone_turn_deg",
+        "entry_pinch_deg",
         "gm_225_cm",
         "gz_225_10_mm",
         "gz_225_20_mm",
@@ -500,7 +502,7 @@ def test_evaluate_gates_relaxes_every_listed_gate_and_reports_usage() -> None:
     assert not any(k.startswith("probe_") for k in strict.reported)
 
     arm = GateRelaxation(
-        [*STABILITY_GATES, "entry_zone_turn_deg", "catch_width_mm"],
+        [*STABILITY_GATES, "entry_pinch_deg", "catch_width_mm"],
         [0.12, 0.3, 0.3, 0.4, 0.03, 1.0],
     )
     relaxed = evaluate_gates(cand, ref, gate_relaxation=arm)
@@ -515,7 +517,7 @@ def test_evaluate_gates_relaxes_every_listed_gate_and_reports_usage() -> None:
     assert used["gz_225_10_mm"] == pytest.approx(0.2 - GZ_TOL_MM, abs=1e-9)
     assert used["gz_225_20_mm"] == pytest.approx(0.25 - GZ_TOL_MM, abs=1e-9)
     assert used["gz_225_30_mm"] == 0.0
-    assert used["entry_zone_turn_deg"] == pytest.approx(0.01, abs=1e-9)
+    assert used["entry_pinch_deg"] == pytest.approx(0.01, abs=1e-9)
     assert used["catch_width_mm"] == 0.0
     assert all(0.0 <= used[g] <= arm.delta_for(g) for g in arm.gates)
     # the same figures from the unrelaxed report, and from the relaxed margins (delta - margin)
@@ -526,7 +528,7 @@ def test_evaluate_gates_relaxes_every_listed_gate_and_reports_usage() -> None:
     assert relaxed.to_dict()["reported"]["probe_used_gm_225_cm"] == used["gm_225_cm"]
 
     # Leaving one needed gate out of the list leaves exactly that gate violated.
-    for left_out in ("gm_225_cm", "gz_225_10_mm", "gz_225_20_mm", "entry_zone_turn_deg"):
+    for left_out in ("gm_225_cm", "gz_225_10_mm", "gz_225_20_mm", "entry_pinch_deg"):
         kept = [g for g in arm.gates if g != left_out]
         part = evaluate_gates(
             cand, ref, gate_relaxation=GateRelaxation(kept, [arm.delta_for(g) for g in kept])
@@ -799,8 +801,8 @@ def test_resume_reads_single_gate_checkpoint_in_the_old_form(tmp_path: Path) -> 
         is_base = hull.design_hash() == base.design_hash
         return _passing_metrics(base, hull, gain_kn=(0.0 if is_base else 0.002))
 
-    relax = GateRelaxation("entry_zone_turn_deg", 0.03)
-    old_form = {"gate": "entry_zone_turn_deg", "delta": 0.03, "direction": "upper", "unit": "deg"}
+    relax = GateRelaxation("entry_pinch_deg", 0.03)
+    old_form = {"gate": "entry_pinch_deg", "delta": 0.03, "direction": "upper", "unit": "deg"}
     work_dir = tmp_path / "old_run"
 
     def cfg(**kw) -> CampaignConfig:
@@ -853,7 +855,7 @@ def test_resume_reads_single_gate_checkpoint_in_the_old_form(tmp_path: Path) -> 
 
     with pytest.raises(ResumeStateError, match="gate_relaxation mismatch"):
         run_campaign(
-            cfg(iterations=2, resume=True, gate_relaxation=GateRelaxation("entry_zone_turn_deg", 0.04)),
+            cfg(iterations=2, resume=True, gate_relaxation=GateRelaxation("entry_pinch_deg", 0.04)),
             repo_root=REPO_ROOT,
             evaluator_fn=dummy_eval,
         )
@@ -878,7 +880,7 @@ def test_resume_reads_single_gate_checkpoint_in_the_old_form(tmp_path: Path) -> 
         cfd=_cfd_pass(ref, tmp_path),
     )
     assert rep.promotion_eligible is False
-    assert "gate=entry_zone_turn_deg, delta=0.03" in rep.reason
+    assert "gate=entry_pinch_deg, delta=0.03" in rep.reason
 
 
 def test_python_m_rsi_cli_runs_the_app() -> None:

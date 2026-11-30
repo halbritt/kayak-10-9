@@ -396,6 +396,8 @@ def _metrics_from_dict(raw: dict[str, Any]) -> CandidateMetrics:
         has_surface_fairing=bool(raw.get("has_surface_fairing", False)),
         fwd_wl_max_turn_deg=raw.get("fwd_wl_max_turn_deg"),
         entry_zone_max_turn_deg=raw.get("entry_zone_max_turn_deg"),
+        entry_hollow_depth_mm=raw.get("entry_hollow_depth_mm"),
+        entry_pinch_max_deg=raw.get("entry_pinch_max_deg"),
         buttock_0075_peak_deg=raw.get("buttock_0075_peak_deg"),
         forebody_max_keel_groove_mm=raw.get("forebody_max_keel_groove_mm"),
         forebody_min_k=raw.get("forebody_min_k"),
@@ -1118,8 +1120,8 @@ def _build_surrogate_dataset(
     _add("usca_4in", USCA_4IN_MIN_PCT - _rdelta("usca_4in_pct_min") + 0.01, None, lambda m: m["usca_4in_pct_exact"])
     _add("l4_m", L4_MIN_M - _rdelta("l4_m_min") + 0.0005, None, lambda m: m["l4_m"])
     _add("wl_hollow", None, WATERLINE_HOLLOW_MAX_DEG + _rdelta("kayakgen_waterline_hollow") - 0.0015, lambda m: m["waterline_hollow_max_deg"])
-    _add("fwd_wl_turn", None, baseline.fairness.fwd_wl_turn_max_deg + _rdelta("fwd_wl_turn_deg") - 0.0005, lambda m: m["fwd_wl_max_turn_deg"])
-    _add("entry_turn", None, baseline.fairness.entry_zone_turn_max_deg + _rdelta("entry_zone_turn_deg") - 0.0015, lambda m: m["entry_zone_max_turn_deg"])
+    _add("entry_hollow", None, baseline.fairness.entry_hollow_depth_max_mm + _rdelta("entry_hollow_depth_mm") - 0.02, lambda m: m["entry_hollow_depth_mm"])
+    _add("entry_pinch", None, baseline.fairness.entry_pinch_max_deg + _rdelta("entry_pinch_deg") - 0.01, lambda m: m["entry_pinch_max_deg"])
     _add("b75_peak", None, baseline.fairness.buttock_0075_peak_max_deg + _rdelta("buttock_0075_peak_deg") - 0.01, lambda m: m["buttock_0075_peak_deg"])
     _add("keel_groove", None, baseline.fairness.forebody_keel_groove_max_mm + _rdelta("forebody_keel_groove_mm"), lambda m: m["forebody_max_keel_groove_mm"])
     _add("k_min", baseline.fairness.forebody_k_min_per_m - _rdelta("forebody_k_min") + 0.02, None, lambda m: m["forebody_min_k"])

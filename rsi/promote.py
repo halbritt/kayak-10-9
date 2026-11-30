@@ -255,6 +255,8 @@ def _compute_deltas(
             6,
         ),
         "entry_zone_max_turn_deg": _finite_or_none(metrics.entry_zone_max_turn_deg),
+        "entry_hollow_depth_mm": _finite_or_none(metrics.entry_hollow_depth_mm),
+        "entry_pinch_max_deg": _finite_or_none(metrics.entry_pinch_max_deg),
         "buttock_0075_peak_deg": _delta(
             metrics.buttock_0075_peak_deg,
             base_b75.peak_turn_change_deg if base_b75 else None,

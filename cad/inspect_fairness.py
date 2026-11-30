@@ -44,6 +44,82 @@ def turns(y, spacing, span=0.05):
     return result
 
 
+def turn_change(angle, spacing, step=0.05):
+    """Change of ``turns`` between two places ``step`` apart, signed, at the midpoint between them.
+
+    A knuckle is a spike in the turn: the turn changes by about the knuckle's own angle within one
+    span. A smooth hollow changes its turn slowly.
+    """
+    h = round(step / spacing)
+    result = np.full_like(angle, np.nan)
+    lo = h // 2
+    result[lo : lo + len(angle) - h] = angle[h:] - angle[:-h]
+    return result
+
+
+def string_gap(x, y):
+    """Gap in the units of ``y`` between a line and a string pulled taut along its outer side.
+
+    ``y`` is the offset of the line from the centre plane (half-breadth of a waterline) at
+    increasing ``x``; all values finite. The string is the least concave curve on or outside the
+    line. The gap is zero wherever the line is convex and equals the hollow's depth below its own
+    chord elsewhere: what shows under a batten laid along the hull.
+    """
+    hull = []
+    for i in range(len(x)):
+        while len(hull) >= 2:
+            a, b = hull[-2], hull[-1]
+            if (x[b] - x[a]) * (y[i] - y[a]) - (y[b] - y[a]) * (x[i] - x[a]) >= 0:
+                hull.pop()
+            else:
+                break
+        hull.append(i)
+    return np.interp(x, x[hull], y[hull]) - y
+
+
+# Where the forward waterlines are judged (rsi.gates entry_hollow_depth_mm and entry_pinch_deg).
+# The pinch is read from 0.40 m aft of the bow, where the entry gate of gates versions up to 15
+# started, and not within 0.30 m of the waterline's own forward end. The 50 mm waterline leaves
+# the keel 0.18 to 0.20 m aft of the bow on every hull from v0.2.1 on, and on the faired hulls
+# its turn still changes by 0.2 to 0.4 deg per 50 mm at 0.30 to 0.50 m: that is the forefoot,
+# not a knuckle. Both readings stop at mid-length; the run is read by the 0.075 m buttock.
+ENTRY_PINCH_START_AFT_M = 0.40
+ENTRY_PINCH_RUN_IN_M = 0.30
+# The string starts 0.15 m aft of the bow. Forward of that the stem is concave behind its rounded
+# nose on the 90 and 101.6 mm waterlines of v0.2.1 and every later hull measured (0.3 to 1.0 mm,
+# 0.05 to 0.06 m aft of the bow), which is the stem's own shape. The hollows the search makes are
+# deepest 0.30 to 0.40 m aft of the bow and are not shortened by this start.
+ENTRY_STRING_START_AFT_M = 0.15
+ENTRY_PINCH_STEP_M = 0.05
+
+
+def entry_readings(aft, y, spacing):
+    """Hollow depth and pinch of one forward waterline.
+
+    ``aft`` is the distance aft of the bow in metres at equal ``spacing``, ending at mid-length;
+    ``y`` the half-breadth in metres, which must be finite from the waterline's forward end on.
+    Returns ``(hollow_depth_mm, hollow_aft_m, pinch_deg, pinch_aft_m)``:
+
+    - hollow depth: the largest gap under a string pulled taut along the outside of the waterline
+      (``string_gap``), with the place of that gap;
+    - pinch: the largest change of ``turns`` between places 50 mm apart, either way, with the
+      midpoint of the two places.
+    """
+    finite = np.flatnonzero(np.isfinite(y))
+    if len(finite) == 0 or not np.isfinite(y[finite[0] :]).all():
+        raise ValueError("waterline is not continuous from its forward end to mid-length")
+    start = max(finite[0], int(np.searchsorted(aft, ENTRY_STRING_START_AFT_M - 1e-9)))
+    gap = 1000.0 * string_gap(aft[start:], y[start:])
+    deepest = int(np.argmax(gap))
+    change = np.abs(turn_change(turns(y, spacing), spacing, ENTRY_PINCH_STEP_M))
+    zone_start = max(ENTRY_PINCH_START_AFT_M, aft[finite[0]] + ENTRY_PINCH_RUN_IN_M)
+    change[aft < zone_start - 1e-9] = np.nan
+    if not np.isfinite(change).any():
+        raise ValueError("waterline too short to read its turn change")
+    sharpest = int(np.nanargmax(change))
+    return float(gap[deepest]), float(aft[start + deepest]), float(change[sharpest]), float(aft[sharpest])
+
+
 def section_curve(mesh, x):
     ring = max(mesh.section([1, 0, 0], [x, 0, 0]).discrete, key=len)[:, 1:]
     # Follow the closed section at equal arc intervals, starting at the keel.

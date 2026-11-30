@@ -75,6 +75,8 @@ def _baseline_like(ref: BaselineReference, **overrides: object) -> CandidateMetr
         waterline_hollow_max_deg=0.0,
         fwd_wl_max_turn_deg=-0.02,
         entry_zone_max_turn_deg=0.02,
+        entry_hollow_depth_mm=0.13,
+        entry_pinch_max_deg=0.15,
         buttock_0075_peak_deg=3.38,
         forebody_max_keel_groove_mm=0.0,
         forebody_min_k=2.0,

@@ -71,6 +71,10 @@ def test_tier0_tier1_baseline_exact_match(baseline_eval: tuple) -> None:
     assert metrics.has_surface_fairing is True
     assert metrics.fwd_wl_max_turn_deg is not None and metrics.fwd_wl_max_turn_deg < 0.0
     assert metrics.entry_zone_max_turn_deg is not None and metrics.entry_zone_max_turn_deg < 0.03
+    # The repo hull is well inside the entry gates: about a seventh of the hollow-depth limit and
+    # under half the pinch limit.
+    assert metrics.entry_hollow_depth_mm is not None and 0.05 < metrics.entry_hollow_depth_mm < 0.20
+    assert metrics.entry_pinch_max_deg is not None and 0.05 < metrics.entry_pinch_max_deg < 0.20
     assert metrics.buttock_0075_peak_deg is not None and metrics.buttock_0075_peak_deg < 3.50
     assert (
         metrics.forebody_max_keel_groove_mm is not None
@@ -131,17 +135,33 @@ def test_gates_pass_on_baseline_and_fail_on_regressions(baseline_eval: tuple) ->
     assert r_usca.passed is False
     assert any(v.gate == "usca_4in_pct_min" for v in r_usca.violations)
 
-    # 3. Negative fairness (forward WL hollow, buttock kink, negative curvature)
+    # 3. Negative fairness (entry pinch, deep entry hollow, buttock kink, negative curvature)
     bad_fair = replace(
         metrics,
-        fwd_wl_max_turn_deg=0.05,
+        entry_pinch_max_deg=0.51,
+        entry_hollow_depth_mm=1.2,
         buttock_0075_peak_deg=4.10,
         forebody_min_k=-0.10,
     )
     r_fair = evaluate_gates(bad_fair, ref)
     assert r_fair.passed is False
     fair_gates = {v.gate for v in r_fair.violations}
-    assert {"fwd_wl_turn_deg", "buttock_0075_peak_deg", "forebody_k_min"} <= fair_gates
+    assert {
+        "entry_pinch_deg",
+        "entry_hollow_depth_mm",
+        "buttock_0075_peak_deg",
+        "forebody_k_min",
+    } <= fair_gates
+
+    # 3b. The turn gates of versions up to 15 are reported, not judged: a smooth hollow that
+    # they rejected passes, and its readings stay in the report.
+    hollow = replace(metrics, fwd_wl_max_turn_deg=0.02, entry_zone_max_turn_deg=0.20)
+    r_hollow = evaluate_gates(hollow, ref)
+    assert r_hollow.passed is True
+    assert "entry_zone_turn_deg" not in r_hollow.margins
+    assert "fwd_wl_turn_deg" not in r_hollow.margins
+    assert r_hollow.reported["entry_zone_turn_deg"] == 0.20
+    assert r_hollow.reported["fwd_wl_turn_deg"] == 0.02
 
     # 4. Lost stability
     assert metrics.loads is not None
@@ -394,10 +414,10 @@ def test_gates_fail_closed_on_nonfinite_tier1_and_none_rows(baseline_eval: tuple
         ("l4_m_min", replace(metrics, l4_m=pos_inf)),
         ("kayakgen_waterline_hollow", replace(metrics, waterline_hollow_max_deg=nan)),
         ("kayakgen_waterline_hollow", replace(metrics, waterline_hollow_max_deg=neg_inf)),
-        ("fwd_wl_turn_deg", replace(metrics, fwd_wl_max_turn_deg=nan)),
-        ("fwd_wl_turn_deg", replace(metrics, fwd_wl_max_turn_deg=neg_inf)),
-        ("entry_zone_turn_deg", replace(metrics, entry_zone_max_turn_deg=nan)),
-        ("entry_zone_turn_deg", replace(metrics, entry_zone_max_turn_deg=neg_inf)),
+        ("entry_hollow_depth_mm", replace(metrics, entry_hollow_depth_mm=nan)),
+        ("entry_hollow_depth_mm", replace(metrics, entry_hollow_depth_mm=neg_inf)),
+        ("entry_pinch_deg", replace(metrics, entry_pinch_max_deg=nan)),
+        ("entry_pinch_deg", replace(metrics, entry_pinch_max_deg=neg_inf)),
         ("buttock_0075_peak_deg", replace(metrics, buttock_0075_peak_deg=nan)),
         ("buttock_0075_peak_deg", replace(metrics, buttock_0075_peak_deg=neg_inf)),
         ("forebody_keel_groove_mm", replace(metrics, forebody_max_keel_groove_mm=nan)),
@@ -532,8 +552,8 @@ def test_gates_fail_closed_on_malformed_tier2_and_numpy_bool(baseline_eval: tupl
         ("l4_m_min", replace(metrics, l4_m=nb)),  # type: ignore[arg-type]
         ("transition_monotonic", replace(metrics, transition_dB_per_20cm=(0.5, nb, 0.4))),  # type: ignore[arg-type]
         ("kayakgen_waterline_hollow", replace(metrics, waterline_hollow_max_deg=nb)),  # type: ignore[arg-type]
-        ("fwd_wl_turn_deg", replace(metrics, fwd_wl_max_turn_deg=nb)),  # type: ignore[arg-type]
-        ("entry_zone_turn_deg", replace(metrics, entry_zone_max_turn_deg=nb)),  # type: ignore[arg-type]
+        ("entry_hollow_depth_mm", replace(metrics, entry_hollow_depth_mm=nb)),  # type: ignore[arg-type]
+        ("entry_pinch_deg", replace(metrics, entry_pinch_max_deg=nb)),  # type: ignore[arg-type]
         ("buttock_0075_peak_deg", replace(metrics, buttock_0075_peak_deg=nb)),  # type: ignore[arg-type]
         ("forebody_keel_groove_mm", replace(metrics, forebody_max_keel_groove_mm=nb)),  # type: ignore[arg-type]
         ("forebody_k_min", replace(metrics, forebody_min_k=nb)),  # type: ignore[arg-type]
