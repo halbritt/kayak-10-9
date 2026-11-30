@@ -30,6 +30,7 @@ Linearised or left out: the free-surface condition is linear and applied at `z =
 Verified by the runs below:
 
 - In the thin-hull limit, where Michell's integral is the exact answer, the solver approaches it from below as the grid is refined and is still 5 to 12 % short at 80 stations and 3 to 6 % short at 160. Convergence to Michell is the trend, not something these runs reach.
+- **The scatter of a paired difference with the grid has one cause, and an option removes it.** The free-surface rows hold a false row-to-row saw-tooth wave. With the lateral low-pass term (off by default) the difference between two hulls follows a smooth curve in the station count (scatter 14 to 36 mN without it, under 1 mN with it), and the wave drag can be read from the solution's wave field three ways that agree within 0.01 N on a difference. The hull-pressure value reads 0.13 to 0.16 N lower than the wave field on the hull a search selected. See "Row-to-row saw-tooth, low-pass term and wave drag from the wave field".
 - **Fine grids do not converge the paired difference.** On the whole GPU, up to 115 stations (17 500 panels), the fixed-pose difference moves from grid to grid as much as on the coarse grids, and changes of the near-hull row width, source height and row count spread it by 0.02 to 0.045 N at 80 to 100 stations. Pooled over 25 such cases the difference for `iter137_cand004` is -0.006 ± 0.005, -0.027 ± 0.007 and -0.046 ± 0.013 N at 5.0, 5.5 and 6.2 kn, negative in every case at the upper two speeds. See "Fine grids on the whole GPU".
 - On the fixed Wigley hull the solver is within 7 % of an independent linear Rankine-panel calculation at seven Froude numbers. It differs from four measured residuary coefficients by 1 to 17 % and exceeds two wake-survey wave coefficients by 6 and 20 %.
 - Free to sink and trim, sinkage on the Wigley hull is 8 to 12 % below the experiments and **trim is biased bow up by up to 0.4 % of length**. This matters for the kayak; see "Limitations".
@@ -362,6 +363,123 @@ Kayak baseline, three speeds at one pose, wall time for the whole call (panellin
 - A free run cost 53 to 59 s per hull at 80 stations (two speeds, 14 flow solutions), about 40 % of it re-balancing the pose on the loaded host.
 - The rows from 100 stations up, the thin-hull runs and the second half of the variants were timed while another process was repeatedly trying to load a model onto the same card (an alert responder restarted the stopped LLM service, which then failed for lack of memory and retried). One single-precision comparison failed for lack of memory because of it and was repeated. No result is affected, since a case either completes or fails; the timings of those rows may be a little slow.
 
+## Row-to-row saw-tooth, low-pass term and wave drag from the wave field
+
+Added 2026-11-30. Two options of `rsi/panel_solver.py`, both off by default: `PanelConfig.lowpass` (the lateral low-pass term) and `PanelConfig.wave_field` (free surface 1.0 waterline length behind the stern, for the readings below). With both off the solver returns the same bits as before on every case compared (8 on the host, 12 on the GPU, including the three grids of the Tier 1 wave term). Nothing in the gates, the evaluator or the stored reference values uses them yet.
+
+All kayak numbers in this section: 225 lb, sea water, level pose unless stated, 5.0 / 5.5 / 6.2 kn, single precision, Dawson, 8 girth panels, rows = 0.6 x stations, end clustering 0.8, RTX 3090 Ti. "Baseline" is `hull/kayak-10-9.hull.json` (v0.2.5). "Winner" is the best hull of campaign `k109_rsi_v16_deep` (`r0_s5_iter007_cand015`), which is not in the repository. [Measurement data](data/wave-field.json).
+
+### The saw-tooth
+
+The scatter of a paired difference with the station count, which "Fine grids on the whole GPU" could not remove, has one cause. It was found by the design study of 2026-11-30 (`~/.cache/kayak-10-9/reports/gpu-wave-drag-tooling-design-2026-11-30.md`); the experiments of this paragraph are that study's and are not repeated here. The shortest lateral wave the free-surface rows can hold alternates in sign from one row to the next. The grid cannot tell the wave of that length that leaves to port from the one that leaves to starboard, so it holds both as one standing saw-tooth that cannot leave sideways. It is about 1 mm high and 1 m long on the kayak, runs aft beside the hull and into the wake, and its pressure acts on the hull. Each time a change of grid fits one more of these waves between bow and stern, the hull pressure integral swings through one cycle. The number of such waves along the hull grows as sqrt(stations) / speed, which is the pattern of the earlier station ladders (fit R^2 0.99; a fixed period fits with 0.66 to 0.84). Changing only the rows at a fixed station count reproduces the whole swing; the free-surface extent, the end clustering, the hull stations and the girth panels each move the difference by 0.013 N or less. The Wigley hull, which is wall-sided, does not raise it.
+
+### The low-pass term
+
+`lowpass > 0` adds `mu S[D phi']` to the free-surface condition, with `mu = lowpass / waterline length`. `S` is the difference of order `lowpass_order` across the rows, scaled to be 1 for a row-to-row saw-tooth and `sin(pi / m)^order` for a wave with `m` rows to its lateral wavelength. The saw-tooth then decays along the track like `exp(-mu x / 2)`. The matrix keeps its size: the cost of a solve does not change (0.25 s for three speeds at 60 stations with the longer free surface, 0.60 s at 80).
+
+The form is a trade. A term strong enough to remove the swing also removes the steepest diverging waves the grid was carrying, those with fewer than about eight rows to a lateral wavelength (beyond about 70 degrees from the track at 60 stations). The design study's prototype used the fourth difference at 4 per metre (21.7 per waterline length). The tested setting here is the **sixth difference at 25 per waterline length** (`lowpass=ps.LOWPASS_RATE`, `lowpass_order=6`, the default order). 25 forms were run on 21 grids each; the table gives the two and three neighbours.
+
+Scatter is the root mean square about a quadratic in the station count over 40, 42, ... 80 stations. "Change" is the mean over those 21 grids against the same mean without the term, which averages the swing out over about two of its periods; that reference is itself uncertain by about 0.5 %.
+
+| Term | Winner minus baseline, scatter, hull pressure, mN | The same by the mean of the three wave-field readings, mN | Baseline, wide box, change | Baseline, wave cuts within 70 deg, change | Baseline, wave cuts within 60 deg, change | Baseline, hull pressure, change |
+|---|---|---|---|---|---|---|
+| off | 14.4 / 21.1 / 35.8 | 15.7 / 21.0 / 36.8 | | | | |
+| fourth difference, 21.7 (prototype) | 0.30 / 0.38 / 0.36 | 0.34 / 0.29 / 0.50 | -7.5 / -5.3 / -4.1 % | -1.4 / -1.8 / -1.2 % | +0.2 / -0.6 / -0.4 % | -0.6 / -0.8 / -0.4 % |
+| **sixth difference, 25 (tested setting)** | 0.36 / 0.68 / 0.58 | 0.47 / 0.54 / 0.47 | -4.7 / -3.8 / -2.9 % | -0.2 / -1.1 / -0.8 % | +0.5 / -0.4 / -0.3 % | -0.4 / -0.7 / -0.3 % |
+| sixth difference, 16 | 0.26 / 0.53 / 1.39 | 0.27 / 0.64 / 0.86 | -4.1 / -3.4 / -2.6 % | -0.1 / -1.0 / -0.7 % | +0.5 / -0.4 / -0.3 % | -0.2 / -0.6 / -0.2 % |
+| eighth difference, 43 | 0.62 / 0.99 / 0.58 | 0.96 / 0.83 / 0.60 | -4.1 / -3.4 / -2.7 % | -0.0 / -1.0 / -0.7 % | +0.5 / -0.4 / -0.3 % | -0.5 / -0.8 / -0.4 % |
+| twelfth difference, 21.7 | 0.72 / 0.96 / 3.06 | 0.94 / 1.29 / 1.84 | -2.3 / -2.5 / -1.9 % | +0.2 / -0.9 / -0.6 % | +0.5 / -0.4 / -0.2 % | -0.1 / -0.5 / -0.1 % |
+
+- The scatter of the hull-pressure difference in the solver's default configuration (free surface 0.5 lengths behind the stern), same 21 grids: 14.4 / 21.1 / 35.8 mN off, 0.30 / 0.37 / 0.34 mN with the prototype's term, 0.36 / 0.69 / 0.58 mN with the tested setting. Over 40 to 92 stations (27 grids): 0.45 / 0.57 / 0.56 and 0.43 / 0.93 / 0.94 mN. The mean of that difference over 40 to 80 stations is -0.026 / +0.114 / +0.252 N off and -0.025 / +0.114 / +0.255 N with the tested setting.
+- **No form tried removes the swing and leaves the far-field value within 1 %.** The gentlest form tried (sixteenth difference at 10.8, which leaves 1.6 to 6.7 mN of scatter) lowers the wide-box value by 1.6 to 2.1 %; by the term's response those were waves with two to four rows to a lateral wavelength. The tested setting takes 1.3 to 3.0 % more. By wave direction (baseline wave cuts, mean of the 21 grids, against no term): the band from 60 to 70 degrees loses 7 to 9 % with the tested setting and 12 to 17 % with the prototype's; the band from 70 to 75 degrees loses 32 to 41 % and 51 to 61 %. Waves within 60 degrees are the same under every form, to the 0.5 % that the reference allows.
+- The tested setting halves the prototype's loss in the 60 to 70 degree band and keeps every scatter under 1 mN. Weaker or sharper terms lose less and leave about 1 mN or more at one speed or another.
+- The side effect grows with the row width. On 24 stations (the host tests) the Wigley hull's pressure value moves by 2.5 %.
+
+Wigley hull, the two tables of "Other estimates of the same force" (`Cw x 10^3` at Fn 0.30 / 0.35 / 0.40 / 0.45):
+
+| | Off (as tabulated above) | Fourth difference, 21.7 | Sixth difference, 25 |
+|---|---|---|---|
+| Hull pressure, reference grid | 1.590 / 1.281 / 2.141 / 3.293 | 1.586 / 1.274 / 2.136 / 3.291 (-0.3 / -0.5 / -0.2 / -0.1 %) | 1.587 / 1.275 / 2.137 / 3.291 (-0.2 / -0.5 / -0.2 / -0.1 %) |
+| Control surface, wider grid | 1.338 / 1.074 / 1.957 / 3.198 | 1.273 / 0.991 / 1.868 / 3.105 (-4.8 / -7.7 / -4.5 / -2.9 %) | 1.307 / 1.030 / 1.909 / 3.150 (-2.3 / -4.1 / -2.4 / -1.5 %) |
+
+### Three readings of the wave field
+
+`solve_wave_field` is `solve_fixed` that keeps the solution. Three functions then read the wave resistance from the waves that solution carries:
+
+- `momentum_box(case)`: momentum flux through the wide box of control planes. It is the existing control-surface estimate (`rw_farfield_N`), evaluated after the solve, and equal to it to the last bit.
+- `close_box(case)`: the same flux through a box whose side plane lies 0.03 waterline lengths outside the widest immersed section, with transverse planes 0.05 lengths behind the stern and 0.10 ahead of the bow. More than half of the momentum leaves through its side plane, against about a seventh for the wide box.
+- `wave_cut(case)`: the wave elevation on every free-surface column from 0.06 to 0.55 lengths behind the stern, expanded in a cosine series across the half width; each lateral mode is fitted by least squares to the free wave the linear dispersion relation allows it, and carries a known resistance (Eggers' transverse-cut analysis). It uses no velocity and no hull quantity, and splits the resistance by wave direction. A row-to-row saw-tooth is outside its modes.
+
+`wave_drag(case, second)` returns the three, their mean (`value_N`), half their range (`spread_N`), the change of the mean between two station counts when a second grid is given (`grid_N`) and the root sum of squares of the two (`error_N`). `WaveDrag.minus` forms the difference of two hulls reading by reading. `scripts/panel_wave_field.py` prints all of it for hull JSON files.
+
+**An exact check.** With the uniform stream as base flow and a thin hull, Michell's integral is exact for each hull and for a difference. Difference returned over the exact difference, low-pass term at the tested setting, double precision:
+
+| Case, 60 stations | Hull pressure | Wide box | Close box | Wave cuts |
+|---|---|---|---|---|
+| Thin Wigley hull (B/L 0.005) and a twin with a 6 % hollow 0.035 lengths wide in the entry, Fn 0.30 / 0.35 / 0.392 / 0.45 | 0.93 / 0.99 / 0.97 / 0.94 | 0.98 / 1.02 / 0.94 / 0.86 | 0.93 / 0.99 / 0.94 / 0.89 | 0.96 / 0.98 / 0.90 / 0.89 |
+| The same with the hollow twice as long, Fn 0.45 | 0.95 | 1.05 | 0.99 | 1.09 |
+| Winner and baseline with every half-breadth times 0.05, 5.0 / 5.5 / 6.2 kn | 0.96 / 0.93 / 0.94 | 1.08 / 0.97 / 0.97 | | |
+| The same at 80 stations | 0.94 / 0.93 / 0.95 | 1.09 / 1.00 / 1.00 | | |
+
+The first row's wide box without the term is 0.94 / 0.97 / 0.92 / 0.87, and with the prototype's term 1.00 / 1.01 / 0.90 / 0.80. At 80 stations the tested setting gives 0.98 / 1.03 / 0.98 / 0.91. So each reading returns a thin-hull difference within 15 % at 60 stations; the absolute level of the wave-field readings is 82 to 93 % of Michell there.
+
+**The kayak pair.** Winner minus baseline in newtons at 5.0 / 5.5 / 6.2 kn. The design study's numbers were made with scratch code and the prototype's term; the second block is this repository's code with that term, the third with the tested setting.
+
+| Reading | Stations | Design study | Repository code, fourth difference at 4 per metre | Repository code, tested setting |
+|---|---|---|---|---|
+| Hull pressure | 60 | -0.03 / +0.11 / +0.25 | -0.026 / +0.115 / +0.249 | -0.025 / +0.115 / +0.251 |
+| Hull pressure | 80 | -0.041 / +0.100 / +0.235 | -0.041 / +0.100 / +0.236 | -0.041 / +0.101 / +0.237 |
+| Wide box | 60 | +0.098 / +0.260 / +0.418 | +0.098 / +0.261 / +0.419 | +0.093 / +0.251 / +0.405 |
+| Wide box | 80 | +0.096 / +0.259 / +0.416 | +0.096 / +0.259 / +0.416 | +0.092 / +0.252 / +0.404 |
+| Close box | 60 | +0.093 / +0.251 / +0.400 | +0.093 / +0.251 / +0.401 | +0.093 / +0.249 / +0.397 |
+| Close box | 80 | +0.093 / +0.253 / +0.403 | +0.093 / +0.254 / +0.405 | +0.092 / +0.253 / +0.401 |
+| Wave cuts | 60 | +0.091 / +0.241 / +0.409 | +0.091 / +0.241 / +0.409 | +0.087 / +0.233 / +0.398 |
+| Wave cuts | 80 | +0.090 / +0.241 / +0.407 | +0.090 / +0.241 / +0.407 | +0.086 / +0.236 / +0.397 |
+| `wave_drag`, 80 with 60 as second grid | | | | +0.090 ± 0.003 / +0.247 ± 0.009 / +0.401 ± 0.004 |
+
+v0.2.5 minus v0.2.3, both held at the sinkage and trim v0.2.3 takes at each speed (5.07, 6.78 and 9.16 mm; 0.0019, 0.0044 and 0.0095 rad bow up; free on 50 stations without the term):
+
+| Reading | Stations | Design study | Repository code, fourth difference at 4 per metre | Repository code, tested setting |
+|---|---|---|---|---|
+| Hull pressure | 80 | -0.332 / -0.277 / -0.352 | -0.332 / -0.277 / -0.352 | -0.332 / -0.277 / -0.349 |
+| Wide box | 60 | -0.187 / -0.127 / -0.314 | -0.187 / -0.127 / -0.314 | -0.201 / -0.145 / -0.341 |
+| Wide box | 80 | -0.210 / -0.155 / -0.356 | -0.210 / -0.155 / -0.355 | -0.222 / -0.172 / -0.376 |
+| Close box | 60 | | -0.211 / -0.159 / -0.373 | -0.214 / -0.163 / -0.373 |
+| Close box | 80 | -0.229 / -0.180 / -0.396 | -0.229 / -0.179 / -0.396 | -0.232 / -0.183 / -0.398 |
+| Wave cuts | 60 | | -0.207 / -0.165 / -0.354 | -0.217 / -0.178 / -0.373 |
+| Wave cuts | 80 | -0.228 / -0.189 / -0.390 | -0.228 / -0.189 / -0.389 | -0.238 / -0.202 / -0.404 |
+| `wave_drag`, 80 with 60 as second grid | | | | -0.231 ± 0.021 / -0.186 ± 0.028 / -0.393 ± 0.034 |
+
+### What is converged and what is not
+
+- **Absolute wave drag is not converged.** From 60 to 80 stations the baseline's wide box rises 3.7 / 2.0 / 0.9 %, its close box 2.7 / 1.5 / 0.5 % and its wave cuts 3.6 / 2.0 / 0.8 % (tested setting). Half the range of the three readings is 1.2 to 2.3 % of their mean. The baseline reads 1.14 ± 0.04, 2.64 ± 0.08 and 5.26 ± 0.07 N at 80 stations.
+- **Differences between near-identical hulls at one pose converge.** Winner minus baseline moves by 0.005 N or less between 60 and 80 stations in every reading, and half the range of the three readings is 0.003 to 0.009 N.
+- **Differences between less alike hulls, and in a running pose, converge less well.** v0.2.5 minus v0.2.3 in the running pose moves by 0.02 to 0.035 N from 60 to 80 stations, always towards more gain for v0.2.5.
+- **The low-pass term itself moves a wave-field difference**, and `error_N` does not contain that. All three readings see the same filtered field. Winner minus baseline by the mean of the three, averaged over 40 to 80 stations: +0.080 / +0.230 / +0.368 N without the term, +0.091 / +0.246 / +0.402 N with the tested setting, +0.095 / +0.252 / +0.411 N with the prototype's; over all 25 forms tried it lies between +0.088 / +0.238 / +0.387 and +0.099 / +0.259 / +0.418 N. The cause is in the wave directions: the winner makes more waves within 60 degrees of the track (+0.116 / +0.275 / +0.530 N by the wave cuts, the same within 0.002 N under every form and without the term) and fewer of the steep diverging waves beyond, which are the waves the term removes and the grid resolves worst. Treat a wave-field difference as uncertain by about 0.01 N at 5.0 and 5.5 kn and 0.02 N at 6.2 kn from this alone, more when the two hulls differ mainly in their steep waves.
+- Single precision changes these readings by 0.0001 N or less at 60 stations.
+
+### The hull-pressure value reads low on this pair, and why that matters for a search
+
+On winner minus baseline the hull pressure integral (`rw_N`, the wave term the search objective has used) reads -0.04 / +0.10 / +0.24 N at 80 stations and is still falling with refinement (-0.03 / +0.11 / +0.25 at 60). The three readings of the same solution's wave field give +0.09 / +0.25 / +0.40 N and do not move. The pressure integral is 0.13 to 0.16 N lower. In the thin-hull limit the two routes agree with the exact difference within 15 %; as the beam of this pair is restored the pressure route separates from the wave field and becomes grid-dependent (design study: ratio 0.92, 0.83, 0.72, 0.45 at beam factors 0.05, 0.25, 0.5, 1). The cause was not found; it arises at the hull surface or within the first rows beside it.
+
+It reads lower on the promotions too: on v0.2.5 against v0.2.3 in the running pose it credits 0.10 and 0.09 N more gain than the wave field at 5.0 and 5.5 kn, and 0.04 N less at 6.2 kn. It does not read lower on every pair: on a hull 3 % fuller at the forward shoulder (the pair of the GPU tests) it is 0.01 to 0.04 N higher than the wave field.
+
+A search that scores the pressure integral is rewarded for hulls on which that integral errs low. Its winners are, by selection, hulls whose wave drag that integral under-reads: by hull pressure this winner reads 0.03 to 0.04 N better than the baseline at 5.0 kn and 0.10 to 0.11 N worse at 5.5 kn; by the wave field it is 0.09 N and 0.25 N worse. A wave term read from the wave field does not have this error. It has the uncertainties listed above, it does not see waves the grid cannot carry (beyond about 75 degrees), and like every number here it is linear potential flow.
+
+### Time and memory
+
+RTX 3090 Ti shared with other work, CuPy 14.2.0, single precision, tested setting, four speeds in flight (`KAYAK109_PANEL_GPU_STREAMS` default). Peak of CuPy's memory pool.
+
+| Case | Panels (hull, surface) | Solve, s | Three readings, s | Memory in the solve, GiB | Memory in the readings, GiB |
+|---|---|---|---|---|---|
+| Level pose, three speeds, 60 stations | 480, 5760 | 0.25 | 0.21 | 2.9 | 2.8 |
+| Level pose, three speeds, 80 stations | 640, 10080 | 0.60 | 0.40 | 8.6 | 5.3 |
+| Running pose, three poses, 60 stations | 480, 5760 | 0.53 | 0.57 | 1.5 | 2.8 |
+| Running pose, three poses, 80 stations | 640, 10080 | 1.19 | 1.06 | 4.5 | 5.3 |
+| Level pose, three speeds, 60 stations, double precision | 480, 5760 | 1.69 | 1.28 | 5.9 | 5.5 |
+
+The term adds 0.8 GiB to the 80-station solve and no measurable time. On the host (numpy) the readings cost more than the solve, because the control planes hold several thousand points; the host tests use fewer.
+
 ## Cross-check with the Michell tier on the kayak
 
 Baseline, 225 lb, newtons. Michell and friction are Tier 1's own (`rsi.panel_hull.tier1_parts`); the panel values are on 60 stations and 36 rows.
@@ -436,6 +554,7 @@ On the same seed hull, the new solver was faster in all six alternating pairs. M
 - **Free-running paired differences are unresolved** (above).
 - **Fixed-pose paired differences** have sample standard deviations up to 0.006 to 0.014 N depending on speed in this sweep. The grid family can share discretisation and model bias. Grids up to 115 stations and changes of row width, source height and row count did not reduce the scatter ("Fine grids on the whole GPU").
 - **Absolute wave resistance of the baseline kayak** has a grid-to-grid standard deviation of 4.1 to 5.8 % of its mean across the three speeds. Refinement gives a nonmonotonic sequence.
+- **The low-pass term and the wave-field readings** are options, off by default, and nothing scores them yet. The term lowers wave-field values by 3 to 5 % (the steepest diverging waves) and shifts a wave-field difference by 0.01 to 0.03 N against the unfiltered solver averaged over its swing; the hull-pressure difference departs from the wave field by 0.13 to 0.16 N on a search winner for a reason that was not found. Station sweeps, forms tried and the thin-hull checks are in the section named above; the sweeps were run with scratch drivers that are not in the repository, and their results are in `data/wave-field.json`.
 - **The control-surface estimate** differs from computed Wigley hull pressure by 10 to 17 % at Fn 0.30 to 0.40 and by 1 % at Fn 0.45. Its error relative to the physical force remains unknown.
 - **The waterline term** is omitted from reported resistance on the evidence of the Wigley comparison. On the 60-station grid its candidate-minus-baseline change has magnitude up to 0.0111 N at a fixed pose. In the free-pose comparison it reaches −0.0555 N for `iter137_cand004` at 6.2 kn.
 - **Linear free surface.** At 6.2 kn the computed bow wave beside the hull is about 20 mm against a draft of 89 mm. Nothing here measures what the linearisation costs on this hull. [S3] reports that iterating to the nonlinear condition changed the Wigley `Cw` by 1 to 9 % on its coarse grid.
@@ -451,6 +570,9 @@ python scripts/panel_gpu_ladder.py ladder thin variants precision free   # CuPy,
 OMP_NUM_THREADS=4 python scripts/panel_gpu_ladder.py timing --backend numpy --nx 100 --prefix fine-cpu-
 python -m pytest tests/test_panel_solver.py            # numpy backend
 python -m pytest tests/test_panel_solver_gpu.py        # needs the gpu extra (CuPy) and a CUDA device
+python -m pytest tests/test_panel_wave_field.py        # low-pass term and wave-field readings, numpy backend
+python -m pytest tests/test_panel_wave_field_gpu.py    # the same at 40 to 64 stations; needs CuPy and a CUDA device
+python scripts/panel_wave_field.py --reference hull/kayak-10-9.hull.json CANDIDATE.hull.json --stations 60 80
 ```
 
 The original validation outputs are in `docs/panel-solver/data/*.json`, each with the versions and time of its run. The common-pose control above uses the archived baseline and one additional candidate solve per speed. The finalist hulls are read from the campaign directory `~/.cache/kayak-10-9/campaigns/k109_rsi_v7_localfriction/` (`--campaign` to change it); they are not in the repository. The runs used Python 3.12.3, NumPy 2.5.5, SciPy 1.18.1 and, for the GPU rows, CuPy 14.2.0 (cuda12x) with CUDA 12.8 on driver 615.71.10.
