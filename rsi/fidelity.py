@@ -33,6 +33,28 @@ def _ensure_cad_on_path() -> None:
         sys.path.insert(0, cad_dir)
 
 
+def openfoam_case_runner() -> Any:
+    """The module cad/run_openfoam_cfd.py (meshing and interFoam runs), with its OpenFOAM shell
+    replaced by cad/foam_exec.run_foam, which runs on this host or, with
+    KAYAK_RSI_OPENFOAM_CONTAINER set, in that image. On this host the two run the same argv. The
+    module's own file is left as it is because the CFD reference key hashes its bytes."""
+    _ensure_cad_on_path()
+    import foam_exec
+    import run_openfoam_cfd
+
+    run_openfoam_cfd._run_foam = foam_exec.run_foam
+    return run_openfoam_cfd
+
+
+def openfoam_bashrc_present(bashrc: Path) -> bool:
+    """Whether ``bashrc`` exists where OpenFOAM runs: this host, or the image named by
+    KAYAK_RSI_OPENFOAM_CONTAINER (cad/foam_exec.py)."""
+    _ensure_cad_on_path()
+    from foam_exec import bashrc_present
+
+    return bashrc_present(Path(bashrc))
+
+
 def resolve_openfoam_bashrc(bashrc: Path | None = None) -> Path:
     if bashrc is not None:
         return Path(bashrc)
@@ -728,7 +750,7 @@ def stage_openfoam_case(
     manifest = {
         "hull_name": hull_name,
         "bashrc": str(resolved_bashrc),
-        "bashrc_exists": resolved_bashrc.is_file(),
+        "bashrc_exists": openfoam_bashrc_present(resolved_bashrc),
         "speeds_kn": list(speeds_kn),
         "end_steps": int(end_steps),
         "np_ranks": int(np_ranks),
@@ -880,7 +902,7 @@ def evaluate_tier2_cfd(
         end_steps=end_steps,
         bashrc=resolved_bashrc,
     )
-    if not dry_run and resolved_bashrc.is_file():
+    if not dry_run and openfoam_bashrc_present(resolved_bashrc):
         cached_payload = _load_cfd_cache(cache_root, cache_key, key_obj, speeds_kn)
         if cached_payload is not None:
             work.mkdir(parents=True, exist_ok=True)
@@ -918,7 +940,7 @@ def evaluate_tier2_cfd(
             dry_run=dry_run,
             elapsed_s=round(time.monotonic() - t0, 3),
             bashrc=str(resolved_bashrc),
-            bashrc_exists=resolved_bashrc.is_file(),
+            bashrc_exists=openfoam_bashrc_present(resolved_bashrc),
             staging_dir=str(work),
             output_json_path=str(out_json),
         )
@@ -931,14 +953,14 @@ def evaluate_tier2_cfd(
             dry_run=True,
             elapsed_s=round(time.monotonic() - t0, 3),
             bashrc=str(resolved_bashrc),
-            bashrc_exists=resolved_bashrc.is_file(),
+            bashrc_exists=openfoam_bashrc_present(resolved_bashrc),
             staging_dir=str(work),
             posed=posed,
             speeds={},
             output_json_path=str(out_json),
         )
 
-    if not resolved_bashrc.is_file():
+    if not openfoam_bashrc_present(resolved_bashrc):
         return CfdMetrics(
             valid=False,
             error=f"OpenFOAM bashrc not found: {resolved_bashrc}",
@@ -953,7 +975,8 @@ def evaluate_tier2_cfd(
 
     try:
         _ensure_cad_on_path()
-        from run_openfoam_cfd import build_mesh, run_interfoam_case
+        cfd_runner = openfoam_case_runner()
+        build_mesh, run_interfoam_case = cfd_runner.build_mesh, cfd_runner.run_interfoam_case
 
         with contextlib.redirect_stdout(sys.stderr):
             mesh_info = build_mesh(hull_name, work, resolved_bashrc, np_ranks=np_ranks)
@@ -1023,7 +1046,7 @@ def evaluate_tier2_cfd(
             dry_run=False,
             elapsed_s=round(time.monotonic() - t0, 3),
             bashrc=str(resolved_bashrc),
-            bashrc_exists=resolved_bashrc.is_file(),
+            bashrc_exists=openfoam_bashrc_present(resolved_bashrc),
             staging_dir=str(work),
             posed=posed,
             output_json_path=str(out_json),

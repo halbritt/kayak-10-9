@@ -56,6 +56,8 @@ from rsi.fidelity import (
     _atomic_write_json,
     _ensure_cad_on_path,
     evaluate_tier2_cfd,
+    openfoam_bashrc_present,
+    openfoam_case_runner,
     resolve_openfoam_bashrc,
     resolve_tier2_cache_root,
     stage_openfoam_case,
@@ -311,6 +313,10 @@ def reference_key(
 # refused like a mismatch; ``stamp_reference_identity`` records it afterwards, on the host that
 # built the reference. ``allow_foreign_reference`` accepts a mismatch or an unknown identity and
 # is recorded in the result.
+#
+# A host whose own build differs can run the reference's binary in a container image
+# (KAYAK_RSI_OPENFOAM_CONTAINER, cad/foam_exec.py, docker/openfoam2606-noble/); the identity is
+# then that of the image's interFoam, read inside the image.
 SOLVER_BINARY = "interFoam"
 IDENTITY_MATCH = "match"
 IDENTITY_MISMATCH = "mismatch"
@@ -320,9 +326,13 @@ STAMP_COMMAND = "python -m rsi stamp-cfd-reference"
 
 
 def _foam_shell(bashrc: Path, shell_cmd: str, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
-    """Run a short shell command with the OpenFOAM environment of ``bashrc``."""
+    """Run a short shell command with the OpenFOAM environment of ``bashrc`` (on this host, or in
+    the image of KAYAK_RSI_OPENFOAM_CONTAINER)."""
+    _ensure_cad_on_path()
+    from foam_exec import foam_argv
+
     return subprocess.run(
-        ["bash", "--noprofile", "--norc", "-c", 'setup=$1; cmd=$2; source "$setup" "" >/dev/null 2>&1; eval "$cmd"', "foam", str(bashrc), shell_cmd],
+        foam_argv(bashrc, shell_cmd, 'setup=$1; cmd=$2; source "$setup" "" >/dev/null 2>&1; eval "$cmd"'),
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -330,8 +340,47 @@ def _foam_shell(bashrc: Path, shell_cmd: str, timeout: float = 60.0) -> subproce
     )
 
 
+_CONTAINER_PROBE = (
+    f'p=$(command -v {SOLVER_BINARY}) && p=$(readlink -f "$p") && [ -f "$p" ] || exit 3; '
+    'echo "path=$p"; echo "sha256=$(sha256sum "$p" | cut -d" " -f1)"; '
+    'echo "owner=$(dpkg-query -S "$p" 2>/dev/null | head -n1)"; '
+    'name=$(dpkg-query -S "$p" 2>/dev/null | head -n1 | sed "s/: .*//; s/,.*//"); '
+    '[ -n "$name" ] && echo "package=$(dpkg-query -W -f=\'${Package} ${Version}\' "$name")"; '
+    'echo "os=$(. /etc/os-release && echo "$PRETTY_NAME")"; '
+    f'{SOLVER_BINARY} -help 2>&1 | sed -n "s/^Build:[[:space:]]*/build=/p" | head -n1'
+)
+
+
+def _container_solver_identity(bashrc: str, image: str) -> tuple[tuple[str, Any], ...]:
+    """The identity of the interFoam that ``bashrc`` resolves inside ``image``, read in the image."""
+    from foam_exec import image_id
+
+    found = _foam_shell(Path(bashrc), _CONTAINER_PROBE, timeout=300)
+    fields = dict(ln.split("=", 1) for ln in found.stdout.splitlines() if "=" in ln)
+    digest = fields.get("sha256", "")
+    if found.returncode != 0 or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise RuntimeError(
+            f"{SOLVER_BINARY} not found in the OpenFOAM environment of {bashrc} in container image {image} "
+            f"(rc={found.returncode}): {(found.stderr or found.stdout).strip()[-400:]}"
+        )
+    return (
+        ("binary", SOLVER_BINARY),
+        ("interfoam_sha256", digest),
+        ("interfoam_path", fields.get("path")),
+        ("build", fields.get("build") or None),
+        ("package", fields.get("package") or None),
+        ("platform", f"{fields.get('os') or 'unknown OS'} in a container on {platform.platform()}"),
+        ("hostname", socket.gethostname()),
+        ("bashrc", str(bashrc)),
+        ("container_image", image),
+        ("container_image_id", image_id(image)),
+    )
+
+
 @lru_cache(maxsize=8)
-def _solver_identity_cached(bashrc: str) -> tuple[tuple[str, Any], ...]:
+def _solver_identity_cached(bashrc: str, image: str | None = None) -> tuple[tuple[str, Any], ...]:
+    if image is not None:
+        return _container_solver_identity(bashrc, image)
     found = _foam_shell(Path(bashrc), f'p=$(command -v {SOLVER_BINARY}) && readlink -f "$p"')
     lines = found.stdout.strip().splitlines()
     binary = Path(lines[-1]) if found.returncode == 0 and lines else None
@@ -380,8 +429,15 @@ def solver_identity(bashrc: Path) -> dict[str, Any]:
     it came from; they were equal on two hosts whose binaries differed, so they decide nothing.
     The digest covers the executable only, not the OpenFOAM libraries it loads. Raises
     RuntimeError when the environment has no interFoam.
+
+    With KAYAK_RSI_OPENFOAM_CONTAINER set (cad/foam_exec.py) the solver is the one in that image,
+    whose digest is computed inside the image; ``container_image`` and ``container_image_id`` then
+    say which image it was.
     """
-    return dict(_solver_identity_cached(str(bashrc)))
+    _ensure_cad_on_path()
+    from foam_exec import container_image
+
+    return dict(_solver_identity_cached(str(bashrc), container_image()))
 
 
 def identity_digest(identity: Any) -> str | None:
@@ -896,7 +952,7 @@ def apply_settle_treatment(case_dir: Path, step: int, u_mps: float, sponge_frequ
 def run_pair_case(case_dir: Path, bashrc: Path, end_step: int, np_ranks: int) -> Path:
     """Run interFoam on a prepared pair case and return its force history file."""
     _ensure_cad_on_path()
-    from run_openfoam_cfd import _run_foam
+    from foam_exec import run_foam as _run_foam
 
     case_dir = Path(case_dir)
     cmd = f"mpirun -np {np_ranks} interFoam -parallel > logs/interFoam.log 2>&1"
@@ -998,7 +1054,8 @@ def _ensure_cfd_reference(
       compared with.
     """
     _ensure_cad_on_path()
-    from run_openfoam_cfd import build_mesh, run_interfoam_case
+    cfd_runner = openfoam_case_runner()
+    build_mesh, run_interfoam_case = cfd_runner.build_mesh, cfd_runner.run_interfoam_case
 
     key, key_obj = reference_key(baseline_hull.design_hash(), settings, bashrc)
     ref_root = Path(root) / key
@@ -1181,7 +1238,7 @@ def _invalid(
         dry_run=dry_run,
         elapsed_s=round(time.monotonic() - t0, 3),
         bashrc=str(bashrc),
-        bashrc_exists=bashrc.is_file(),
+        bashrc_exists=openfoam_bashrc_present(bashrc),
         staging_dir=str(work),
         posed=posed,
         mesh_info=mesh_info,
@@ -1224,7 +1281,7 @@ def evaluate_tier2_cfd_paired(
     work = Path(work_dir)
     resolved_bashrc = resolve_openfoam_bashrc(bashrc)
     out_json = work / "openfoam_cfd_metrics.json"
-    if not resolved_bashrc.is_file():
+    if not openfoam_bashrc_present(resolved_bashrc):
         return _invalid(f"OpenFOAM bashrc not found: {resolved_bashrc}", t0, resolved_bashrc, work, out_json)
 
     baseline_hull = baseline.hull

@@ -26,6 +26,7 @@ from rsi.fidelity import (
     CfdMetrics,
     SeakeepingMetrics,
     evaluate_tier2_seakeeping,
+    openfoam_bashrc_present,
     resolve_openfoam_bashrc,
 )
 from rsi.gates import RACE_PACE_POWERS_W, GateReport, evaluate_gates
@@ -574,7 +575,7 @@ def _lookup_verified_tier2_cache(
                         dry_run=False,
                         elapsed_s=0.0,
                         bashrc=str(resolve_openfoam_bashrc()),
-                        bashrc_exists=resolve_openfoam_bashrc().is_file(),
+                        bashrc_exists=openfoam_bashrc_present(resolve_openfoam_bashrc()),
                         staging_dir=str(of_path.parent),
                         posed=of_raw.get("posed"),
                         mesh_info=of_raw.get("mesh_info"),
