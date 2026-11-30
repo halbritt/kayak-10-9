@@ -76,6 +76,22 @@ the grid held, those with fewer than about eight rows to a lateral wavelength, s
 resistance read from the wave field falls by a few percent; the waves within 60 degrees of the
 track change by under 1 %. The measurements are in ``docs/panel-solver/README.md``.
 
+Wave resistance read from the wave field (``solve_wave_field``, ``wave_drag``)
+---------------------------------------------------------------------------
+``solve_wave_field`` is ``solve_fixed`` that keeps the solution. Three readings then give the
+wave resistance from the waves the solution carries, without the hull pressure integral:
+
+* ``momentum_box(case)``: the momentum flux through the wide box of control planes of the
+  configuration. It is the control-surface estimate above (``rw_farfield_N``), evaluated after
+  the solve.
+* ``close_box(case)``: the same flux through a box drawn close to the hull.
+* ``wave_cut(case)``: transverse cuts of the wave elevation behind the stern, fitted to the
+  free waves of the linear dispersion relation; elevation only, split by wave direction.
+
+``wave_drag`` returns the three, their mean and an error estimate from their spread and, when
+a second station count is supplied, from the change between the two grids. The readings need
+the free surface to reach 1.0 waterline length behind the stern (``wave_field=True``).
+
 What is linearised or left out
 ------------------------------
 * The free-surface condition is linear and is applied on the still waterplane z = 0, not on the
@@ -118,7 +134,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as _wait_all
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 import gc
 import math
@@ -134,19 +150,27 @@ from scipy.optimize import brentq
 G = 9.80665
 KN = 0.514444
 FOUR_PI = 4.0 * math.pi
+WAVE_FIELD_DOWNSTREAM = 1.0  # free surface behind the stern that ``wave_field`` asks for, waterline lengths
 LOWPASS_RATE = 25.0  # tested strength of the lateral low-pass term, per waterline length (PanelConfig.lowpass)
 
 __all__ = [
     "PanelConfig",
     "PanelResult",
     "PanelSet",
+    "WaveDrag",
+    "WaveField",
+    "close_box",
     "get_backend",
     "hydrostatics",
     "make_panels",
+    "momentum_box",
     "solve_fixed",
     "solve_free",
+    "solve_wave_field",
     "static_pose",
     "velocity_influence",
+    "wave_cut",
+    "wave_drag",
     "wigley_mesh",
 ]
 
@@ -188,12 +212,23 @@ class PanelConfig:
     # tested value). See "Lateral low-pass term" in the module docstring.
     lowpass: float = 0.0
     lowpass_order: int = 6  # the term's difference across the rows: sixth (tested), or another even order
+    # Free surface long enough behind the stern for the wave-field readings (momentum_box,
+    # wave_cut, wave_drag). False (the default): ``downstream`` as given. True: at least
+    # WAVE_FIELD_DOWNSTREAM waterline lengths.
+    wave_field: bool = False
+
+    @property
+    def downstream_extent(self) -> float:
+        """Free surface behind the stern: ``downstream``, or at least 1.0 with ``wave_field``."""
+        return max(self.downstream, WAVE_FIELD_DOWNSTREAM) if self.wave_field else self.downstream
 
     def n_panels(self) -> tuple[int, int]:
         """(hull panels, free-surface panels) for this configuration."""
         frac = _station_fractions(self.nx_hull, self.end_cluster)
         n_up = len(_outer_columns(frac[1] - frac[0], 1.0 / self.nx_hull, self.upstream, self.end_growth))
-        n_dn = len(_outer_columns(frac[-1] - frac[-2], 1.0 / self.nx_hull, self.downstream, self.end_growth))
+        n_dn = len(
+            _outer_columns(frac[-1] - frac[-2], 1.0 / self.nx_hull, self.downstream_extent, self.end_growth)
+        )
         return self.nx_hull * self.nz_hull, (n_up + self.nx_hull + n_dn) * self.ny_fs
 
     @classmethod
@@ -808,6 +843,7 @@ class _Grid:
     wl_dy: np.ndarray  # (nx,) change of waterline half-breadth over each hull station interval
     half_width: float
     wetted_area: float
+    row_frac: np.ndarray  # (ny + 1,) free-surface row lines, as fractions from the waterline outwards
 
 
 def _build_grid(tris_water: np.ndarray, cfg: PanelConfig) -> _Grid:
@@ -855,7 +891,7 @@ def _build_grid(tris_water: np.ndarray, cfg: PanelConfig) -> _Grid:
     hull = make_panels(np.stack([a, d, c, b], axis=1))  # normal out of the hull
 
     up = lwl * _outer_columns(frac_x[1] - frac_x[0], 1.0 / nx, cfg.upstream, cfg.end_growth)
-    dn = lwl * _outer_columns(frac_x[-1] - frac_x[-2], 1.0 / nx, cfg.downstream, cfg.end_growth)
+    dn = lwl * _outer_columns(frac_x[-1] - frac_x[-2], 1.0 / nx, cfg.downstream_extent, cfg.end_growth)
     n_up, n_dn = len(up), len(dn)
     nxf = n_up + nx + n_dn
     xn = np.concatenate([x0 - np.cumsum(up)[::-1], xs, x1 + np.cumsum(dn)])
@@ -904,6 +940,7 @@ def _build_grid(tris_water: np.ndarray, cfg: PanelConfig) -> _Grid:
         wl_dy=np.diff(nodes[:, nz, 1]),
         half_width=width,
         wetted_area=2.0 * float(hull.area.sum()),
+        row_frac=frac,
     )
 
 
@@ -970,12 +1007,14 @@ def solve_fixed(
     h: float = 0.0,
     trim: float = 0.0,
     keep_profile: bool = False,
+    _keep: dict[str, Any] | None = None,
 ) -> list[PanelResult]:
     """Flow about a hull held in the pose its triangles already have (water frame, bow at -x).
 
     ``tris_water`` are both sides of the hull, (n, 3, 3). The influence matrices do not depend
     on speed, so several speeds at one pose share one assembly. ``h`` and ``trim`` are only
-    recorded in the results.
+    recorded in the results. ``_keep`` is filled by ``solve_wave_field`` with the grid and the
+    source densities; it changes no result.
     """
     if cfg.linearisation not in ("dawson", "kelvin"):
         raise ValueError("linearisation must be 'dawson' or 'kelvin'")
@@ -1073,18 +1112,11 @@ def solve_fixed(
 
     ff_geom = None
     if cfg.farfield:
-        t2 = time.perf_counter()
-        ff_geom = _farfield_points(grid, cfg, max(speeds), g)
-        ff_pts = np.concatenate([ff_geom["aft"], ff_geom["fwd"], ff_geom["side"]])
-        if cfg.linearisation == "dawson":
-            ff_geom["v_h"], ff_geom["w_h"] = velocity_influence(xp, ff_pts, hull, z_image=True, **kw)
-        else:
-            ff_geom["v_h"] = velocity_influence(xp, ff_pts, hull, **kw)
-        ff_geom["v_f"] = velocity_influence(xp, ff_pts, fs, **kw)
-        _sync(xp)
-        ff_geom["setup_s"] = time.perf_counter() - t2
+        ff_geom = _farfield_setup(xp, grid, cfg, max(speeds), g, kw)
     need_yc = ff_geom is not None or cfg.waterline_eta != "row0"
     yc_host = _host(yc) if need_yc else None
+    if _keep is not None:
+        _keep.update(grid=grid, sig_b=_host(sig_b), by_speed={})
 
     def one_speed(u: float, a: Any) -> PanelResult:
         """One speed. ``a`` holds the hull rows of the matrix; its other rows are overwritten."""
@@ -1110,10 +1142,12 @@ def solve_fixed(
         eta = (u * u / (2.0 * g)) * (1.0 - q2.reshape(-1) - 2.0 * (fmat @ sig))
         # one transfer for this speed: on a GPU that other processes use, every wait for a result
         # costs a turn in its queue
-        packed = _host(xp.concatenate([forces, eta]))
+        packed = _host(xp.concatenate([forces, eta] if _keep is None else [forces, eta, sig]))
         solve_s = time.perf_counter() - t1
         fx, fx_lin, fz, my = (float(v) for v in packed[:4])
-        eta2 = packed[4:].reshape(shape)
+        eta2 = packed[4 : 4 + nf].reshape(shape)
+        if _keep is not None:
+            _keep["by_speed"][u] = (packed[4 + nf :], eta2)
         # elevation beside the hull at the middle of each station interval: the collocation
         # points sit fs_shift spacings upstream of there
         rows = slice(grid.n_up, grid.n_up + grid.nx)
@@ -1195,6 +1229,23 @@ def _waterline_mid(grid: _Grid) -> np.ndarray:
 # --------------------------------------------------------------------------------------------
 # control-surface (far-field) estimate
 # --------------------------------------------------------------------------------------------
+
+
+def _farfield_setup(
+    xp: Any, grid: _Grid, cfg: PanelConfig, u_max: float, g: float, kw: dict[str, Any]
+) -> dict[str, Any]:
+    """Control planes of ``cfg`` and the velocity influence of every panel at their points."""
+    t2 = time.perf_counter()
+    ff_geom = _farfield_points(grid, cfg, u_max, g)
+    ff_pts = np.concatenate([ff_geom["aft"], ff_geom["fwd"], ff_geom["side"]])
+    if cfg.linearisation == "dawson":
+        ff_geom["v_h"], ff_geom["w_h"] = velocity_influence(xp, ff_pts, grid.hull, z_image=True, **kw)
+    else:
+        ff_geom["v_h"] = velocity_influence(xp, ff_pts, grid.hull, **kw)
+    ff_geom["v_f"] = velocity_influence(xp, ff_pts, grid.fs, **kw)
+    _sync(xp)
+    ff_geom["setup_s"] = time.perf_counter() - t2
+    return ff_geom
 
 
 def _farfield_points(grid: _Grid, cfg: PanelConfig, u_max: float, g: float) -> dict[str, Any]:
@@ -1289,6 +1340,366 @@ def _farfield(
         parts["aft_potential"] + parts["aft_kinetic"] - parts["fwd_potential"] - parts["fwd_kinetic"] + t3
     )
     return total, parts
+
+
+# --------------------------------------------------------------------------------------------
+# wave resistance read from the wave field
+# --------------------------------------------------------------------------------------------
+
+# Defaults of the readings, in waterline lengths. They are choices about where to read a wave
+# field, not properties of any hull.
+READING_MARGIN = 0.25  # free surface that must lie beyond the last station a reading uses
+CLOSE_BOX_CLEARANCE = 0.03  # side plane of the close box, outside the widest immersed section
+CLOSE_BOX_BEHIND_STERN = 0.05
+CLOSE_BOX_AHEAD_BOW = 0.10
+CLOSE_BOX_NY = 96  # quadrature points across and down the close box: its planes cut steeper
+CLOSE_BOX_NZ = 32  # gradients than those of the wide box
+WAVE_CUT_START = 0.06  # first and last transverse cut behind the stern
+WAVE_CUT_END = 0.55
+WAVE_CUT_BANDS_DEG = (30.0, 45.0, 60.0, 70.0, 75.0)
+
+
+@dataclass
+class WaveField:
+    """One pose solved at one or more speeds, kept so that its wave field can be read.
+
+    Made by ``solve_wave_field``. ``results`` are what ``solve_fixed`` returns for the same
+    arguments. The arrays are on the host: ``sig_b`` is the double-body source density of the
+    hull panels for a unit stream, ``sig[i]`` the source density of the wave part at speed ``i``
+    (hull panels, then free-surface panels, unit stream) and ``eta[i]`` the wave elevation in
+    metres at the free-surface collocation points, shape (columns, rows).
+    """
+
+    cfg: PanelConfig
+    rho: float
+    g: float
+    backend: str
+    results: list[PanelResult]
+    grid: _Grid = field(repr=False)
+    sig_b: np.ndarray = field(repr=False)
+    sig: list[np.ndarray] = field(repr=False)
+    eta: list[np.ndarray] = field(repr=False)
+
+    @property
+    def speeds_mps(self) -> list[float]:
+        return [r.speed_mps for r in self.results]
+
+    @property
+    def behind_stern(self) -> float:
+        """Free surface behind the stern, in waterline lengths."""
+        return float(self.grid.x_nodes[-1] - self.grid.x_bow - self.grid.lwl) / self.grid.lwl
+
+    @property
+    def ahead_bow(self) -> float:
+        """Free surface ahead of the bow, in waterline lengths."""
+        return float(self.grid.x_bow - self.grid.x_nodes[0]) / self.grid.lwl
+
+
+def solve_wave_field(
+    tris_water: np.ndarray,
+    speeds_mps: Any,
+    cfg: PanelConfig = PanelConfig(wave_field=True),
+    *,
+    rho: float = 1025.0,
+    g: float = G,
+    backend: str = "numpy",
+    h: float = 0.0,
+    trim: float = 0.0,
+) -> WaveField:
+    """``solve_fixed`` that also keeps the solution, for ``momentum_box``, ``wave_cut`` and ``wave_drag``.
+
+    The hull is held in the pose its triangles have: for a running pose, pass
+    ``pose_triangles(vertices, faces, h, trim)`` at that sinkage and trim. The flow solve, its
+    cost and its results are those of ``solve_fixed``. The readings need a free surface that
+    reaches well behind the stern (``PanelConfig(wave_field=True)`` or ``downstream`` of 1.0 or
+    more); each reading checks the extent it needs and refuses a grid that is too short.
+    """
+    keep: dict[str, Any] = {}
+    results = solve_fixed(tris_water, speeds_mps, cfg, rho=rho, g=g, backend=backend, h=h, trim=trim, _keep=keep)
+    by_speed = keep["by_speed"]
+    return WaveField(
+        cfg=cfg,
+        rho=rho,
+        g=g,
+        backend=backend,
+        results=results,
+        grid=keep["grid"],
+        sig_b=keep["sig_b"],
+        sig=[by_speed[r.speed_mps][0] for r in results],
+        eta=[by_speed[r.speed_mps][1] for r in results],
+    )
+
+
+def _need_extent(case: WaveField, behind: float, ahead: float, what: str) -> None:
+    if case.behind_stern < behind + READING_MARGIN - 1e-9:
+        raise ValueError(
+            f"{what} reads the wave field up to {behind:g} waterline lengths behind the stern and needs "
+            f"{READING_MARGIN:g} more beyond it; the free surface ends at {case.behind_stern:.3f}. "
+            "Solve with PanelConfig(wave_field=True) or a larger downstream."
+        )
+    if case.ahead_bow < ahead - 1e-9:
+        raise ValueError(
+            f"{what} needs {ahead:g} waterline lengths of free surface ahead of the bow; "
+            f"the grid has {case.ahead_bow:.3f}"
+        )
+
+
+def momentum_box(
+    case: WaveField,
+    *,
+    side: float | None = None,
+    behind_stern: float | None = None,
+    ahead_bow: float | None = None,
+    ny: int | None = None,
+    nz: int | None = None,
+) -> list[tuple[float, dict[str, float]]]:
+    """Wave resistance of each speed from the momentum flux through a box of control planes.
+
+    This is the control-surface estimate of ``farfield=True`` (``_farfield``), evaluated on a
+    kept solution, so one solve can be read through several boxes. With no arguments the box is
+    the one the configuration describes (``ff_side``, ``ff_behind_stern``, ``ff_ahead_bow``,
+    ``ff_ny``, ``ff_nz``) and the value is ``rw_farfield_N`` of that configuration. ``side`` is
+    the distance of the side plane from the centreplane, ``behind_stern`` and ``ahead_bow`` the
+    positions of the two transverse planes, all in waterline lengths; ``ny`` and ``nz`` are the
+    quadrature points across and down each plane. The transverse planes go to the nearest
+    free-surface column. Returns ``(newtons, parts)`` for each speed.
+    """
+    grid, cfg = case.grid, case.cfg
+    box = replace(
+        cfg,
+        farfield=True,
+        ff_side=cfg.ff_side if side is None else side * grid.lwl / grid.half_width,
+        ff_behind_stern=cfg.ff_behind_stern if behind_stern is None else behind_stern,
+        ff_ahead_bow=cfg.ff_ahead_bow if ahead_bow is None else ahead_bow,
+        ff_ny=cfg.ff_ny if ny is None else ny,
+        ff_nz=cfg.ff_nz if nz is None else nz,
+    )
+    y_side = box.ff_side * grid.half_width
+    if not float(grid.hull.corners[:, :, 1].max()) < y_side < grid.half_width:
+        raise ValueError("the side plane of the box must lie outside the hull and inside the free surface")
+    _need_extent(case, box.ff_behind_stern, box.ff_ahead_bow, "the momentum box")
+    xp = get_backend(case.backend)
+    dt = np.float64 if cfg.precision == "double" else np.float32
+    kw: dict[str, Any] = dict(pair_budget=cfg.pair_budget, dtype=dt)
+    geo = _farfield_setup(xp, grid, box, max(case.speeds_mps), case.g, kw)
+    yc = np.asarray(grid.fs_pts[:, 1], dtype=dt).reshape(grid.nxf, grid.ny)
+    sig_b = xp.asarray(case.sig_b)
+    out = [
+        _farfield(xp, grid, box, geo, xp.asarray(sig), sig_b, eta, yc, u, case.rho, case.g)
+        for u, sig, eta in zip(case.speeds_mps, case.sig, case.eta)
+    ]
+    del geo
+    return out
+
+
+def close_box(
+    case: WaveField,
+    clearance: float = CLOSE_BOX_CLEARANCE,
+    *,
+    ny: int = CLOSE_BOX_NY,
+    nz: int = CLOSE_BOX_NZ,
+) -> list[tuple[float, dict[str, float]]]:
+    """``momentum_box`` drawn close to the hull.
+
+    The side plane lies ``clearance`` waterline lengths outside the widest immersed section, the
+    aft plane just behind the stern and the forward plane just ahead of the bow. Most of the
+    wave momentum then leaves through the side plane, so this reading shares little quadrature
+    with the wide box, and the waves have crossed little of the grid when they are read.
+    """
+    widest = float(case.grid.hull.corners[:, :, 1].max()) / case.grid.lwl
+    return momentum_box(
+        case,
+        side=widest + clearance,
+        behind_stern=CLOSE_BOX_BEHIND_STERN,
+        ahead_bow=CLOSE_BOX_AHEAD_BOW,
+        ny=ny,
+        nz=nz,
+    )
+
+
+def wave_cut(
+    case: WaveField,
+    *,
+    start: float = WAVE_CUT_START,
+    end: float = WAVE_CUT_END,
+    bands_deg: tuple[float, ...] = WAVE_CUT_BANDS_DEG,
+    nyquist_fraction: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Wave-pattern resistance of each speed from transverse cuts of the wave elevation.
+
+    The elevation on every free-surface column between ``start`` and ``end`` waterline lengths
+    behind the stern is expanded in a cosine series across the half width ``W`` (lateral
+    wavenumbers ``n pi / W``). Along the track each lateral mode is fitted by least squares,
+    weighted with the column length, to the one free wave the linear dispersion relation allows
+    it, ``kx^2 = k0^2 [1 + sqrt(1 + 4 ky^2 / k0^2)] / 2`` with ``k0 = g / U^2``. A mode of
+    amplitude ``a`` travelling at ``theta`` to the track (``tan(theta) = ky / kx``) carries the
+    resistance ``rho g a^2 W (1 - cos^2(theta) / 2) / 2``, twice that for ``n = 0`` (Eggers'
+    transverse-cut analysis). Only the elevation is used: no velocities, no hull quantities.
+
+    Modes are taken up to ``nyquist_fraction`` of the shortest lateral wave the narrowest row
+    can hold. A row-to-row saw-tooth is beyond that limit and is not counted. Returns for each
+    speed ``total_N``, ``bands_N`` (the part within each angle of ``bands_deg`` from the track,
+    cumulative), ``modes``, ``steepest_deg`` and ``unfitted`` (the share of the cuts' variance
+    that the fitted free waves do not explain: local flow near the stern, decay along the track
+    and waves the dispersion relation does not allow).
+    """
+    if not 0.0 <= start < end:
+        raise ValueError("wave cuts need 0 <= start < end")
+    _need_extent(case, end, 0.0, "the wave-cut analysis")
+    grid = case.grid
+    shape = (grid.nxf, grid.ny)
+    xcol = grid.fs_pts[:, 0].reshape(shape)[:, 0]
+    x_stern = grid.x_bow + grid.lwl
+    cols = np.flatnonzero((xcol > x_stern + start * grid.lwl) & (xcol < x_stern + end * grid.lwl))
+    if len(cols) < 8:
+        raise ValueError(f"only {len(cols)} free-surface columns lie in the wave-cut window; 8 are needed")
+    ycol = grid.fs_pts[:, 1].reshape(shape)[cols]
+    if float(np.ptp(ycol, axis=0).max()) > 1e-9 * grid.lwl:  # pragma: no cover - behind the stern they are
+        raise ValueError("the free-surface rows are not straight in the wave-cut window")
+    y = ycol[0]
+    width = grid.half_width
+    wy = width * np.diff(grid.row_frac)  # behind the stern the rows run from the centreplane
+    xs = xcol[cols] - x_stern
+    wx = np.diff(grid.x_nodes)[cols]
+    n_modes = int(nyquist_fraction * width / float(wy.min()))
+    ky = np.arange(n_modes + 1) * math.pi / width
+    basis = np.cos(ky[:, None] * y[None, :]) * wy[None, :]  # midpoint rule over each row
+    norm = np.where(ky == 0.0, 1.0, 2.0) / width
+    out: list[dict[str, Any]] = []
+    for u, eta in zip(case.speeds_mps, case.eta):
+        k0 = case.g / (u * u)
+        coef = (np.asarray(eta, dtype=float)[cols] @ basis.T) * norm[None, :]  # (cuts, modes)
+        kx = k0 * np.sqrt(0.5 * (1.0 + np.sqrt(1.0 + 4.0 * ky * ky / (k0 * k0))))
+        cos_t = kx / np.hypot(kx, ky)
+        sw = np.sqrt(wx)
+        drag = np.empty(len(ky))
+        misfit = 0.0
+        for m in range(len(ky)):
+            design = np.column_stack([np.cos(kx[m] * xs), np.sin(kx[m] * xs)]) * sw[:, None]
+            amp = np.linalg.lstsq(design, coef[:, m] * sw, rcond=None)[0]
+            misfit += float((((design @ amp) - coef[:, m] * sw) ** 2).sum()) * (1.0 if m == 0 else 0.5)
+            energy = 0.5 if m == 0 else 0.25  # mean square of the mode across the width
+            drag[m] = case.rho * case.g * float(amp @ amp) * 2.0 * width * energy * (1.0 - 0.5 * cos_t[m] ** 2)
+        angle = np.degrees(np.arccos(cos_t))
+        power = float(((coef * sw[:, None]) ** 2 * np.where(ky == 0.0, 1.0, 0.5)[None, :]).sum())
+        out.append(
+            {
+                "total_N": float(drag.sum()),
+                "bands_N": {f"{b:g}": float(drag[angle <= b].sum()) for b in bands_deg},
+                "modes": int(len(ky)),
+                "steepest_deg": float(angle[-1]),
+                "unfitted": misfit / power if power > 0.0 else 0.0,
+            }
+        )
+    return out
+
+
+@dataclass(frozen=True)
+class WaveDrag:
+    """Wave resistance at one speed read from the wave field, in newtons, with an error estimate.
+
+    ``value_N`` is the mean of the three wave-field readings. ``spread_N`` is half the range of
+    the three. ``grid_N`` is the change of ``value_N`` between two station counts, when a second
+    grid was supplied. ``error_N`` is the root sum of squares of the two. It measures how well
+    the readings and the grids agree about this linear solution; it says nothing about the
+    linearisation or about viscosity. ``pressure_N`` is the hull-pressure value ``rw_N`` of the
+    same solution, for comparison; it is not part of ``value_N``.
+    """
+
+    speed_mps: float
+    pressure_N: float
+    wide_box_N: float
+    close_box_N: float
+    wave_cut_N: float
+    value_N: float
+    spread_N: float
+    grid_N: float | None
+    error_N: float
+    second: "WaveDrag | None" = None  # the same readings on the second grid
+
+    @classmethod
+    def from_readings(
+        cls,
+        speed_mps: float,
+        pressure_N: float,
+        wide_box_N: float,
+        close_box_N: float,
+        wave_cut_N: float,
+        second: "WaveDrag | None" = None,
+    ) -> "WaveDrag":
+        three = (wide_box_N, close_box_N, wave_cut_N)
+        value = sum(three) / 3.0
+        spread = 0.5 * (max(three) - min(three))
+        grid_n = None if second is None else abs(value - second.value_N)
+        return cls(
+            speed_mps=speed_mps,
+            pressure_N=pressure_N,
+            wide_box_N=wide_box_N,
+            close_box_N=close_box_N,
+            wave_cut_N=wave_cut_N,
+            value_N=value,
+            spread_N=spread,
+            grid_N=grid_n,
+            error_N=math.hypot(spread, grid_n or 0.0),
+            second=second,
+        )
+
+    def minus(self, other: "WaveDrag") -> "WaveDrag":
+        """This hull less another at the same speed: each reading differenced, then combined.
+
+        The spread and the grid change are those of the differences, which agree far better
+        than the readings themselves when the two hulls are alike and share grid and pose.
+        """
+        if abs(self.speed_mps - other.speed_mps) > 1e-9 * max(abs(self.speed_mps), 1.0):
+            raise ValueError("the two readings are at different speeds")
+        if (self.second is None) != (other.second is None):
+            raise ValueError("one reading has a second grid and the other has not")
+        return WaveDrag.from_readings(
+            self.speed_mps,
+            self.pressure_N - other.pressure_N,
+            self.wide_box_N - other.wide_box_N,
+            self.close_box_N - other.close_box_N,
+            self.wave_cut_N - other.wave_cut_N,
+            None if self.second is None or other.second is None else self.second.minus(other.second),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def wave_drag(
+    case: WaveField,
+    second: WaveField | None = None,
+    *,
+    close_ny: int = CLOSE_BOX_NY,
+    close_nz: int = CLOSE_BOX_NZ,
+) -> list[WaveDrag]:
+    """The three wave-field readings of each speed of ``case``, combined, with an error estimate.
+
+    The readings are the momentum flux through the wide box of the configuration (``rw_farfield_N``
+    when the solve already has it), the momentum flux through ``close_box`` and the ``wave_cut``
+    total. ``second`` is the same hull, pose and speeds solved on another station count (for
+    example ``case`` at 80 stations and ``second`` at 60): the values are those of ``case``, and
+    the change between the two grids goes into the error estimate. See ``WaveDrag``.
+    ``close_ny`` and ``close_nz`` are the quadrature points of the close box.
+    """
+    others: list[WaveDrag | None] = [None] * len(case.results)
+    if second is not None:
+        if not np.allclose(case.speeds_mps, second.speeds_mps, rtol=1e-12, atol=0.0):
+            raise ValueError("the second grid was not solved at the same speeds")
+        if (case.grid.nx, case.grid.ny) == (second.grid.nx, second.grid.ny):
+            raise ValueError("the second grid must differ from the first")
+        others = list(wave_drag(second, close_ny=close_ny, close_nz=close_nz))
+    if all(r.rw_farfield_N is not None for r in case.results):
+        wide = [float(r.rw_farfield_N) for r in case.results]  # type: ignore[arg-type]
+    else:
+        wide = [v for v, _ in momentum_box(case)]
+    close = [v for v, _ in close_box(case, ny=close_ny, nz=close_nz)]
+    cut = [c["total_N"] for c in wave_cut(case)]
+    return [
+        WaveDrag.from_readings(r.speed_mps, r.rw_N, wide[i], close[i], cut[i], others[i])
+        for i, r in enumerate(case.results)
+    ]
 
 
 # --------------------------------------------------------------------------------------------
