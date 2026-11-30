@@ -124,6 +124,13 @@ def main():
                 if k.startswith(("KAYAK109_PANEL", "KAYAK_RSI_PANEL", "CUDA_MPS_",
                                  "KAYAK_RSI_GPU_PANEL", "CUDA_VISIBLE_DEVICES"))},
     }
+    if args.reference:
+        old = json.loads(args.reference.read_text())
+        for k in ("mesh_sha256", "gpu", "cupy", "cuda_runtime", "driver_version", "physics"):
+            # Signed zero survives JSON serialization, as does every finite float's binary value.
+            if json.dumps(old[k], sort_keys=True) != json.dumps(result[k], sort_keys=True):
+                args.output.write_text(json.dumps(result, allow_nan=False, indent=1) + "\n")
+                raise SystemExit(f"{args.output} differs from {args.reference} in {k}")
     walls = []
     for _ in range(args.reps):
         device.synchronize()
@@ -135,12 +142,6 @@ def main():
             raise ValueError("timed evaluation changed its speed tables or 225 lb resistance curve")
     result.update(wall_s=walls, median_panel_s=statistics.median(walls))
     args.output.write_text(json.dumps(result, allow_nan=False, indent=1) + "\n")
-    if args.reference:
-        old = json.loads(args.reference.read_text())
-        for k in ("mesh_sha256", "gpu", "cupy", "cuda_runtime", "driver_version", "physics"):
-            # Signed zero survives JSON serialization, as does every finite float's binary value.
-            if json.dumps(old[k], sort_keys=True) != json.dumps(result[k], sort_keys=True):
-                raise SystemExit(f"{args.output} differs from {args.reference} in {k}")
     print(f"{args.output}: median {result['median_panel_s']:.3f} s, {len(grids)} grids")
 
 
