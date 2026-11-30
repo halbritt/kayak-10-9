@@ -28,8 +28,12 @@ from kayakgen.model.hull import Hull
 from kayakgen.services.evaluation import solve_target_draft
 
 from rsi import panel_solver as ps
+from rsi.banded_solve import install_kayakgen_band_solve
 from rsi.baseline import BaselineReference
 from rsi.blas_threads import host_solve_threads
+
+# Every faired section kayakgen builds solves one banded system; see rsi.banded_solve.
+install_kayakgen_band_solve()
 
 # Height of the combined centre of gravity (hull, paddler and kit) above the keel, held the same
 # at every load. It is an input, not derived from the hull mass below.
@@ -1379,7 +1383,11 @@ def check_fast_waterline_hollow(
     *,
     gate_relaxation: Any | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Cheap ~1 ms check of ``waterline_hollow_max_deg`` matching ``evaluate_form_metrics``."""
+    """Check ``waterline_hollow_max_deg`` as ``evaluate_form_metrics`` reads it, without a mesh.
+
+    It is not the 1 ms check this text used to call it: it builds 401 station rings (1.1 s of CPU
+    time, 2026-11-30) and, for a hull this process has not seen, the fairing net (about 2 s more).
+    """
     from kayakgen.eval.form_metrics import (
         DEFAULT_CLASS_RATIO_DRAFT_M,
         DEFAULT_KNUCKLE_SPAN_XI,

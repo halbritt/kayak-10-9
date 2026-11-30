@@ -1548,7 +1548,11 @@ def _prepare_repaired_valid_batch(
     initial_proposals: list[tuple[list[float], str]],
     gate_relaxation: GateRelaxation | None = None,
 ) -> list[tuple[int, str, list[float], Hull, str]]:
-    """Stage-1 waterline-hollow (~1 ms) + Stage-2 geometric pre-check & contraction repair."""
+    """Stage-1 waterline-hollow + Stage-2 geometric pre-check & contraction repair.
+
+    Stage 1 runs in this process, one hull after another, and costs seconds a hull, not 1 ms (see
+    check_fast_waterline_hollow).
+    """
     relax_raw = gate_relaxation.to_dict() if gate_relaxation is not None else None
     anchor_raw = list(pareto_vecs[0]) if pareto_vecs else hull_to_vector(baseline.hull, space)
     anchor_vec = _contract_vector(anchor_raw, anchor_raw, 1.0, space, frozen_anchor)
