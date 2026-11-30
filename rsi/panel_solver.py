@@ -79,14 +79,28 @@ The dense assembly and solve are written against the array interface shared by n
 (``backend="numpy"`` or ``"cupy"``; CuPy is the optional ``gpu`` extra). Geometry and equilibrium
 run on the host. The numpy assembly runs its chunks on ``KAYAK109_PANEL_THREADS`` threads
 (default ``OMP_NUM_THREADS``, else 4). Memory is about 80 N^2 bytes for N panels.
+
+On CuPy the speeds of one pose are solved ``KAYAK109_PANEL_GPU_STREAMS`` at a time (default 4),
+each in a thread on that thread's default CUDA stream. A dense solve of a few thousand unknowns
+is a long chain of small GPU steps that leaves most of the card idle, so several of them
+overlap. Each speed does the same arithmetic on the same numbers, and the results are the same
+to the last bit as with one speed after another (``KAYAK109_PANEL_GPU_STREAMS=1``). Each speed
+in flight holds about three more N x N matrices, and each thread about 75 MiB for its cuBLAS
+and cuSOLVER handles; if that attempt fails (no room on the card) the threads are ended and the
+speeds are solved one after another. Streams made with ``cupy.cuda.Stream()`` are not used: cuSOLVER's
+LU was seen to round differently on some of them (CuPy 14.2, cuSOLVER 11.7).
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as _wait_all
 from dataclasses import asdict, dataclass, field
+import gc
 import math
 import os
+import queue
+import threading
 import time
 from typing import Any
 
@@ -185,7 +199,7 @@ class PanelResult:
     n_hull: int = 0
     n_fs: int = 0
     assembly_s: float = 0.0
-    solve_s: float = 0.0
+    solve_s: float = 0.0  # one speed: matrix, solve and pressures, until they are on the host
     farfield_s: float = 0.0
     backend: str = "numpy"
     wave_profile: dict[str, list[float]] | None = field(default=None, repr=False)
@@ -230,7 +244,76 @@ def _host(a: Any) -> np.ndarray:
 
 def _sync(xp: Any) -> None:
     if xp is not np:  # pragma: no cover - GPU only
-        xp.cuda.Stream.null.synchronize()
+        xp.cuda.get_current_stream().synchronize()
+
+
+def gpu_streams() -> int:
+    """Speeds solved at the same time on a GPU: ``KAYAK109_PANEL_GPU_STREAMS``, else 4."""
+    val = os.environ.get("KAYAK109_PANEL_GPU_STREAMS", "").strip()
+    if not val:
+        return 4
+    if not val.isdigit() or int(val) < 1:
+        raise ValueError(f"KAYAK109_PANEL_GPU_STREAMS must be an integer >= 1, got {val!r}")
+    return int(val)
+
+
+_GPU_POOL: tuple[int, int, ThreadPoolExecutor] | None = None  # (process id, threads, pool)
+_GPU_POOL_LOCK = threading.Lock()
+
+
+def _gpu_pool(threads: int) -> ThreadPoolExecutor:  # pragma: no cover - GPU only
+    """Threads kept for the life of the process: CuPy makes its solver handles once per thread."""
+    global _GPU_POOL
+    with _GPU_POOL_LOCK:
+        if _GPU_POOL is None or _GPU_POOL[:2] != (os.getpid(), threads):
+            # after a fork the parent's threads do not exist here: start new ones
+            if _GPU_POOL is not None and _GPU_POOL[0] == os.getpid():
+                _GPU_POOL[2].shutdown(wait=True)
+            pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="panel-gpu")
+            _GPU_POOL = (os.getpid(), threads, pool)
+        return _GPU_POOL[2]
+
+
+def _gpu_pool_close() -> None:  # pragma: no cover - GPU only
+    """End the threads. Their cuBLAS and cuSOLVER handles go with them (about 75 MiB a thread)."""
+    global _GPU_POOL
+    with _GPU_POOL_LOCK:
+        if _GPU_POOL is not None and _GPU_POOL[0] == os.getpid():
+            _GPU_POOL[2].shutdown(wait=True)
+        _GPU_POOL = None
+
+
+def _map_on_streams(  # pragma: no cover - GPU only
+    xp: Any, fn: Any, items: list[Any], a_mat: Any, threads: int
+) -> list[Any]:
+    """``[fn(item, matrix) for item in items]`` with ``threads`` calls in flight.
+
+    Each call runs in a thread on that thread's default stream (``cupy.cuda.Stream.ptds``) and
+    gets a private copy of ``a_mat`` to overwrite. The arrays ``fn`` reads were made on the
+    caller's stream, which is drained first; each call drains its own stream before it hands its
+    matrix to the next one. CuPy keeps a separate free list of GPU memory for each thread's
+    default stream, so a block one call frees is not given to another while it is still in use.
+    The current device is per thread in CuPy, so it is passed on.
+    """
+    dev_id = int(xp.cuda.Device().id)
+    spare: queue.SimpleQueue[Any] = queue.SimpleQueue()
+    spare.put(a_mat)
+    for _ in range(min(threads, len(items)) - 1):
+        spare.put(a_mat.copy())
+    _sync(xp)
+
+    def task(item: Any) -> Any:
+        with xp.cuda.Device(dev_id), xp.cuda.Stream.ptds as stream:
+            a = spare.get()
+            try:
+                return fn(item, a)
+            finally:
+                stream.synchronize()
+                spare.put(a)
+
+    futures = [_gpu_pool(threads).submit(task, item) for item in items]
+    _wait_all(futures)  # no call is left running on these arrays when one of them fails
+    return [f.result() for f in futures]
 
 
 # --------------------------------------------------------------------------------------------
@@ -843,28 +926,37 @@ def solve_fixed(
         ff_geom["v_f"] = velocity_influence(xp, ff_pts, fs, **kw)
         _sync(xp)
         ff_geom["setup_s"] = time.perf_counter() - t2
-    results: list[PanelResult] = []
-    for u in speeds:
+    need_yc = ff_geom is not None or cfg.waterline_eta != "row0"
+    yc_host = _host(yc) if need_yc else None
+
+    def one_speed(u: float, a: Any) -> PanelResult:
+        """One speed. ``a`` holds the hull rows of the matrix; its other rows are overwritten."""
         t1 = time.perf_counter()
         k0 = g / (u * u)
-        a_mat[nh:, :] = lmat + k0 * zmat
-        sig = xp.linalg.solve(a_mat, rhs)
-        _sync(xp)
-        solve_s = time.perf_counter() - t1
+        a[nh:, :] = lmat + k0 * zmat
+        sig = xp.linalg.solve(a, rhs)
 
         vel_h = base_h + xp.einsum("mnc,n->mc", v_hh, sig[:nh]) + xp.einsum("mnc,n->mc", v_hf, sig[nh:])
         cp = 1.0 - (vel_h * vel_h).sum(-1)
         dphi = vel_h - base_h
         cp_lin = 1.0 - (base_h * base_h).sum(-1) - 2.0 * (base_h * dphi).sum(-1)
         qd = 0.5 * rho * u * u
-        fx = float(-2.0 * (cp * nrm_h[:, 0] * area_h).sum())
-        fx_lin = float(-2.0 * (cp_lin * nrm_h[:, 0] * area_h).sum())
-        fz = float(-2.0 * (cp * nrm_h[:, 2] * area_h).sum())
-        my = float(
-            -2.0 * (cp * area_h * (ctr_h[:, 2] * nrm_h[:, 0] - ctr_h[:, 0] * nrm_h[:, 2])).sum()
-        )
+        forces = xp.stack(
+            [
+                -2.0 * (cp * nrm_h[:, 0] * area_h).sum(),
+                -2.0 * (cp_lin * nrm_h[:, 0] * area_h).sum(),
+                -2.0 * (cp * nrm_h[:, 2] * area_h).sum(),
+                -2.0
+                * (cp * area_h * (ctr_h[:, 2] * nrm_h[:, 0] - ctr_h[:, 0] * nrm_h[:, 2])).sum(),
+            ]
+        ).astype(dt)
         eta = (u * u / (2.0 * g)) * (1.0 - q2.reshape(-1) - 2.0 * (fmat @ sig))
-        eta2 = _host(eta).reshape(shape)
+        # one transfer for this speed: on a GPU that other processes use, every wait for a result
+        # costs a turn in its queue
+        packed = _host(xp.concatenate([forces, eta]))
+        solve_s = time.perf_counter() - t1
+        fx, fx_lin, fz, my = (float(v) for v in packed[:4])
+        eta2 = packed[4:].reshape(shape)
         # elevation beside the hull at the middle of each station interval: the collocation
         # points sit fs_shift spacings upstream of there
         rows = slice(grid.n_up, grid.n_up + grid.nx)
@@ -873,7 +965,7 @@ def solve_fixed(
         if cfg.waterline_eta == "row0":
             eta_wl = eta_hull[:, 0]
         else:
-            ych = (1.0 - cfg.fs_shift) * _host(yc)[rows, :2] + cfg.fs_shift * _host(yc)[nxt, :2]
+            ych = (1.0 - cfg.fs_shift) * yc_host[rows, :2] + cfg.fs_shift * yc_host[nxt, :2]
             wl_mid = _waterline_mid(grid)
             d0, d1 = ych[:, 0] - wl_mid, ych[:, 1] - wl_mid
             eta_wl = eta_hull[:, 0] - (eta_hull[:, 1] - eta_hull[:, 0]) * d0 / (d1 - d0)
@@ -883,7 +975,7 @@ def solve_fixed(
         if ff_geom is not None:
             t2 = time.perf_counter()
             ff_total, ff_parts = _farfield(
-                xp, grid, cfg, ff_geom, sig, sig_b, eta2, _host(yc), u, rho, g
+                xp, grid, cfg, ff_geom, sig, sig_b, eta2, yc_host, u, rho, g
             )
             _sync(xp)
             ff_s = time.perf_counter() - t2 + ff_geom["setup_s"] / len(speeds)
@@ -917,8 +1009,24 @@ def solve_fixed(
                 ).tolist(),
                 "eta_m": [float(v) for v in eta_hull[:, 0]],
             }
-        results.append(res)
-    return results
+        return res
+
+    streams = 1 if xp is np else gpu_streams()
+    if streams > 1 and len(speeds) > 1:  # pragma: no cover - GPU only
+        try:
+            return _map_on_streams(xp, one_speed, speeds, a_mat, streams)
+        except Exception:  # noqa: BLE001 - usually no room on the card for several speeds at once
+            # One speed after another gives the same numbers in a third of the memory, and fails
+            # as this function did before if the fault is not one of room. CuPy's allocator,
+            # cuBLAS and cuSOLVER each report a full card with an exception of their own.
+            pass
+        # Leave the card as it was before the attempt: end the threads (their solver handles hold
+        # memory outside CuPy's pool), drop the failed calls and their arrays, which only the
+        # exception still held, and give every thread's free blocks back.
+        _gpu_pool_close()
+        gc.collect()
+        xp.get_default_memory_pool().free_all_blocks()
+    return [one_speed(u, a_mat) for u in speeds]
 
 
 def _waterline_mid(grid: _Grid) -> np.ndarray:
