@@ -54,6 +54,28 @@ Method
   and longitudinal centre of gravity. The hull is re-panelled at each pose. The towing force is
   taken to act through the centre of gravity.
 
+Lateral low-pass term (``lowpass``, off by default)
+---------------------------------------------------
+The shortest lateral wave the free-surface rows can hold alternates in sign from one row to the
+next. The grid cannot tell the wave of that length leaving to port from the one leaving to
+starboard, so it holds both as one standing saw-tooth that cannot leave sideways. It runs aft
+beside the hull, its pressure acts on the hull, and the hull pressure integral swings each time
+a change of grid fits one more of these waves between bow and stern. On a flared, beamy hull
+this made the wave resistance, and the difference between two near-identical hulls, oscillate
+with the station count. ``lowpass > 0`` adds one term to the free-surface condition::
+
+    D(D phi') + mu S[D phi'] + c D phi' + g dphi'/dz = rhs,   mu = lowpass / waterline length,
+
+where ``S`` (``_lateral_lowpass``) is the difference of order ``lowpass_order`` across the rows,
+scaled so that ``S`` is 1 for a row-to-row saw-tooth and ``sin(pi / m)^lowpass_order`` for a
+wave with ``m`` rows to its lateral wavelength. The saw-tooth then decays along the track like
+``exp(-mu x / 2)``; a resolved wave is damped ``sin(pi / m)^lowpass_order`` times as fast. The
+matrix keeps its size and the solve its cost. ``LOWPASS_RATE`` is the tested strength. The term
+removes the waves the rows cannot carry sideways. It also takes the steepest diverging waves
+the grid held, those with fewer than about eight rows to a lateral wavelength, so wave
+resistance read from the wave field falls by a few percent; the waves within 60 degrees of the
+track change by under 1 %. The measurements are in ``docs/panel-solver/README.md``.
+
 What is linearised or left out
 ------------------------------
 * The free-surface condition is linear and is applied on the still waterplane z = 0, not on the
@@ -112,6 +134,7 @@ from scipy.optimize import brentq
 G = 9.80665
 KN = 0.514444
 FOUR_PI = 4.0 * math.pi
+LOWPASS_RATE = 25.0  # tested strength of the lateral low-pass term, per waterline length (PanelConfig.lowpass)
 
 __all__ = [
     "PanelConfig",
@@ -159,6 +182,12 @@ class PanelConfig:
     ff_depth_wavelengths: float = 2.0
     pair_budget: int = 250_000  # point-panel pairs per assembly chunk (memory control)
     precision: str = "double"  # "single" halves the memory of the dense work; see the document
+    # Lateral low-pass term in the free-surface condition. 0 (the default): off, the condition is
+    # exactly the one above. Otherwise the decay rate, per waterline length, that the term gives
+    # a wave alternating in sign from one free-surface row to the next (LOWPASS_RATE is the
+    # tested value). See "Lateral low-pass term" in the module docstring.
+    lowpass: float = 0.0
+    lowpass_order: int = 6  # the term's difference across the rows: sixth (tested), or another even order
 
     def n_panels(self) -> tuple[int, int]:
         """(hull panels, free-surface panels) for this configuration."""
@@ -906,6 +935,25 @@ def _d_eta(xp: Any, f: Any) -> Any:
     return out
 
 
+def _lateral_lowpass(xp: Any, f: Any, order: int) -> Any:
+    """Row-to-row saw-tooth content of ``f`` across the grid lines (axis 1).
+
+    The operator is ``(-delta^2 / 4)^(order / 2)``, with ``delta^2`` the second difference across
+    the rows and an even reflection at both edges. It returns a row-to-row saw-tooth unchanged
+    and a wave with ``m`` rows to its lateral wavelength multiplied by ``sin(pi / m)^order``:
+    0.125 for 4 rows, 3.1e-3 for 8 and 5.5e-5 for 16 at the sixth order. It is symmetric and
+    not negative, so the term it builds only damps.
+    """
+    out = f
+    for _ in range(order // 2):
+        nxt = xp.empty_like(out)
+        nxt[:, 1:-1] = 0.5 * out[:, 1:-1] - 0.25 * (out[:, 2:] + out[:, :-2])
+        nxt[:, 0] = 0.25 * (out[:, 0] - out[:, 1])
+        nxt[:, -1] = 0.25 * (out[:, -1] - out[:, -2])
+        out = nxt
+    return out
+
+
 # --------------------------------------------------------------------------------------------
 # the flow solve at one pose
 # --------------------------------------------------------------------------------------------
@@ -935,6 +983,10 @@ def solve_fixed(
         raise ValueError("waterline_eta must be 'row0' or 'extrapolated'")
     if cfg.precision not in ("double", "single"):
         raise ValueError("precision must be 'double' or 'single'")
+    if cfg.lowpass < 0.0:
+        raise ValueError("lowpass must not be negative: the term would feed the saw-tooth it is there to damp")
+    if cfg.lowpass_order < 2 or cfg.lowpass_order % 2:
+        raise ValueError("lowpass_order must be an even number, 2 or more")
     xp = get_backend(backend)
     dt = np.float64 if cfg.precision == "double" else np.float32
     speeds = [float(u) for u in np.atleast_1d(np.asarray(speeds_mps, dtype=float))]
@@ -1003,6 +1055,11 @@ def solve_fixed(
     lmat = ca[:, :, None] * _d_xi(xp, f3, upstream_zero=True)
     lmat += cb[:, :, None] * _d_eta(xp, f3)
     lmat += cc[:, :, None] * f3
+    if cfg.lowpass != 0.0:
+        # mu S[D phi'] beside D(D phi'): ca * x_xi is the stream speed along the grid lines, so a
+        # row-to-row saw-tooth of D phi' decays at the rate mu = lowpass / lwl per metre of x
+        coef = (ca * x_xi) * dt(cfg.lowpass / grid.lwl)
+        lmat += coef[:, :, None] * _lateral_lowpass(xp, f3, cfg.lowpass_order)
     lmat = lmat.reshape(nf, n)
 
     a_mat = xp.empty((n, n), dtype=dt)
