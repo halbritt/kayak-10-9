@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 import contextlib
 from dataclasses import asdict, dataclass, replace
 import hashlib
@@ -213,9 +213,18 @@ class CandidateMetrics:
     rear_deck_above_225wl_cm: float | None = None
     rejected_stage: str | None = None
     stage_seconds: dict[str, float] | None = None
+    # Loads of SPEED_LOADS_LB whose panel-wave curve was not computed, because the hull failed a
+    # gate on the gated load's result first (complete_deferred_panel_wave, gated_loads_first). The
+    # kn_<load> tables of these loads are None: not computed, which is different from a failed
+    # solve (that makes the hull invalid). None, and absent from to_dict, when every load was solved.
+    panel_loads_skipped: tuple[int, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
+        if self.panel_loads_skipped is None:
+            del d["panel_loads_skipped"]
+        else:
+            d["panel_loads_skipped"] = [int(lb) for lb in self.panel_loads_skipped]
         if self.loads is not None:
             d["loads"] = {str(k): v.to_dict() for k, v in self.loads.items()}
         for kfield in ("kn_225", "kn_225_exact", "kn_265", "kn_265_exact", "kn_230", "kn_230_exact", "michell_kn_225", "michell_kn_225_exact"):
@@ -594,12 +603,16 @@ def prepare_tier0_tier1_cpu(
     stop_early: bool = False,
     include_michell: bool = True,
     skip_tier0_hydro_gz: bool = False,
+    panel_gated_loads_first: bool = False,
 ) -> tuple[CandidateMetrics, tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]] | None]:
     """Run CPU Tier 0/1 geometry, hydrostatics, stability, friction, and Michell evaluation.
 
     When ``defer_panel_wave=True`` and ``baseline.panel_wave`` is active, returns
     ``(partial_metrics, (V, F, rf_by_load))`` so a single parent process can finish the
     panel-solver solves on GPU without creating multiple CUDA contexts.
+
+    ``panel_gated_loads_first`` is passed to complete_deferred_panel_wave when the panel solve
+    runs here (``defer_panel_wave=False``); see there.
     """
     base_floors = getattr(baseline, "floors", None) if baseline is not None else None
     base_225 = baseline.loads.get(225) if baseline is not None else None
@@ -1104,6 +1117,8 @@ def prepare_tier0_tier1_cpu(
         baseline,
         panel_backend=panel_backend,
         gpu_device=gpu_device,
+        gated_loads_first=panel_gated_loads_first,
+        gate_relaxation=gate_relaxation,
     ), None
 
 
@@ -1116,79 +1131,120 @@ def complete_deferred_panel_wave(
     *,
     panel_backend: str = "auto",
     gpu_device: int | None = None,
+    gated_loads_first: bool = False,
+    gate_relaxation: Any | None = None,
 ) -> CandidateMetrics:
-    """Finish panel-solver wave drag and speed tables on a CPU-prepared candidate."""
+    """Finish panel-solver wave drag and speed tables on a CPU-prepared candidate.
+
+    By default every load of SPEED_LOADS_LB is solved. With ``gated_loads_first=True`` (candidate
+    evaluation in rsi.loop.run_campaign) the gated loads (rsi.gates.GATED_LOADS_LB) are solved
+    first and the Tier 0/1 gates are evaluated on that result, under ``gate_relaxation``. Only a
+    hull that passes them has its other, reported, loads solved, in the same order as by default,
+    so a hull that passes the gates gets the result the default order gives it, including the
+    invalid result when the solver refuses one of the other loads. A hull that fails a gate is
+    returned valid with the other loads' tables left None and named in ``panel_loads_skipped``.
+    """
     if not metrics.valid or metrics.skip_resistance or baseline.panel_wave is None:
         return metrics
     pw_ref = baseline.panel_wave
     t0 = time.monotonic()
+    solve_s = 0.0
 
-    def _updated_stages(dt_panel: float, new_total: float) -> dict[str, float]:
+    def _updated_stages(new_total: float) -> dict[str, float]:
         base_stages = dict(metrics.stage_seconds or _make_stage_seconds())
-        base_stages["panel_solve"] = round(float(dt_panel), 4)
+        base_stages["panel_solve"] = round(float(solve_s), 4)
         base_stages["total"] = round(float(new_total), 4)
         return _make_stage_seconds(**base_stages)
 
-    try:
-        if not np.array_equal(np.asarray(pw_ref.speeds_kn, dtype=float), RESISTANCE_SPEEDS_KN):
-            raise ValueError("baseline panel wave reference is not on RESISTANCE_SPEEDS_KN")
-        u_arr = RESISTANCE_SPEEDS_KN * ps.KN
-        used_backends: set[str] = set()
-        tables: dict[int, tuple[dict[int, float], dict[int, float]]] = {}
-        panel_rw_225: tuple[float, ...] | None = None
-        for lb in SPEED_LOADS_LB:
-            rf_arr = rf_by_load.get(lb)
-            if rf_arr is None:
-                raise ValueError(f"missing local-friction curve for {lb} lb")
-            rw_panel, bk = solve_panel_wave_curve(
-                V,
-                F,
-                float(lb),
-                u_arr,
-                grid_family=pw_ref.grid_family,
-                precision=pw_ref.precision,
-                linearisation=pw_ref.linearisation,
-                backend=panel_backend,
-                gpu_device=gpu_device,
+    used_backends: set[str] = set()
+    tables: dict[int, tuple[dict[int, float], dict[int, float]]] = {}
+    panel_rw_225: tuple[float, ...] | None = None
+
+    def _solve_loads(loads: Sequence[int]) -> CandidateMetrics | None:
+        """Solve ``loads`` in order. Returns the invalid metrics when one of them fails."""
+        nonlocal panel_rw_225, solve_s
+        t_s0 = time.monotonic()
+        try:
+            if not np.array_equal(np.asarray(pw_ref.speeds_kn, dtype=float), RESISTANCE_SPEEDS_KN):
+                raise ValueError("baseline panel wave reference is not on RESISTANCE_SPEEDS_KN")
+            u_arr = RESISTANCE_SPEEDS_KN * ps.KN
+            for lb in loads:
+                rf_arr = rf_by_load.get(lb)
+                if rf_arr is None:
+                    raise ValueError(f"missing local-friction curve for {lb} lb")
+                rw_panel, bk = solve_panel_wave_curve(
+                    V,
+                    F,
+                    float(lb),
+                    u_arr,
+                    grid_family=pw_ref.grid_family,
+                    precision=pw_ref.precision,
+                    linearisation=pw_ref.linearisation,
+                    backend=panel_backend,
+                    gpu_device=gpu_device,
+                )
+                used_backends.update(bk)
+                tables[lb] = _speed_tables_from_waves(rf_arr, rw_panel, u_arr, lb)
+                if lb == 225:
+                    panel_rw_225 = tuple(float(x) for x in rw_panel)
+        except Exception as exc:  # noqa: BLE001
+            solve_s += time.monotonic() - t_s0
+            new_total = metrics.elapsed_s + (time.monotonic() - t0)
+            return replace(
+                metrics,
+                valid=False,
+                error=f"Hydrostatics / stability / resistance failed: {exc}",
+                kn_225=None,
+                kn_225_exact=None,
+                kn_265=None,
+                kn_265_exact=None,
+                kn_230=None,
+                kn_230_exact=None,
+                panel_rw_225_N=None,
+                elapsed_s=round(new_total, 3),
+                rejected_stage="panel_solve",
+                stage_seconds=_updated_stages(new_total),
             )
-            used_backends.update(bk)
-            tables[lb] = _speed_tables_from_waves(rf_arr, rw_panel, u_arr, lb)
-            if lb == 225:
-                panel_rw_225 = tuple(float(x) for x in rw_panel)
-        dt_panel = time.monotonic() - t0
-        new_total = metrics.elapsed_s + dt_panel
+        solve_s += time.monotonic() - t_s0
+        return None
+
+    def _solved(skipped: tuple[int, ...] | None) -> CandidateMetrics:
+        new_total = metrics.elapsed_s + (time.monotonic() - t0)
+        kn_fields: dict[str, Any] = {}
+        for lb, (tbl, exact) in tables.items():
+            kn_fields[f"kn_{lb}"] = tbl
+            kn_fields[f"kn_{lb}_exact"] = exact
         return replace(
             metrics,
-            kn_225=tables[225][0],
-            kn_225_exact=tables[225][1],
-            kn_265=tables[265][0],
-            kn_265_exact=tables[265][1],
-            kn_230=tables[230][0],
-            kn_230_exact=tables[230][1],
+            **kn_fields,
             panel_rw_225_N=panel_rw_225,
             wave_model=f"panel_{pw_ref.linearisation}_{len(pw_ref.grid_family)}grid",
             wave_backend="+".join(sorted(used_backends)) if used_backends else None,
             elapsed_s=round(new_total, 3),
-            stage_seconds=_updated_stages(dt_panel, new_total),
+            stage_seconds=_updated_stages(new_total),
+            panel_loads_skipped=skipped,
         )
-    except Exception as exc:  # noqa: BLE001
-        dt_panel = time.monotonic() - t0
-        new_total = metrics.elapsed_s + dt_panel
-        return replace(
-            metrics,
-            valid=False,
-            error=f"Hydrostatics / stability / resistance failed: {exc}",
-            kn_225=None,
-            kn_225_exact=None,
-            kn_265=None,
-            kn_265_exact=None,
-            kn_230=None,
-            kn_230_exact=None,
-            panel_rw_225_N=None,
-            elapsed_s=round(new_total, 3),
-            rejected_stage="panel_solve",
-            stage_seconds=_updated_stages(dt_panel, new_total),
-        )
+
+    first_loads: tuple[int, ...] = tuple(SPEED_LOADS_LB)
+    other_loads: tuple[int, ...] = ()
+    if gated_loads_first:
+        from rsi.gates import GATED_LOADS_LB, evaluate_gates
+
+        gated = tuple(lb for lb in SPEED_LOADS_LB if lb in GATED_LOADS_LB)
+        if gated:
+            first_loads = gated
+            other_loads = tuple(lb for lb in SPEED_LOADS_LB if lb not in GATED_LOADS_LB)
+
+    if (failed := _solve_loads(first_loads)) is not None:
+        return failed
+    if not other_loads:
+        return _solved(None)
+    gated_metrics = _solved(other_loads)
+    if not evaluate_gates(gated_metrics, baseline, gate_relaxation=gate_relaxation).passed:
+        return gated_metrics
+    if (failed := _solve_loads(other_loads)) is not None:
+        return failed
+    return _solved(None)
 
 
 def evaluate_tier0_tier1(
@@ -1205,8 +1261,13 @@ def evaluate_tier0_tier1(
     stop_early: bool = False,
     include_michell: bool = True,
     skip_tier0_hydro_gz: bool = False,
+    panel_gated_loads_first: bool = False,
 ) -> CandidateMetrics:
-    """Evaluate a candidate Hull using kayakgen (Tier 0) and SculptedKayakSurface (Tier 1)."""
+    """Evaluate a candidate Hull using kayakgen (Tier 0) and SculptedKayakSurface (Tier 1).
+
+    Every load is solved unless ``panel_gated_loads_first`` is set (see
+    complete_deferred_panel_wave); only the campaign's candidate evaluation sets it.
+    """
     metrics, state = prepare_tier0_tier1_cpu(
         hull,
         work_dir,
@@ -1233,6 +1294,8 @@ def evaluate_tier0_tier1(
         baseline,
         panel_backend=panel_backend,
         gpu_device=gpu_device,
+        gated_loads_first=panel_gated_loads_first,
+        gate_relaxation=gate_relaxation,
     )
 
 

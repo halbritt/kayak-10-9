@@ -419,6 +419,11 @@ def _metrics_from_dict(raw: dict[str, Any]) -> CandidateMetrics:
         rear_deck_above_225wl_cm=raw.get("rear_deck_above_225wl_cm"),
         rejected_stage=raw.get("rejected_stage"),
         stage_seconds=raw.get("stage_seconds"),
+        panel_loads_skipped=(
+            tuple(int(lb) for lb in raw["panel_loads_skipped"])
+            if raw.get("panel_loads_skipped") is not None
+            else None
+        ),
     )
 
 
@@ -547,8 +552,13 @@ def _prescreen_and_evaluate_cpu(
     skip_resistance: bool,
     pre_screen: bool,
     relax_raw: dict[str, Any] | None = None,
+    gated_loads_first: bool = False,
 ) -> tuple[CandidateMetrics, tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]] | None]:
-    """Worker-safe CPU stage: Tier 0/1 geometry, hydrostatics, GZ, local friction, Michell."""
+    """Worker-safe CPU stage: Tier 0/1 geometry, hydrostatics, GZ, local friction, Michell.
+
+    ``gated_loads_first`` matters only when the panel solve runs in this worker
+    (_panel_in_workers_mode); see rsi.evaluator.complete_deferred_panel_wave.
+    """
     hull = Hull.model_validate_json(hull_json)
     cand_dir = Path(cand_dir_str)
     cand_dir.mkdir(parents=True, exist_ok=True)
@@ -575,7 +585,7 @@ def _prescreen_and_evaluate_cpu(
         stop_early=True,
         include_michell=False,
         skip_tier0_hydro_gz=True,
-        **({} if mode is None else {"panel_backend": mode}),
+        **({} if mode is None else {"panel_backend": mode, "panel_gated_loads_first": gated_loads_first}),
     )
 
 
@@ -616,11 +626,14 @@ def _complete_panel_wave_worker(
     rf_map: dict[int, np.ndarray],
     repo_root_str: str,
     gpu_device: int | None,
+    relax_raw: dict[str, Any] | None = None,
+    gated_loads_first: bool = False,
 ) -> CandidateMetrics:
     baseline = _WORKER_BASELINES.get(repo_root_str)
     if baseline is None:
         baseline = load_baseline_reference(Path(repo_root_str))
         _WORKER_BASELINES[repo_root_str] = baseline
+    relax_obj = GateRelaxation.from_dict(relax_raw) if relax_raw is not None else None
     return complete_deferred_panel_wave(
         metrics,
         V,
@@ -628,6 +641,8 @@ def _complete_panel_wave_worker(
         rf_map,
         baseline,
         gpu_device=gpu_device,
+        gated_loads_first=gated_loads_first,
+        gate_relaxation=relax_obj,
     )
 
 
@@ -653,6 +668,7 @@ def _prescreen_and_evaluate(
     pre_screen: bool,
     gpu_device: int | None = None,
     relax_raw: dict[str, Any] | None = None,
+    gated_loads_first: bool = False,
 ) -> CandidateMetrics:
     """Worker-safe evaluation: fast single-pass Tier 0 gate + Tier 1."""
     hull = Hull.model_validate_json(hull_json)
@@ -675,6 +691,7 @@ def _prescreen_and_evaluate(
         stop_early=True,
         include_michell=False,
         skip_tier0_hydro_gz=True,
+        panel_gated_loads_first=gated_loads_first,
     )
 
 
@@ -1732,7 +1749,9 @@ def run_campaign(
                 },
             )
 
-    def _eval_one(hull: Hull, c_dir: Path) -> CandidateMetrics:
+    def _eval_one(hull: Hull, c_dir: Path, *, gated_loads_first: bool = False) -> CandidateMetrics:
+        # gated_loads_first: see rsi.evaluator.complete_deferred_panel_wave. Set for the search's
+        # candidates only; the baseline and the seed hull always get every load.
         if relax_raw is not None:
             c_dir.mkdir(parents=True, exist_ok=True)
             write_json_atomic(
@@ -1753,6 +1772,7 @@ def run_campaign(
             config.pre_screen,
             gpu_device=(gpu_devices[0] if gpu_devices else None),
             relax_raw=relax_raw,
+            gated_loads_first=gated_loads_first,
         )
 
     ledger_entries: list[dict[str, Any]] = []
@@ -2225,6 +2245,7 @@ def run_campaign(
                             config.skip_resistance,
                             config.pre_screen,
                             relax_raw,
+                            True,
                         )
                         for _, cand_id, _, cand_hull, _ in valid_batch
                     ]
@@ -2249,6 +2270,8 @@ def run_campaign(
                                             rf_map,
                                             str(root),
                                             None,
+                                            relax_raw,
+                                            True,
                                         ),
                                     )
                                 )
@@ -2267,12 +2290,14 @@ def run_campaign(
                                     rf_map,
                                     baseline,
                                     gpu_device=single_gpu,
+                                    gated_loads_first=True,
+                                    gate_relaxation=relax_obj,
                                 )
                             batch_metrics.append(m)
                 else:
                     for _, cand_id, _, cand_hull, _ in valid_batch:
                         c_dir = cand_root / cand_id
-                        batch_metrics.append(_eval_one(cand_hull, c_dir))
+                        batch_metrics.append(_eval_one(cand_hull, c_dir, gated_loads_first=True))
 
             # Step 3: Gate, diagnose, and archive in deterministic order
             iter_feasible: list[dict[str, Any]] = []
