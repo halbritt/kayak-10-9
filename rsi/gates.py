@@ -88,7 +88,7 @@ from rsi.fidelity import CfdMetrics, SeakeepingMetrics
 #      in GateReport.reported).
 #      New gates, on waterlines 50 to 101.6 mm from the bow to mid-length less the stem:
 #      entry_pinch_deg (change of waterline turn within 50 mm, below 0.35 deg) and
-#      entry_hollow_depth_mm (gap under a taut string, below 1.0 mm). Measurements and margins:
+#      entry_hollow_depth_mm (gap under a taut string, below 0.75 mm). Measurements and margins:
 #      rsi.baseline FAIRNESS_ENTRY_*.
 #      kayakgen_waterline_hollow is unchanged: it still forbids an outward turn of 0.02 deg
 #      across 50 mm spans from 0.49 m aft of the bow to 0.49 m before the stern. Freeing it was

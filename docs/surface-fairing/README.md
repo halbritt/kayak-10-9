@@ -9,7 +9,7 @@ The `v0.2.2`/`v0.2.3` hull and the promoted `v0.2.4` (`iter063_cand002`) and `v0
 Owner, 2026-11-30: "The issue wasn't so much fairness as there was a weird pinch in the boat. My solution was, 'make it fair'." Up to RSI gates version 15 the search kept the entry convex with two turn limits: below `0.03°` outward on waterlines `60..101.6 mm`, `0.40–0.70 m` aft of the bow, and no outward turn on `50..101.6 mm`, `0.645–1.075 m` aft. Those limits also rejected a smooth, slightly hollow entry. Since gates version 16 the search reads two other quantities on the waterlines `50..101.6 mm` above the keel, from the bow to mid-length:
 
 - **Pinch:** the largest change of the waterline's turn between places `50 mm` apart. A knuckle changes the turn by about its own angle within one span; a smooth hollow changes it slowly. Limit `0.35°`. It is read from `0.40 m` aft of the bow and at least `0.30 m` aft of the waterline's own forward end.
-- **Hollow depth:** the largest gap under a string pulled taut along the outside of the waterline, which is what shows under a batten laid along the hull. Limit `1.0 mm` (provisional). The string starts `0.15 m` aft of the bow; forward of that the stem is concave behind its rounded nose on every hull since `v0.2.1`.
+- **Hollow depth:** the largest gap under a string pulled taut along the outside of the waterline, which is what shows under a batten laid along the hull. Limit `0.75 mm`. The string starts `0.15 m` aft of the bow; forward of that the stem is concave behind its rounded nose on every hull since `v0.2.1`.
 
 | Hull | Pinch | Hollow depth | Largest outward turn, `0.40 m` to mid-length |
 | --- | --- | --- | --- |
@@ -20,6 +20,25 @@ Owner, 2026-11-30: "The issue wasn't so much fairness as there was a weird pinch
 | `v0.2.5` | `0.15°` | `0.13 mm` | `+0.029°` |
 
 Hollow depth does not tell a knuckle from a smooth hollow: `v0.2.1` is shallower than hulls the search found with relaxed turn limits (up to `0.76 mm` over about `0.5 m`, pinch at most `0.21°`). The pinch reading does. On the faired hulls most of it is the mesh: `0.11–0.14°` on the nearly straight waterlines aft of `1.2 m`. A knuckle below the limit is not seen. The deepest hollow of `v0.2.3`–`v0.2.5` is on the `60 mm` waterline `0.31 m` aft of the bow, behind the forefoot, and is `0.23–0.24 m` long. The two turn readings of the former gates are still reported for every hull. Limits and their margins: `rsi/baseline.py` (`FAIRNESS_ENTRY_*`); per-waterline readings: `python3 cad/inspect_entry.py v0.2.5=hull/kayak-10-9.hull.json --per-line`.
+
+### Why the hollow limit is `0.75 mm`
+
+The owner gave up the convex entry on 2026-11-30 and left the limit to be set "where you find the best value for entry". Campaign `k109_rsi_v14_cloud` searched about 9,000 hulls with the former turn limits relaxed four ways. Best passing hull by hollow depth (mean speed gain at `40/60/90 W`, `225 lb`, over `v0.2.5`, search model):
+
+| Hollow depth | `0.20 mm` | `0.31 mm` | `0.37 mm` | `0.64 mm` | `0.71 mm` | `0.83 mm` | `1.01 mm` | `1.05 mm` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Gain | `+0.0032 kn` | `+0.0050` | `+0.0056` | `+0.0088` | `+0.0092` | `+0.0095` | `+0.0095` | `+0.0096` |
+| Pinch | `0.14°` | `0.14°` | `0.13°` | `0.14°` | `0.13°` | `0.17°` | `0.19°` | `0.19°` |
+
+The gain rises by `0.0060 kn` up to `0.71 mm` and by `0.0004 kn` from there to `1.05 mm`. The hollow is smooth in every case: it sits on the `50` and `60 mm` waterlines about `0.36 m` aft of the bow and is about `0.55 m` long, and the pinch reading stays far below the `0.70°` and `0.88°` of the two knuckled releases.
+
+Two hulls near the limit (`0.70` and `0.76 mm`) were checked on grids the search never saw, in waves and in the paired CFD screen:
+
+- Both clear the drag bar (`0.05 N` at `5.5 kn`, level and running pose), by `0.004 N`. The best `0.32 mm` hull did not (`-0.037 N`).
+- Bow dips rise `13–14 %` against `v0.2.5` (`6 %` at `0.32 mm`); seat acceleration `+3` to `+5 %`; roll falls `4–5 %`. The seakeeping gates against the Epic 18X still pass, one of 49 with no margin left.
+- The CFD screen of the `0.76 mm` hull reads `+0.21 N` at `5.5 kn` against its `+0.25 N` limit and `-0.06 N` at `6.2 kn`. Seven hulls of `0.19–0.33 mm` read `+0.00` to `+0.10 N` at `5.5 kn`. The CFD run of the `0.70 mm` hull was lost when the rented node expired.
+
+So a hollow deeper than about `0.75 mm` adds almost no computed speed and moves against the three checks that do not come from the search model. Kayak-gen's own waterline-hollow rule (`0.02°` from `0.49 m` aft of the bow) is unchanged: two search arms with it freed reached the same gain without using it.
 
 ## Geometry and controls
 

@@ -56,12 +56,29 @@ FAIRNESS_ENTRY_ZONE_TURN_MAX_DEG = 0.03
 # with it (correlation 0.84 to 0.97 among the passing hulls of each entry_x arm): best passing
 # hull +0.0032 kn at 0.20 mm (strict arm), +0.0050 kn at 0.32 mm (entry), +0.0069 kn at 0.53 mm
 # (entry_x4), +0.0087 kn at 0.67 mm (entry_x2), the last two after one stage.
-# 1.0 mm is provisional and the owner's to set: about what shows under a batten, 1.3 times the
-# deepest passing hull so far (0.76 mm). Two of the 1,120 hulls exceed it (1.00 and 1.08 mm, both
-# rejected by other gates). The entry_x arms had run one stage when this was measured, so the
-# gain at 1.0 mm is not known.
+# The limit is 0.75 mm (agent-3454, 2026-11-30, under the owner's instruction to set it "where
+# you find the best value for entry"). It is where more hollow stops buying speed. Best passing
+# hull by depth over all entry arms of k109_rsi_v14_cloud after two to three stages (about 9,000
+# hulls searched with relaxed entry turn; mean gain at 40/60/90 W over v0.2.5, search model):
+#
+#   hollow depth   0.20   0.26   0.31   0.37   0.64   0.67   0.71   0.83   0.87   1.01   1.05 mm
+#   gain          +3.2   +4.3   +5.0   +5.6   +8.8   +9.0   +9.2   +9.5   +9.3   +9.5   +9.6 x 0.001 kn
+#   pinch          0.14   0.14   0.14   0.13   0.14   0.14   0.13   0.17   0.17   0.19   0.19 deg
+#
+# From 0.20 to 0.71 mm the gain rises by 0.0060 kn; from 0.71 to 1.05 mm by 0.0004 kn, while the
+# pinch reading leaves the 0.13 to 0.14 deg of the faired hulls. What the hollow costs was
+# measured on two hulls on the rented verification node (verify_c4d/first_entry_x2 and
+# first_entry_x8, 0.70 and 0.76 mm): both clear the unseen-grid drag bar in both poses, by 0.004 N
+# (worst pose and grid family -0.054 N at 5.5 kn against the 0.05 N bar; the 0.32 mm hull of
+# arm entry reached -0.037 N and did not clear it); bow dips rise 13 to 14 % against v0.2.5
+# (6 % at 0.32 mm) and the seakeeping gates against the Epic 18X still pass with no margin left
+# on one of 49; the paired CFD screen of the 0.76 mm hull reads +0.21 N at 5.5 kn against its
+# +0.25 N limit (+0.00 to +0.10 N on seven hulls of 0.19 to 0.33 mm). A deeper hollow would
+# therefore add almost no computed speed and move against three independent checks.
+# Arms that also freed kayak-gen's waterline-hollow rule (entry_x4_wl, entry_x8_wl) reached the
+# same gain without using that freedom.
 FAIRNESS_ENTRY_PINCH_MAX_DEG = 0.35
-FAIRNESS_ENTRY_HOLLOW_DEPTH_MAX_MM = 1.0
+FAIRNESS_ENTRY_HOLLOW_DEPTH_MAX_MM = 0.75
 FAIRNESS_BUTTOCK_0075_PEAK_MAX_DEG = 3.50
 FAIRNESS_FOREBODY_KEEL_GROOVE_MAX_MM = 1e-4  # 1e-7 m
 FAIRNESS_FOREBODY_K_MIN_PER_M = 0.0
