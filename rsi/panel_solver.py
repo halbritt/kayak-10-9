@@ -399,7 +399,7 @@ extern "C" __global__ void influence(const float3* points, const float3* corners
         float* logs, float* angles) {
     size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= (size_t)npoints * npanels) return;
-    int j = index % npanels;
+    size_t j = index % npanels;
     float3 p = points[index / npanels];
     float3 v[4];
     float r[4];
@@ -447,14 +447,19 @@ def _influence_block(
     the normal it is the solid angle the panel subtends, over 4 pi, signed by the side.
     ``coplanar`` skips the solid angle for points in the plane of every panel and outside them.
     """
+    n = pan.n
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise ValueError("influence points must have shape (m, 3)")
+    if pan.corners.shape != (n, 4, 3) or pan.normal.shape != (n, 3):
+        raise ValueError("each panel needs four 3D corners and one 3D normal")
+    m = int(pts.shape[0])
     c, nrm, d, nu = _panel_edges(xp, pan, dtype)
-    m, n = int(pts.shape[0]), pan.n
     out = xp.empty((m, n, 3), dtype=dtype)
     tiny = float(np.finfo(dtype).tiny)
     step = max(1, pair_budget // max(n, 1))
 
     gpu_kernel = None
-    if xp is not np and dtype == np.float32 and n:
+    if xp is not np and pts.dtype == dtype == np.float32 and n:
         gpu_kernel = _gpu_edge_kernel(xp)
         pts, c, d = (xp.ascontiguousarray(v) for v in (pts, c, d))
 

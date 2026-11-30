@@ -89,3 +89,15 @@ def test_fused_edges_preserve_float32_influence(wigley, monkeypatch, coplanar):
     monkeypatch.setattr(ps, "_gpu_edge_kernel", lambda xp: None)
     reference = ps._influence_block(cupy, points, panels, **kwargs)
     cupy.testing.assert_array_equal(fused.view(cupy.uint32), reference.view(cupy.uint32))
+
+
+def test_influence_checks_shapes_before_cuda_launch(wigley):
+    from dataclasses import replace
+    import numpy as np
+
+    grid = ps._build_grid(wigley[0], ps.PanelConfig(nx_hull=20, ny_fs=12))
+    points = grid.fs_pts[:4]
+    with pytest.raises(ValueError, match="influence points"):
+        ps.velocity_influence(cupy, points[:, :2], grid.hull, dtype=np.float32)
+    with pytest.raises(ValueError, match="four 3D corners"):
+        ps.velocity_influence(cupy, points, replace(grid.hull, corners=grid.hull.corners[:-1]), dtype=np.float32)
