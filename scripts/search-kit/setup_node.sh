@@ -63,7 +63,7 @@ echo "== 4/6 the kit"
 
 echo "== 5/6 checks"
 on_node <<'N'
-set -e
+set -eo pipefail   # a failing test stops the setup: the node is not ready
 cd "$HOME/$REMOTE_GIT/kayak-10-9"
 .venv/bin/python - <<'P'
 import os, time
