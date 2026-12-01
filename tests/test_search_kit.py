@@ -35,21 +35,22 @@ def _settings(s: dict) -> tuple:
     return s["runs"], s["workers"], s["solver_procs_per_run"], s["cap_gib"], s["need_gib"], s["gpus"]
 
 
-def test_two_96gb_cards_give_four_chains_a_card_with_four_solver_processes_each():
-    # 16 solver processes a card fit only at the 5 GiB cap: 16 x 5.5 + 2 = 90 GiB
-    assert _settings(node_profile.derive(96, 384, [97 * GIB, 97 * GIB])) == (8, 24, 4, 5, 90, "0,1")
+def test_two_96gb_cards_give_four_chains_a_card_with_three_solver_processes_each():
+    # a card holds 17 processes at the 5 GiB cap; four chains with 3 solver processes and their
+    # own process each are 16: 16 x 5.5 + 2 = 90 GiB
+    assert _settings(node_profile.derive(96, 384, [97 * GIB, 97 * GIB])) == (8, 24, 3, 5, 90, "0,1")
 
 
 def test_the_container_node_of_2026_12_01():
     # 81.6 CPUs by its cgroup limit, two 96 GB cards: three chains a card
-    assert _settings(node_profile.derive(81, 292, [97252, 97252])) == (6, 24, 4, 5, 68, "0,1")
+    assert _settings(node_profile.derive(81, 292, [97252, 97252])) == (6, 24, 4, 5, 85, "0,1")
 
 
 def test_one_96gb_card_is_bound_by_threads_or_by_the_start_of_four_chains_a_card():
     assert node_profile.derive(48, 180, [97 * GIB])["runs"] == 4
     assert node_profile.derive(128, 500, [97 * GIB])["runs"] == 4
     # two chains leave room for four processes each at the roomy cap
-    assert _settings(node_profile.derive(24, 90, [97 * GIB])) == (2, 24, 4, 8, 70, "0")
+    assert _settings(node_profile.derive(24, 90, [97 * GIB])) == (2, 24, 4, 8, 87, "0")
 
 
 def test_a_card_with_13_gib_free_gets_two_chains_with_one_solver_process_each():
@@ -61,7 +62,7 @@ def test_few_threads_give_one_chain_few_workers_and_few_solver_processes():
     s = node_profile.derive(4, 32, [24 * GIB])
     assert (s["runs"], s["workers"], s["solver_procs_per_run"]) == (1, 4, 1)
     s = node_profile.derive(8, 32, [24 * GIB])
-    assert (s["runs"], s["workers"], s["solver_procs_per_run"]) == (1, 7, 4)
+    assert (s["runs"], s["workers"], s["solver_procs_per_run"]) == (1, 7, 3)
     assert s["need_gib"] <= 24
 
 
@@ -73,9 +74,13 @@ def test_workers_are_one_a_hull_from_ten_threads_a_run():
 def test_solver_processes_never_exceed_what_the_fullest_card_holds():
     for free in range(8 * GIB, 100 * GIB, 3 * GIB + 137):
         for threads in (8, 24, 81, 192):
+            if free < 13 * GIB:  # two processes a run on a two-card node: 2 x 5.5 + 2 GiB
+                with pytest.raises(node_profile.NoFit):
+                    node_profile.derive(threads, 512, [free, free + 9 * GIB])
+                continue
             s = node_profile.derive(threads, 512, [free, free + 9 * GIB])
             on_card = -(-s["runs"] // 2)
-            held = on_card * s["solver_procs_per_run"] * (s["cap_gib"] + 0.5) + 2
+            held = on_card * node_profile.gpu_procs_of_a_run(s["solver_procs_per_run"], 2) * (s["cap_gib"] + 0.5) + 2
             assert held <= free / GIB and s["need_gib"] * GIB <= free + GIB, (free, threads, s)
             assert 1 <= s["solver_procs_per_run"] <= 4
 
@@ -103,7 +108,16 @@ def test_no_gpu_or_no_room_is_refused_not_worked_around():
 
 def test_the_need_is_what_the_fullest_card_carries():
     s = node_profile.derive(96, 384, [97 * GIB, 97 * GIB], runs=5)
-    assert s["need_gib"] == 3 * 4 * 5.5 + 2  # three chains on the first card
+    assert s["need_gib"] == 85  # three chains on the first card, 4 solver processes and their own each: 15 x 5.5 + 2
+
+
+def test_the_runs_own_process_is_counted_on_the_card():
+    assert node_profile.gpu_procs_of_a_run(1, 1) == 1  # on one card the run's own process is the solver
+    assert node_profile.gpu_procs_of_a_run(1, 2) == 2  # on two cards a run on the second gets a solver process
+    assert node_profile.gpu_procs_of_a_run(4, 1) == 5
+    # two cards with 13 GiB free each hold two processes each: one chain a card, one solver process
+    s = node_profile.derive(48, 128, [13 * GIB + 700, 13 * GIB + 700])
+    assert (s["runs"], s["solver_procs_per_run"], s["cap_gib"], s["need_gib"]) == (2, 1, 5, 13)
 
 
 def test_tune_reads_the_measured_rehearsal():
@@ -249,3 +263,24 @@ def test_report_falls_back_to_the_load_average_and_says_so(tmp_path):
     assert "6.0 threads busy (load average)" in out
     assert "GPU busy 40 %, 60 %" in out
     assert "room for chains:" in out
+
+
+stalled_chains = _load("stalled_chains")
+
+
+def test_a_chain_that_stopped_writing_hulls_is_reported(tmp_path):
+    now = 1_000_000.0
+    for arm, age in (("arm_strict", 60), ("arm_strict_r1", 3000), ("arm_strict_r2", 1199)):
+        f = tmp_path / arm / "stage02" / "ledger.jsonl"
+        f.parent.mkdir(parents=True)
+        f.write_text("{}")
+        os.utime(f, (now - age, now - age))
+        old = tmp_path / arm / "stage01" / "ledger.jsonl"  # an earlier stage does not count
+        old.parent.mkdir()
+        old.write_text("{}")
+        os.utime(old, (now - 9000, now - 9000))
+    (tmp_path / "arm_strict_r3").mkdir()  # not started yet
+    assert stalled_chains.stalled(str(tmp_path), 1200, now=now) == [("arm_strict_r1", 3000.0)]
+    assert stalled_chains.stalled(str(tmp_path), 4000, now=now) == []
+    done = subprocess.run([sys.executable, str(KIT / "stalled_chains.py"), str(tmp_path), "1"], capture_output=True, text=True)
+    assert done.returncode == 1 and "arm_strict: no hull written for" in done.stdout

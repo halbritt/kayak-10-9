@@ -28,6 +28,9 @@ Rules, and what they rest on (2026-12-01, gates version 18):
   A wave solve takes about 6 s and spends most of it on one host thread, and an iteration sends
   5 to 8 of its 24 hulls to it; with one solver process those solves wait in line and were about
   three quarters of an iteration's time (two 96 GB cards, 81 threads, 2026-12-01).
+- The run's own process holds GPU memory too: it solves the baseline and the seed hull at every
+  stage start, and with one solver process on the first card it does every solve. It is counted
+  like a solver process (5.7 GiB measured at a 5 GiB cap).
 - A solver process is capped at 8 GiB of GPU memory, or at 5 GiB (the least that held grid wf60
   with two solves in flight) when that lets a run have more solver processes. It holds about
   0.5 GiB beside its cap (8.0 to 8.3 GiB measured at 8), and 2 GiB of the card are left free.
@@ -68,13 +71,20 @@ def _runs_on_fullest_gpu(runs: int, gpus: int) -> int:
 
 
 def solver_procs_on_card(free_mib: int, cap_gib: int) -> int:
-    """Solver processes one card holds at a memory cap."""
+    """Processes with a capped memory pool that one card holds."""
     return max(0, int((free_mib / 1024 - GPU_HEADROOM_GIB) // (cap_gib + GPU_GIB_BESIDE_CAP)))
+
+
+def gpu_procs_of_a_run(solver_procs: int, n_gpu: int) -> int:
+    """Processes of one run that hold GPU memory: its solver processes and the run's own process.
+    With one solver process on a one-card node the run's own process is the solver (rsi.loop)."""
+    return 1 if solver_procs == 1 and n_gpu == 1 else solver_procs + 1
 
 
 def memory_limit_runs(ram_gib: float, gpu_free_mib: list[int]) -> int:
     """Most chains the node's memory holds, at the tight solver cap and one solver process each."""
-    per_gpu = min(solver_procs_on_card(free, CAP_GIB_TIGHT) for free in gpu_free_mib)
+    each = gpu_procs_of_a_run(1, len(gpu_free_mib))
+    per_gpu = min(solver_procs_on_card(free, CAP_GIB_TIGHT) // each for free in gpu_free_mib)
     by_ram = int((ram_gib - RAM_GIB_SYSTEM) // RAM_GIB_PER_RUN)
     return max(0, min(per_gpu * len(gpu_free_mib), by_ram))
 
@@ -105,15 +115,17 @@ def derive(threads: int, ram_gib: float, gpu_free_mib: list[int], runs: int | No
     by_threads = max(1, threads_per_run - THREADS_OF_A_RUNS_WORKERS)
     procs, cap = 0, CAP_GIB_ROOMY
     for c in (CAP_GIB_ROOMY, CAP_GIB_TIGHT):  # the roomy cap unless the tight one allows more processes
-        p = min(MAX_SOLVER_PROCS, by_threads, solver_procs_on_card(min(gpu_free_mib), c) // on_gpu)
-        if p > procs:
-            procs, cap = p, c
+        held = solver_procs_on_card(min(gpu_free_mib), c) // on_gpu  # processes one run may hold on its card
+        fit = [p for p in range(1, min(MAX_SOLVER_PROCS, by_threads) + 1) if gpu_procs_of_a_run(p, n_gpu) <= held]
+        if fit and fit[-1] > procs:
+            procs, cap = fit[-1], c
     if threads_per_run >= FULL_WORKERS_FROM_THREADS:
         workers = POPULATION
     else:
         workers = max(MIN_WORKERS, threads_per_run - 1)
     why.append(f"{procs} solver processes a run: {by_threads} by threads, "
-               f"{solver_procs_on_card(min(gpu_free_mib), cap) // on_gpu} by GPU memory at {cap} GiB, at most {MAX_SOLVER_PROCS}")
+               f"{solver_procs_on_card(min(gpu_free_mib), cap) // on_gpu} processes a run by GPU memory at {cap} GiB "
+               f"(the run's own process is one of them), at most {MAX_SOLVER_PROCS}")
     return {
         "runs": runs,
         "workers": workers,
@@ -121,7 +133,7 @@ def derive(threads: int, ram_gib: float, gpu_free_mib: list[int], runs: int | No
         "solver_procs_per_run": procs,
         "gpus": ",".join(str(i) for i in range(n_gpu)),
         "cap_gib": cap,
-        "need_gib": -int(-(on_gpu * procs * (cap + GPU_GIB_BESIDE_CAP)) // 1) + GPU_HEADROOM_GIB,
+        "need_gib": -int(-(on_gpu * gpu_procs_of_a_run(procs, n_gpu) * (cap + GPU_GIB_BESIDE_CAP)) // 1) + GPU_HEADROOM_GIB,
         "memory_limit_runs": limit,
         "node": {"threads": threads, "ram_gib": round(ram_gib, 1), "gpu_free_mib": gpu_free_mib},
         "why": "; ".join(why),

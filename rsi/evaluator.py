@@ -884,7 +884,11 @@ def solve_panel_wave_curve(
     readings that disagree (PANEL_WAVE_MAX_READING_*) raise ValueError ``panel_wave_refused``.
     ``guide`` and ``reuse_lu`` go to ``running_wave_drag`` (the search passes the guide; gates
     version 18). With ``backend="auto"`` a GPU failure that is not a refusal (no room on the card, a CUDA
-    error) sends the whole load to the host, where it takes hours.
+    error) is tried once more on the GPU, with the memory of the failed attempt given back; only a
+    second failure sends the whole load to the host, where it takes about fifty times as long.
+    Each failed GPU attempt is printed and recorded in ``detail`` as ``gpu_failures`` (absent when
+    there was none). In a search of 2026-12-01 one such failure in about 8,100 solves, never printed
+    and not repeated when the same hull was solved again, held a seed chain for 50 minutes on the host.
     """
     if len(grid_family) != 1:
         raise ValueError(
@@ -896,7 +900,7 @@ def solve_panel_wave_curve(
         raise ValueError(f"Unknown panel wave backend: {backend!r}")
     dev_idx = 0 if gpu_device is None else int(gpu_device)
     if backend == "auto":
-        order = ("cupy", "numpy") if _cupy_usable(dev_idx) else ("numpy",)
+        order = ("cupy", "cupy", "numpy") if _cupy_usable(dev_idx) else ("numpy",)
     else:
         order = (backend,)
 
@@ -908,7 +912,8 @@ def solve_panel_wave_curve(
     used_backends: set[str] = set()
     record: dict[str, Any] | None = None
     last_gpu_exc: Exception | None = None
-    for bk in order:
+    gpu_failures: list[str] = []
+    for attempt, bk in enumerate(order):
         if bk == "cupy":
             _free_cupy_pool(gpu_device)
         try:
@@ -931,7 +936,15 @@ def solve_panel_wave_curve(
         except Exception as exc:  # noqa: BLE001 - OOM/CUDA runtime falls back to numpy in auto mode
             if bk == "cupy":
                 last_gpu_exc = exc
-                if "numpy" in order:
+                gpu_failures.append(f"{type(exc).__name__}: {exc}"[:300])
+                if attempt + 1 < len(order):
+                    then = "trying the GPU again" if order[attempt + 1] == "cupy" else "solving on the host, which takes much longer"
+                    print(
+                        f"[rsi] wave term (lb={int(load_lb)}, nx={nx}): GPU attempt {len(gpu_failures)} failed "
+                        f"({gpu_failures[-1]}); {then}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     continue
             raise ValueError(f"panel_wave_refused (lb={int(load_lb)}, nx={nx}): {exc}") from exc
         finally:
@@ -939,6 +952,8 @@ def solve_panel_wave_curve(
                 _free_cupy_pool(gpu_device)
     if record is None:
         raise ValueError(f"panel_wave_failed (lb={int(load_lb)}, nx={nx}): {last_gpu_exc}")
+    if gpu_failures:
+        record["gpu_failures"] = gpu_failures
 
     run = record["running"]
     measured = np.asarray(run["pose_converged"], dtype=bool)
