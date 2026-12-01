@@ -1745,6 +1745,172 @@ def wave_drag(
 # --------------------------------------------------------------------------------------------
 
 
+class _FreeHull:
+    """A hull free to sink and trim at fixed displacement and centre of gravity: its hydrostatic balance.
+
+    ``solve_free`` and ``rsi.panel_batch`` both iterate the pose with this and ``_PoseIteration``,
+    so the two take the same steps.
+    """
+
+    def __init__(
+        self,
+        vertices: np.ndarray,
+        faces: np.ndarray,
+        *,
+        volume_m3: float,
+        vcg_m: float,
+        lcg_m: float | None = None,
+        rho: float = 1025.0,
+        g: float = G,
+    ) -> None:
+        self.vertices = np.asarray(vertices, dtype=float)
+        self.faces = np.asarray(faces, dtype=int)
+        self.rho, self.g = rho, g
+        h0 = static_pose(self.vertices, self.faces, volume_m3, 0.0)
+        hs0 = hydrostatics(pose_triangles(self.vertices, self.faces, h0, 0.0))
+        lcg = float(hs0["xb"]) if lcg_m is None else float(lcg_m)
+        self.weight = rho * g * volume_m3
+        self.cg_body = np.array([lcg, 0.0, vcg_m])
+        self.lwl_half = 0.5 * float(np.ptp(hs0["wl_x"]))
+        if lcg_m is None:
+            self.pose_static = np.array([h0, 0.0])
+        else:
+            self.pose_static = self.rebalance(np.array([h0, 0.0]), 0.0, 0.0, 0.0)
+
+    def triangles(self, pose: np.ndarray) -> np.ndarray:
+        """The triangles a flow solve at ``pose`` needs (``immersed_triangles``)."""
+        return immersed_triangles(self.vertices, self.faces, float(pose[0]), float(pose[1]))
+
+    def balance(self, pose: np.ndarray, fz: float, my_o: float, fx: float) -> np.ndarray:
+        h, tr = float(pose[0]), float(pose[1])
+        vol, xb = _volume_and_xb(immersed_triangles(self.vertices, self.faces, h, tr))
+        if xb is None:
+            raise KeyError("xb")  # as hydrostatics(...)["xb"] of a hull lifted clear of the water
+        gw = _rot_trim(tr) @ self.cg_body
+        gw[2] -= h
+        buoy = self.rho * self.g * vol
+        my_g = my_o - (gw[2] * fx - gw[0] * fz)
+        return np.array([(buoy + fz - self.weight) / self.weight, (-(xb - gw[0]) * buoy + my_g) / self.weight])
+
+    def rebalance(self, start: np.ndarray, fz: float, my_o: float, fx: float, *, chord: bool = False) -> np.ndarray:
+        """The pose at which weight, buoyancy and the given dynamic force and moment balance.
+
+        ``chord`` (off by default) keeps the difference Jacobian of the first step for the later
+        ones, and makes a new one only when a step fails to shrink the correction to a quarter.
+        The stopping test is the same, so the pose agrees with the default to about 1e-11 m, not
+        to the last bit; it takes about 7 evaluations of the hydrostatics in place of 15 to 20.
+        """
+        # Newton with fixed difference steps: the residual of a faceted mesh is only piecewise
+        # smooth, so steps much smaller than a facet give a useless Jacobian
+        pose = np.array(start, dtype=float)
+        steps = np.array([1e-5, 1e-5])
+        jac: np.ndarray | None = None
+        last = math.inf
+        for _ in range(40):
+            r0 = self.balance(pose, fz, my_o, fx)
+            if jac is None:
+                jac = np.empty((2, 2))
+                for k in range(2):
+                    dp = np.zeros(2)
+                    dp[k] = steps[k]
+                    jac[:, k] = (self.balance(pose + dp, fz, my_o, fx) - self.balance(pose - dp, fz, my_o, fx)) / (
+                        2.0 * steps[k]
+                    )
+            delta = np.linalg.solve(jac, -r0)
+            pose = pose + delta
+            size = float(np.abs(delta).max())
+            if size < 1e-11:
+                return pose
+            if not chord or size > 0.25 * last:
+                jac = None
+            last = size
+        raise RuntimeError("hydrostatic balance did not converge")
+
+
+class _PoseIteration:
+    """The pose iteration of one speed: ``pose`` is where the next flow solve is wanted.
+
+    ``step`` takes the flow result at ``pose``, re-balances the hull under that result's dynamic
+    force and moment and moves ``pose``. It returns True when the iteration has ended, converged
+    or out of iterations; ``finish`` then returns the last flow result with the pose fields set.
+
+    By default the iteration starts at the static pose and takes the re-balanced pose as the next
+    one, with an Aitken extrapolation every third step. Two options change the path to the
+    converged pose, not the test for it (the re-balanced pose within ``tol_m`` of the pose solved):
+
+    ``start``: (sinkage in metres, change of trim in radians) from the static pose, for example
+    the converged pose of a like hull at this speed.
+
+    ``jacobian``: the 2 x 2 derivative of the re-balanced pose (height of the waterplane, trim)
+    with respect to the pose solved, for example of a like hull at its converged pose. The next
+    pose is then the Newton step ``pose + (I - J)^-1 (re-balanced - pose)``. If a step does not
+    at least halve the distance between the two, the plain iteration takes over from there.
+    """
+
+    def __init__(
+        self,
+        hull: _FreeHull,
+        max_iterations: int = 12,
+        tol_m: float = 1e-6,
+        *,
+        start: Any = None,
+        jacobian: Any = None,
+        chord: bool = False,
+    ) -> None:
+        self.chord = chord  # passed to the hull's rebalance
+        if max_iterations < 1:
+            raise ValueError("max_iterations must be positive")
+        self.hull = hull
+        self.max_iterations, self.tol_m = max_iterations, tol_m
+        self.pose = hull.pose_static.copy()
+        if start is not None:
+            self.pose = self.pose + np.asarray(start, dtype=float).reshape(2)
+        self.newton: np.ndarray | None = None
+        if jacobian is not None:
+            self.newton = np.linalg.inv(np.eye(2) - np.asarray(jacobian, dtype=float).reshape(2, 2))
+        self.last_step = math.inf
+        self.res: PanelResult | None = None
+        self.history: list[np.ndarray] = []
+        self.converged = False
+        self.it = 0
+
+    def step(self, res: PanelResult) -> bool:
+        self.res = res
+        self.it += 1
+        pose = self.pose
+        new = self.hull.rebalance(pose, res.fz_dyn_N, res.my_dyn_Nm, res.rw_N, chord=self.chord)
+        step = max(abs(new[0] - pose[0]), abs(new[1] - pose[1]) * self.hull.lwl_half)
+        if step < self.tol_m:
+            self.converged = True
+            return True
+        if self.newton is not None:
+            if step <= 0.5 * self.last_step:
+                self.last_step = step
+                self.pose = pose + self.newton @ (new - pose)
+                return self.it >= self.max_iterations
+            self.newton = None  # the derivative does not fit this hull: go on as without it
+        self.history.append(new)
+        self.pose = new
+        if len(self.history) == 3:
+            # the plain iteration converges linearly: extrapolate its limit (Aitken) and restart
+            p0, p1, p2 = self.history
+            d1, d2 = p1 - p0, p2 - p1
+            den = d2 - d1
+            ok = np.abs(den) > 1e-14
+            self.pose = np.where(ok, p2 - d2 * d2 / np.where(ok, den, 1.0), p2)
+            self.history = []
+        return self.it >= self.max_iterations
+
+    def finish(self) -> PanelResult:
+        res = self.res
+        assert res is not None
+        res.sinkage_m = float(res.h_m - self.hull.pose_static[0])
+        res.trim_change_rad = float(res.trim_rad - self.hull.pose_static[1])
+        res.pose_iterations = self.it
+        res.pose_converged = self.converged
+        return res
+
+
 def solve_free(
     vertices: np.ndarray,
     faces: np.ndarray,
@@ -1760,6 +1926,8 @@ def solve_free(
     max_iterations: int = 12,
     tol_m: float = 1e-6,
     keep_profile: bool = False,
+    start: Any = None,
+    jacobian: Any = None,
 ) -> PanelResult:
     """Wave resistance with the hull free to sink and trim at fixed displacement and LCG.
 
@@ -1769,89 +1937,29 @@ def solve_free(
     height of the centre of gravity in the body frame. The dynamic pressure force and moment
     from the flow at the current pose are held while the pose is re-balanced hydrostatically;
     the flow is then solved again, until the pose moves less than ``tol_m`` (sinkage, and trim
-    times half the waterline length).
+    times half the waterline length). ``start`` and ``jacobian`` (both off by default) begin the
+    iteration elsewhere than at the static pose and step it by Newton's method; see
+    ``_PoseIteration``. They change the poses solved on the way and so the last digits of the
+    result, within what ``tol_m`` allows.
     """
     if max_iterations < 1:
         raise ValueError("max_iterations must be positive")
-    h0 = static_pose(vertices, faces, volume_m3, 0.0)
-    hs0 = hydrostatics(pose_triangles(vertices, faces, h0, 0.0))
-    lcg = float(hs0["xb"]) if lcg_m is None else float(lcg_m)
-    weight = rho * g * volume_m3
-    cg_body = np.array([lcg, 0.0, vcg_m])
-
-    def balance(pose: np.ndarray, fz: float, my_o: float, fx: float) -> np.ndarray:
-        h, tr = float(pose[0]), float(pose[1])
-        hs = hydrostatics(pose_triangles(vertices, faces, h, tr))
-        gw = _rot_trim(tr) @ cg_body
-        gw[2] -= h
-        buoy = rho * g * hs["vol"]
-        my_g = my_o - (gw[2] * fx - gw[0] * fz)
-        return np.array([(buoy + fz - weight) / weight, (-(hs["xb"] - gw[0]) * buoy + my_g) / weight])
-
-    def rebalance(start: np.ndarray, fz: float, my_o: float, fx: float) -> np.ndarray:
-        # Newton with fixed difference steps: the residual of a faceted mesh is only piecewise
-        # smooth, so steps much smaller than a facet give a useless Jacobian
-        pose = np.array(start, dtype=float)
-        steps = np.array([1e-5, 1e-5])
-        for _ in range(40):
-            r0 = balance(pose, fz, my_o, fx)
-            jac = np.empty((2, 2))
-            for k in range(2):
-                dp = np.zeros(2)
-                dp[k] = steps[k]
-                jac[:, k] = (balance(pose + dp, fz, my_o, fx) - balance(pose - dp, fz, my_o, fx)) / (
-                    2.0 * steps[k]
-                )
-            delta = np.linalg.solve(jac, -r0)
-            pose = pose + delta
-            if float(np.abs(delta).max()) < 1e-11:
-                return pose
-        raise RuntimeError("hydrostatic balance did not converge")
-
-    if lcg_m is None:
-        pose_static = np.array([h0, 0.0])
-    else:
-        pose_static = rebalance(np.array([h0, 0.0]), 0.0, 0.0, 0.0)
-    pose = pose_static.copy()
-    res: PanelResult | None = None
-    history: list[np.ndarray] = []
-    converged = False
-    it = 0
-    lwl_half = 0.5 * float(np.ptp(hs0["wl_x"]))
-    for it in range(1, max_iterations + 1):
-        tris = pose_triangles(vertices, faces, float(pose[0]), float(pose[1]))
+    hull = _FreeHull(vertices, faces, volume_m3=volume_m3, vcg_m=vcg_m, lcg_m=lcg_m, rho=rho, g=g)
+    run = _PoseIteration(hull, max_iterations, tol_m, start=start, jacobian=jacobian)
+    while True:
         res = solve_fixed(
-            tris,
+            hull.triangles(run.pose),
             speed_mps,
             cfg,
             rho=rho,
             g=g,
             backend=backend,
-            h=float(pose[0]),
-            trim=float(pose[1]),
+            h=float(run.pose[0]),
+            trim=float(run.pose[1]),
             keep_profile=keep_profile,
         )[0]
-        new = rebalance(pose, res.fz_dyn_N, res.my_dyn_Nm, res.rw_N)
-        step = max(abs(new[0] - pose[0]), abs(new[1] - pose[1]) * lwl_half)
-        if step < tol_m:
-            converged = True
-            break
-        history.append(new)
-        pose = new
-        if len(history) == 3:
-            # the plain iteration converges linearly: extrapolate its limit (Aitken) and restart
-            p0, p1, p2 = history
-            d1, d2 = p1 - p0, p2 - p1
-            den = d2 - d1
-            ok = np.abs(den) > 1e-14
-            pose = np.where(ok, p2 - d2 * d2 / np.where(ok, den, 1.0), p2)
-            history = []
-    assert res is not None
-    res.sinkage_m = float(res.h_m - pose_static[0])
-    res.trim_change_rad = float(res.trim_rad - pose_static[1])
-    res.pose_iterations = it
-    res.pose_converged = converged
-    return res
+        if run.step(res):
+            return run.finish()
 
 
 # --------------------------------------------------------------------------------------------
