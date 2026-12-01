@@ -524,6 +524,7 @@ def run_studies(args: argparse.Namespace) -> None:
         "18: 3.5-7.75 by 0.25": grid_kn,
         "12: 4.0-6.75 by 0.25": np.arange(4.0, 6.76, 0.25),
         "10: 4.0-6.25 by 0.25": np.arange(4.0, 6.26, 0.25),
+        "10: 4.25-6.5 by 0.25": np.arange(4.25, 6.51, 0.25),
         "10: 4.0-6.75 wide": np.array([4.0, 4.25, 4.5, 4.75, 5.0, 5.25, 5.5, 5.75, 6.25, 6.75]),
         "8: 4.0-6.75": np.array([4.0, 4.5, 4.75, 5.0, 5.25, 5.75, 6.25, 6.75]),
         "7: 4.0-7.0 by 0.5": np.arange(4.0, 7.01, 0.5),
@@ -540,7 +541,14 @@ def run_studies(args: argparse.Namespace) -> None:
         solves = np.mean([sum(x["pose_iterations"] for x in cold[n]["rows"] if np.min(np.abs(pick - x["speed_mps"] / KN)) < 1e-6) for n in names])
         rho = spearmanr([full[n][0] for n in names], [sub[n] for n in names]).statistic
         dvm = np.max(dv, axis=0)
-        print(f"  {label:24s} {solves:11.1f} {max(dob):13.2e} " + " ".join(f"{x:10.2e}" for x in dvm) + f" {rho:9.4f}")
+        same = sum(
+            objective(cold[n], pick)[0] == full[n][0] and np.array_equal(objective(cold[n], pick)[1], full[n][1]) for n in names
+        )
+        inside = sum(bool(np.all((full[n][1] >= pick.min()) & (full[n][1] <= pick.max()))) for n in names)
+        print(
+            f"  {label:24s} {solves:11.1f} {max(dob):13.2e} " + " ".join(f"{x:10.2e}" for x in dvm)
+            + f" {rho:9.4f}  bit-identical {same}/{len(names)}, speeds at power inside {inside}/{len(names)}"
+        )
     v_base = full[args.baseline][1]
     print("  baseline speed at 40/60/90/120 W: " + ", ".join(f"{x:.3f}" for x in v_base) + " kn")
     # Linear interpolation reads only the two speeds of the grid that bracket each power: a curve
@@ -601,7 +609,7 @@ def run_studies(args: argparse.Namespace) -> None:
             else:
                 solves = np.mean([sum(x["pose_iterations"] for x in rows[n]["rows"] if np.min(np.abs(three - x["speed_mps"] / KN)) < 1e-6) for n in members])
                 extra = f"; {solves:.1f} flow solves/hull (full curve {solves_full:.1f})"
-            print(f"  {label} [{g}, {len(members)} hulls]: Spearman {rho:.3f}; top fifth by objective inside the screen's top two fifths: {len(top & caught)}/{len(top)}{extra}")
+            print(f"  {label} [{g}, {len(members)} hulls]: Spearman {rho:.4f}; top fifth by objective inside the screen's top two fifths: {len(top & caught)}/{len(top)}{extra}")
 
 
 def main() -> None:
