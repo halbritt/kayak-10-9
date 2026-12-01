@@ -21,7 +21,7 @@ from rsi.baseline import (
     load_baseline_reference,
 )
 from rsi.diagnose import DiagnosticReport, diagnose_candidate
-from rsi.evaluator import CandidateMetrics, evaluate_tier0_tier1
+from rsi.evaluator import CandidateMetrics, evaluate_tier0_tier1, wave_term_not_full
 from rsi.fidelity import (
     CfdMetrics,
     SeakeepingMetrics,
@@ -1009,10 +1009,13 @@ def compare_candidate(
     cand_work.mkdir(parents=True, exist_ok=True)
 
     # Metrics from a campaign that solved only the gated load (panel_loads_skipped) have no 230
-    # and 265 lb speeds: a comparison is made on the full evaluation, so they are not reused.
+    # and 265 lb speeds: a comparison is made on the full evaluation, so they are not reused. Nor
+    # are metrics whose wave term is the search's (gates version 18: SEARCH_WAVE_SPEEDS_KN, poses
+    # started from the baseline's guide; rsi.evaluator.wave_term_not_full): promotion is judged on
+    # the full, unguided wave term, which is what evaluate_tier0_tier1 computes by default.
     eval_metrics = (
         metrics
-        if metrics is not None and not metrics.panel_loads_skipped
+        if metrics is not None and not metrics.panel_loads_skipped and wave_term_not_full(metrics) is None
         else evaluate_tier0_tier1(
             candidate_hull,
             cand_work,

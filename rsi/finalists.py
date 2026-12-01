@@ -978,16 +978,31 @@ def ledger_metrics_skipped_loads(entry: dict[str, Any] | None) -> list[int]:
     return [int(lb) for lb in (metrics.get("panel_loads_skipped") or ())]
 
 
+def ledger_metrics_search_wave(entry: dict[str, Any] | None) -> str | None:
+    """Why a ledger row's wave term is the search's and not the full, unguided one (gates version
+    18: rsi.evaluator.wave_term_not_full); None when it is the full one or there is no row."""
+    raw = (entry or {}).get("metrics")
+    if raw is None:
+        return None
+    from rsi.evaluator import wave_term_not_full
+    from rsi.loop import _metrics_from_dict
+
+    return wave_term_not_full(_metrics_from_dict(raw))
+
+
 def _default_gate_fn(entry: dict[str, Any], baseline: Any, seakeeping: Any) -> Any:
     """The repository's gates for one hull. Tier 0/1 metrics come from the hull's ledger row; a
     hull given as a file that is in no ledger, or whose ledger row lacks loads (run_stage2 passes
     it without metrics), has them computed here, with every load."""
+    from rsi.evaluator import wave_term_not_full
     from rsi.gates import evaluate_gates
     from rsi.loop import _metrics_from_dict
 
-    if entry.get("metrics") is not None:
-        metrics = _metrics_from_dict(entry["metrics"])
-    else:
+    # A row whose wave term is the search's (guided, ten speeds) is never judged here: verification
+    # uses the full, unguided wave term (gates version 18). run_stage2 passes such a row without
+    # metrics; this check keeps any other caller from using one.
+    metrics = _metrics_from_dict(entry["metrics"]) if entry.get("metrics") is not None else None
+    if metrics is None or wave_term_not_full(metrics) is not None:
         from kayakgen.model.hull import Hull
 
         from rsi.evaluator import evaluate_tier0_tier1
@@ -1257,11 +1272,18 @@ def run_stage2(
         entry = ledger_by_cid.get(cid)
         metrics_source = "ledger"
         skipped_loads = ledger_metrics_skipped_loads(entry)
-        if entry is None or entry.get("metrics") is None or skipped_loads:
+        search_wave = ledger_metrics_search_wave(entry)
+        if entry is None or entry.get("metrics") is None or skipped_loads or search_wave:
             # A hull given as a file that is in no ledger: its Tier 0/1 metrics are computed. So
             # are those of a hull whose ledger row has no panel-wave curve at some loads: the
             # partial row is not reused.
             metrics_source = "computed"
+            if search_wave and not skipped_loads:
+                metrics_source = f"computed (ledger row: {search_wave})"
+                log(
+                    f"  {cid}: {search_wave} in the search; Tier 0/1 is computed again with the full, "
+                    f"unguided wave term ({Path(out_dir) / 'tier01' / cid / TIER01_METRICS_FILE})"
+                )
             if skipped_loads:
                 metrics_source = f"computed (ledger row has no panel-wave curve at {skipped_loads} lb)"
                 log(
