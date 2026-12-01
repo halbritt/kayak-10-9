@@ -75,7 +75,8 @@ def steady_samples(root, warm_up_s=180):
         if name in ("start", "restart"):
             begin = int(epoch) + warm_up_s
         elif name in ("kill", "stop") and begin is not None:
-            windows.append((begin, int(epoch))); begin = None
+            windows.append((begin, int(epoch)))
+            begin = None
     out = []
     for line in open(os.path.join(root, "samples.csv")):
         p = line.strip().split(",")

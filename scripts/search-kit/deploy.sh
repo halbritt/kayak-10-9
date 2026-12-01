@@ -5,7 +5,8 @@
 # Only the kit's own files are written; results next to them are left alone.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/lib.sh"
-FILES=(--exclude '__pycache__' --exclude 'node_*' --exclude 'arm_*' --exclude 'rehearsal*')
+# Only directories are left out (results); node_profile.py and rehearsal_report.py are kit files.
+FILES=(--exclude '__pycache__/' --exclude '/node_*/' --exclude '/arm_*/' --exclude '/rehearsal/')
 if [ $# -eq 0 ]; then
   mkdir -p "$LOCAL_KIT"; rsync -a "${FILES[@]}" "$HERE/" "$LOCAL_KIT/"; echo "kit deployed to $LOCAL_KIT"
 else

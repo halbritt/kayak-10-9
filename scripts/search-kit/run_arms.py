@@ -21,7 +21,14 @@ stage that was cut off).
 """
 from __future__ import annotations
 
-import argparse, datetime as dt, json, os, subprocess, sys, threading, time
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -125,7 +132,6 @@ def main() -> None:
     a.gpus = [int(x) for x in a.gpus.split(",") if x.strip() != ""]
     deadline = dt.datetime.strptime(a.deadline_utc, "%Y-%m-%dT%H:%M").replace(tzinfo=dt.timezone.utc)
     a.root.mkdir(parents=True, exist_ok=True)
-    n_arms = max(1, len(enabled_arms(a)))
     if a.runs:
         runs = a.runs
     else:

@@ -117,9 +117,41 @@ def tune(runs: int, load_average: float, gpu_busy_pct: float, threads: int, ram_
     return {"runs_now": runs, "runs_fit": fit, "by_cpu": by_cpu, "by_gpu": by_gpu, "by_memory": limit, "bound_by": bound}
 
 
+def container_limits(cpu_max: str | None, memory_max: str | None) -> tuple[float | None, float | None]:
+    """Threads and GiB a container may use, from the text of the cgroup files cpu.max
+    ("QUOTA PERIOD" or "max PERIOD") and memory.max (bytes or "max"). None where there is no limit.
+    A container node shows the whole machine's threads and memory to the usual calls."""
+    cpus = mem = None
+    try:
+        quota, period = (cpu_max or "").split()
+        if quota != "max":
+            cpus = int(quota) / int(period)
+    except ValueError:
+        pass
+    try:
+        if memory_max and memory_max.strip() != "max":
+            mem = int(memory_max) / 2**30
+    except ValueError:
+        pass
+    return cpus, mem
+
+
+def _read(path: str) -> str | None:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
 def read_node() -> tuple[int, float, list[int]]:
-    threads = os.cpu_count() or 1
+    threads = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     ram_gib = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30
+    cpus, mem = container_limits(_read("/sys/fs/cgroup/cpu.max"), _read("/sys/fs/cgroup/memory.max"))
+    if cpus is not None:
+        threads = max(1, min(threads, int(cpus)))
+    if mem is not None:
+        ram_gib = min(ram_gib, mem)
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, check=True).stdout

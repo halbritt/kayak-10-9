@@ -7,7 +7,10 @@ A chain that was moved from one node to another is in more than one node_* direc
 chain: the copy with the most stages counts (the newest file when they are equal), and the line
 says which directory it came from.
 """
-import glob, json, os, sys
+import glob
+import json
+import os
+import sys
 
 TOL = 0.0002
 
@@ -30,7 +33,9 @@ def main(here: str) -> int:
     for arm, (b, node) in sorted(chains(here).items()):
         name = f"{arm} ({node})"
         if len(b) < 4:
-            print(f"{name}: {len(b)} stages, bests {[round(x, 5) for x in b]}: too few stages"); met.append(False); continue
+            print(f"{name}: {len(b)} stages, bests {[round(x, 5) for x in b]}: too few stages")
+            met.append(False)
+            continue
         move = b[-1] - b[-4]
         print(f"{name}: {len(b)} stages, best {b[-1]:+.5f}, moved {move:+.5f} over the last three stages: {'settled' if move < TOL else 'still moving'}")
         met.append(move < TOL)

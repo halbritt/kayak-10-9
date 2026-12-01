@@ -97,6 +97,25 @@ def test_tune_reads_the_measured_rehearsal():
         node_profile.tune(2, 0.0, 46.0, 24, 90, [97 * GIB])
 
 
+def test_a_container_reports_its_own_limits_not_the_machines():
+    assert node_profile.container_limits("9600000 100000", str(377 * 2**30)) == (96.0, 377.0)
+    assert node_profile.container_limits("max 100000", "max") == (None, None)
+    assert node_profile.container_limits(None, None) == (None, None)
+    assert node_profile.container_limits("garbage", "garbage") == (None, None)
+
+
+def test_deploy_copies_every_kit_file_and_leaves_results_alone(tmp_path):
+    local = tmp_path / "kit"
+    (local / "node_peecee" / "arm_strict").mkdir(parents=True)
+    (local / "node_peecee" / "arm_strict" / "progress.json").write_text("kept")
+    env = {**os.environ, "LOCAL_KIT": str(local)}
+    subprocess.run(["bash", str(KIT / "deploy.sh")], env=env, check=True, capture_output=True)
+    source = sorted(f.name for f in KIT.iterdir() if f.name != "__pycache__")
+    assert sorted(f.name for f in local.iterdir() if f.name != "node_peecee") == source
+    assert {"node_profile.py", "rehearsal_report.py", "rehearse.sh"} <= set(source)
+    assert (local / "node_peecee" / "arm_strict" / "progress.json").read_text() == "kept"
+
+
 def _chain(root: Path, node: str, arm: str, bests: list[float], mtime: float | None = None) -> None:
     d = root / node / arm
     d.mkdir(parents=True)
