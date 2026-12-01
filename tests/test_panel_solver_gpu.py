@@ -7,7 +7,9 @@ The grids are small so the run fits beside other users of the card (about 0.2 Gi
 
 from __future__ import annotations
 
+import collections
 import math
+import re
 
 import pytest
 
@@ -164,6 +166,12 @@ def test_fused_free_surface_operator_preserves_the_float32_bits_of_the_array_ope
     fused = ps._free_surface_operator(cupy, f3, ca, cb, cc, coef, order or 6)
     reference = _fs_operator_by_array_operations(f3, ca, cb, cc, coef, order or 6)
     cupy.testing.assert_array_equal(fused.view(cupy.uint32), reference.view(cupy.uint32))
+    # The same array operations in numpy on the host, which rounds every operation the same on
+    # any machine: the card's bits are the host's, whatever the card.
+    host = ps._free_surface_operator(
+        np, *(None if a is None else cupy.asnumpy(a) for a in (f3, ca, cb, cc, coef)), order or 6
+    )
+    np.testing.assert_array_equal(cupy.asnumpy(fused).view(np.uint32), host.view(np.uint32))
 
 
 def test_fused_free_surface_operator_on_a_working_grid(wigley):
@@ -181,3 +189,73 @@ def test_fused_free_surface_operator_on_a_working_grid(wigley):
     fused = ps._free_surface_operator(cupy, f3, ca, cb, cc, coef, cfg.lowpass_order)
     reference = _fs_operator_by_array_operations(f3, ca, cb, cc, coef, cfg.lowpass_order)
     cupy.testing.assert_array_equal(fused.view(cupy.uint32), reference.view(cupy.uint32))
+
+
+# What CuPy 14 adds to a RawKernel's own options when it compiles (cupy/cuda/compiler.py).
+_CUPY_NVRTC_OPTIONS = ("-ftz=true", "--device-as-default-execution-space")
+# PTX float32 operations that round. The exact ones (neg, abs, min, max, copysign) are left out:
+# NVRTC builds a sign with copysign for some architectures and with integer operations for others.
+_ROUNDING_OPS = ("add", "sub", "mul", "div", "fma", "mad", "sqrt", "rsqrt", "rcp", "ex2", "lg2", "sin", "cos", "tanh")
+_PTX_INSTRUCTION = re.compile(r"^\s*(?:@!?%p\d+\s+)?([a-z][\w.]*)\s+([^;]*);", re.MULTILINE)
+_PTX_F32_IMMEDIATE = re.compile(r"0[fF][0-9A-Fa-f]{8}")
+
+
+def _float32_arithmetic(ptx: str) -> set[tuple[str, tuple[str, ...]]]:
+    """The rounding float32 operations of a PTX text, each with its immediate operands.
+
+    A constant moved into a register that is set nowhere else counts as an immediate operand, and
+    the two factors of a product are unordered, so that the encoding NVRTC picks for one
+    architecture does not count as a difference. A set, not a count: NVRTC unrolls a loop further
+    for some architectures than for others.
+    """
+    instructions = [(op, [a.strip() for a in args.split(",")]) for op, args in _PTX_INSTRUCTION.findall(ptx)]
+    definitions = collections.Counter(args[0] for _, args in instructions if args and args[0].startswith("%"))
+    constants = {
+        args[0]: args[1]
+        for op, args in instructions
+        if op == "mov.f32" and len(args) == 2 and _PTX_F32_IMMEDIATE.fullmatch(args[1]) and definitions[args[0]] == 1
+    }
+    found = set()
+    for op, args in instructions:
+        if op.split(".")[0] not in _ROUNDING_OPS or not op.endswith(".f32"):
+            continue
+        operands = [constants.get(a, a if _PTX_F32_IMMEDIATE.fullmatch(a) else "reg") for a in args[1:]]
+        if op.startswith(("add", "mul")):
+            operands.sort()
+        elif op.startswith(("fma", "mad")):
+            operands[:2] = sorted(operands[:2])
+        found.add((op, tuple(operands)))
+    return found
+
+
+@pytest.mark.parametrize("source", ["_GPU_FS_OPERATOR_SOURCE", "_GPU_INFLUENCE_SOURCE"])
+def test_fused_kernels_have_the_same_float32_arithmetic_for_every_architecture(source):
+    """A fused kernel rounds as the array operations it stands for on every card, so its own
+    float32 arithmetic may not change with the architecture.
+
+    NVRTC compiles for every architecture it knows, whatever card is in the host, so a kernel whose
+    arithmetic changes with the architecture shows here without that card. NVRTC 12.8 and 12.9
+    compiled ``x / 6.0f`` of the free-surface operator as a product with the float32 reciprocal of
+    6 for compute_100, 101 and 120 only, and the bit comparisons above failed on an RTX PRO 6000
+    Blackwell while they passed on the RTX 3090.
+    """
+    from cupy_backends.cuda.libs import nvrtc
+
+    code = getattr(ps, source)
+    by_arch = {}
+    for arch in nvrtc.getSupportedArchs():
+        prog = nvrtc.createProgram(code, "kernel.cu", (), ())
+        try:
+            nvrtc.compileProgram(prog, ("--fmad=false",) + _CUPY_NVRTC_OPTIONS + (f"-arch=compute_{arch}",))
+            ptx = nvrtc.getPTX(prog)
+        finally:
+            nvrtc.destroyProgram(prog)
+        by_arch[arch] = _float32_arithmetic(ptx.decode() if isinstance(ptx, bytes) else ptx)
+    first = min(by_arch)
+    assert by_arch[first], "no float32 arithmetic found in the PTX"
+    for arch, ops in sorted(by_arch.items()):
+        assert ops == by_arch[first], (
+            f"compute_{arch} against compute_{first}",
+            sorted(ops - by_arch[first]),
+            sorted(by_arch[first] - ops),
+        )

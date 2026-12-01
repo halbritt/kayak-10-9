@@ -1172,6 +1172,14 @@ def _lateral_lowpass(xp: Any, f: Any, order: int) -> Any:
 # stations; this reads f once and writes the result once. The low-pass is rebuilt at each element
 # from the 2 * order / 2 + 1 values around it across the rows. tests/test_panel_solver_gpu.py
 # compares it with the array operations bit for bit.
+# The division by 6 is __fdiv_rn, the correctly rounded division that CuPy's array operation
+# makes (it divides by a kernel argument). Written ``/ 6.0f``, NVRTC 12.8 and 12.9 compile it
+# for the Blackwell architectures (compute_100 and later, with CuPy's -ftz=true) as a product
+# with the float32 reciprocal of 6, which rounds the other way for about a third of all
+# quotients (5.0f / 6.0f among them); for the older architectures they keep the division, and
+# with __fdiv_rn the kernel is the same machine code there as with ``/ 6.0f``.
+# tests/test_panel_solver_gpu.py compiles the kernel for every architecture NVRTC knows, so such
+# a difference shows on any host.
 _GPU_FS_OPERATOR_SOURCE = r"""
 #define MAXR 4
 extern "C" __global__ void fs_operator(const float* f, const float* ca, const float* cb,
@@ -1188,7 +1196,7 @@ extern "C" __global__ void fs_operator(const float* f, const float* ca, const fl
     if (i >= 3) {
         dxi = 10.0f*p[0] - 15.0f*p[-(ptrdiff_t)si];
         dxi = dxi + 6.0f*p[-2*(ptrdiff_t)si];
-        dxi = (dxi - p[-3*(ptrdiff_t)si]) / 6.0f;
+        dxi = __fdiv_rn(dxi - p[-3*(ptrdiff_t)si], 6.0f);
     } else if (i == 2) {
         dxi = 1.5f*p[0] - 2.0f*p[-(ptrdiff_t)si];
         dxi = dxi + 0.5f*p[-2*(ptrdiff_t)si];
