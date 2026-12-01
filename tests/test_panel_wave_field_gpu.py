@@ -9,6 +9,7 @@ A skip is not a pass; run these on a GPU with room.
 from __future__ import annotations
 
 import math
+import unittest
 from pathlib import Path
 
 import numpy as np
@@ -24,11 +25,12 @@ try:
     cupy.cuda.Device(0).compute_capability
     _free_bytes = cupy.cuda.Device(0).mem_info[0]
 except Exception as exc:  # noqa: BLE001 - any driver failure means there is no usable device
-    pytest.skip(f"no usable CUDA device: {exc}", allow_module_level=True)
+    # unittest.SkipTest, not pytest.skip: `unittest discover` imports this file too, and both
+    # runners skip a module that raises it at import.
+    raise unittest.SkipTest(f"no usable CUDA device: {exc}") from exc
 if _free_bytes < NEEDED_FREE_BYTES:
-    pytest.skip(
-        f"the GPU has {_free_bytes / 2**30:.1f} GiB free; these tests need {NEEDED_FREE_BYTES / 2**30:.0f}",
-        allow_module_level=True,
+    raise unittest.SkipTest(
+        f"the GPU has {_free_bytes / 2**30:.1f} GiB free; these tests need {NEEDED_FREE_BYTES / 2**30:.0f}"
     )
 
 BASELINE_HULL = Path(__file__).resolve().parents[1] / "hull" / "kayak-10-9.hull.json"
