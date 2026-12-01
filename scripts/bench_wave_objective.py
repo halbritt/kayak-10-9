@@ -507,7 +507,8 @@ def run_studies(args: argparse.Namespace) -> None:
             for x, y in zip(warm[n]["rows"], refs[n]["rows"], strict=True):
                 for key in ("h_m", "trim_rad", *READINGS):
                     worst[key] = max(worst.get(key, 0.0), abs(float(x[key]) - float(y[key])))
-        dobj = max(abs(objective(warm[n])[0] - objective(refs[n])[0]) for n in both if n in rf) if args.baseline in warm else float("nan")
+        # both against the baseline of the cold start, so the difference is that of the hull's own curve
+        dobj = max(abs(objective(warm[n])[0] - objective(refs[n])[0]) for n in both if n in rf)
         print(
             f"  {label}: {len(both)} hulls; iterations per speed {np.mean(its_w):.2f} (max {max(its_w)}) against {np.mean(its_c):.2f} "
             f"(max {max(its_c)}); flow solves per hull {len(its_w) / len(both) * np.mean(its_w):.1f} against "
@@ -516,7 +517,7 @@ def run_studies(args: argparse.Namespace) -> None:
         print(
             "    largest difference: h {:.2e} m, trim {:.2e} rad, ".format(worst["h_m"], worst["trim_rad"])
             + ", ".join(f"{k} {worst[k]:.2e} N" for k in READINGS)
-            + (f"; objective {dobj:.2e} kn" if dobj == dobj else "")
+            + f"; objective {dobj:.2e} kn"
         )
 
     print("== b. speed set (linear speed at power, as the objective) ==")
