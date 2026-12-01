@@ -532,3 +532,24 @@ def test_gates_report_a_cfd_result_and_do_not_fail_on_it(ref: BaselineReference,
     cold_report = evaluate_gates(partial, ref, cfd=cold)
     assert cold_report.passed == without.passed
     assert {v.gate for v in cold_report.cfd_findings} == {"cfd_drag_5.5kn", "cfd_missing_6.2kn"}
+
+
+# --------------------------------------------------------------------------------------------
+# Campaign provenance records the wave term
+# --------------------------------------------------------------------------------------------
+
+
+def test_campaign_provenance_records_the_wave_term(ref: BaselineReference) -> None:
+    """The settings a campaign is scored with, as rsi.loop writes them into its state.
+
+    The GPU test test_rsi_panel_wave_tier1.py::test_gates_v10_provenance_and_multiworker_panel_campaign
+    reads the same fields from a real campaign.
+    """
+    from rsi.genome import DesignSpace
+    from rsi.loop import _collect_provenance
+
+    prov = _collect_provenance(REPO_ROOT, DesignSpace.default(), ref, seed=1)
+    assert prov["gates_version"] == "17"
+    assert prov["panel_grid_family"] == [[60, 36, 8]] and prov["panel_grid_name"] == "wf60"
+    assert (prov["panel_precision"], prov["panel_linearisation"], prov["panel_lowpass"]) == ("single", "dawson", ps.LOWPASS_RATE)
+    assert (prov["panel_wave_reading"], prov["panel_wave_pose"]) == ("wave_field", "running")

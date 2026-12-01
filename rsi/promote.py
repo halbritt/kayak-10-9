@@ -1464,11 +1464,14 @@ def promote_candidate(
     else:
         reason = "All promotion gates passed."
     n_cfd = len(comp.gate_report.cfd_findings)
-    if n_cfd:
-        reason += (
-            f" The CFD result has {n_cfd} finding(s) ({', '.join(v.gate for v in comp.gate_report.cfd_findings)}): "
-            "reported, not a gate."
-        )
+    # Free-surface CFD findings are named in every reason, applied or not; they decide nothing.
+    cfd_note = (
+        f" The CFD result has {n_cfd} finding(s) ({', '.join(v.gate for v in comp.gate_report.cfd_findings)}): "
+        "reported, not a gate."
+        if n_cfd
+        else ""
+    )
+    reason += cfd_note
 
     if not apply or not comp.promotion_eligible:
         return PromotionReport(
@@ -1570,6 +1573,7 @@ def promote_candidate(
             f" The paired-CFD reference's solver identity is {str(solver_chk.get('status')).upper()} and was "
             f"ACCEPTED ({ALLOW_FOREIGN_FLAG})."
         )
+    applied_reason += cfd_note
 
     return PromotionReport(
         candidate_path=str(candidate_path),

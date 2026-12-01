@@ -75,9 +75,11 @@ def test_tier0_tier1_baseline_exact_match(baseline_eval: tuple) -> None:
     assert metrics.has_surface_fairing is True
     assert metrics.fwd_wl_max_turn_deg is not None and metrics.fwd_wl_max_turn_deg < 0.0
     assert metrics.entry_zone_max_turn_deg is not None and metrics.entry_zone_max_turn_deg < 0.03
-    # The repo hull is well inside the entry gates: about a seventh of the hollow-depth limit and
-    # under half the pinch limit.
-    assert metrics.entry_hollow_depth_mm is not None and 0.05 < metrics.entry_hollow_depth_mm < 0.20
+    # The repo hull is inside the entry gates: under half the hollow-depth limit and under half the
+    # pinch limit. Gates version 17 reads the hollow where it is deepest (0.35 mm at 55 mm above
+    # the keel); version 16 read 0.13 mm on six waterlines 10 mm apart, hence the former bound
+    # 0.05 to 0.20 mm.
+    assert metrics.entry_hollow_depth_mm is not None and 0.30 < metrics.entry_hollow_depth_mm < 0.40
     assert metrics.entry_pinch_max_deg is not None and 0.05 < metrics.entry_pinch_max_deg < 0.20
     assert metrics.buttock_0075_peak_deg is not None and metrics.buttock_0075_peak_deg < 3.50
     assert (

@@ -307,7 +307,12 @@ def test_diagnose_tier2_seakeeping_and_cfd_regressions(baseline_eval: tuple) -> 
     assert gate_rep.passed is False
 
     diag = diagnose_candidate(metrics, gate_rep, seakeeping=seak_bad, cfd=cfd_bad)
-    assert {"seakeeping_regression", "speed_or_drag_regression"} <= set(diag.failure_modes)
+    assert "seakeeping_regression" in diag.failure_modes
+    # Gates version 17: the CFD drag over the screen's limit is a reported finding, not a
+    # violation, so the diagnosis that steers the search does not call it a drag regression
+    # (up to version 16 it did).
+    assert [v.gate for v in gate_rep.cfd_findings] == ["cfd_drag_5.5kn"]
+    assert "speed_or_drag_regression" not in diag.failure_modes
     assert "topsides" in diag.primary_groups
     assert diag.hints.preferred_directions["deck_fb_fwd_scale"] > 0.0
     json.dumps(diag.to_dict(), allow_nan=False)
@@ -331,7 +336,9 @@ def test_compare_candidate_baseline_and_deltas(baseline_eval: tuple) -> None:
     assert comp_base.tier01_passed is True
     assert comp_base.tier2_complete is True
     assert comp_base.tier2_passed is True
-    assert comp_base.promotion_eligible is False
+    # Gates version 17: promotion no longer needs a paired CFD result; the cold screen given here
+    # is reported. Up to version 16 a cold screen left the hull not eligible.
+    assert comp_base.promotion_eligible is True
     assert comp_base.deltas["class_form"]["sr_4in"] == 0.0
     assert abs(comp_base.deltas["kn_225"]["mean_speed_gain_kn"]) < 1e-3
     fair_deltas = comp_base.deltas["fairness"]
@@ -933,7 +940,9 @@ def test_a_paired_result_is_reused_by_its_branch_change_verdict(
     store(False)
     assert lookup("checked") is not None and lookup("stayed") is not None
 
-    # compare --tier2 sends a flagged stored result back to the evaluation with the repeat count
+    # compare --tier2 --cfd-mode paired sends a flagged stored result back to the evaluation with
+    # the repeat count. Gates version 17: no CFD is run unless a mode is named (cfd_mode=None is
+    # the default), so every call here names it.
     store(True)
     asked: list[int] = []
 
@@ -946,12 +955,15 @@ def test_a_paired_result_is_reused_by_its_branch_change_verdict(
     monkeypatch.setattr(promote_mod, "evaluate_tier2_cfd_mode", fake_cfd)
     monkeypatch.setattr(promote_mod, "current_reference_key", lambda baseline: None)
     comp = compare_candidate(
-        ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0], cfd_rerun_flagged=2
+        ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0], cfd_rerun_flagged=2,
+        cfd_mode="paired",
     )
     assert asked == [2]
     assert comp.cfd is not None and comp.cfd.speeds["5.5kn"]["branch_change"] is False
     store(False)
-    compare_candidate(ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0])
+    compare_candidate(
+        ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0], cfd_mode="paired"
+    )
     assert asked == [2], "a stored result whose speeds all stayed is used as it is"
 
     # A stored pair that does not show one solver binary goes back to the evaluation too, which
@@ -961,15 +973,21 @@ def test_a_paired_result_is_reused_by_its_branch_change_verdict(
         speeds = {k: {**v, "branch_change": False} for k, v in plain.speeds.items()}
         cfd_file.write_text(json.dumps({"mode": plain.mode, "posed": {}, "mesh_info": info, "speeds": speeds}))
         before = len(asked)
-        compare_candidate(ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0])
+        compare_candidate(
+            ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0], cfd_mode="paired"
+        )
         assert len(asked) == before + 1
         taken = compare_candidate(
             ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0],
-            allow_foreign_cfd_reference=True,
+            allow_foreign_cfd_reference=True, cfd_mode="paired",
         )
         assert len(asked) == before + 1 and taken.cfd_reference_solver["override_used"] is True
         assert taken.to_dict()["foreign_cfd_reference_allowed"] is True
-        assert "cfd_reference_solver" not in [v.gate for v in taken.gate_report.violations]
+        assert "cfd_reference_solver" not in [v.gate for v in taken.gate_report.cfd_findings]
+    # Without a CFD mode nothing is run and no stored CFD result is read (gates version 17).
+    before = len(asked)
+    none = compare_candidate(ref.hull, ref, tmp_path, tier2=True, metrics=metrics, seakeeping=_synthetic_full_tier2(ref)[0])
+    assert len(asked) == before and none.cfd is None and none.promotion_eligible is True
 
 
 def test_a_stored_paired_result_never_brings_an_earlier_override_with_it(baseline_eval: tuple, tmp_path: Path) -> None:
@@ -999,15 +1017,17 @@ def test_a_stored_paired_result_never_brings_an_earlier_override_with_it(baselin
     found = lookup()
     assert found is not None and found.mesh_info["solver_identity"]["foreign_reference_allowed"] is False
     assert lookup(paired_solver_check=True) is None
-    # promote without Tier 2 reads the stored result: the gate names it, and only the flag accepts it
+    # promote without Tier 2 reads the stored result: the report names it, and only the flag
+    # accepts it. Gates version 17: it is a finding, not a violation, and the hull stays eligible.
     seak = _synthetic_full_tier2(ref)[0]
     plain = compare_candidate(ref.hull, ref, tmp_path, metrics=metrics, seakeeping=seak, cfd=found)
-    assert [v.gate for v in plain.gate_report.violations] == ["cfd_reference_solver"] and plain.promotion_eligible is False
+    assert [v.gate for v in plain.gate_report.cfd_findings] == ["cfd_reference_solver"]
+    assert plain.gate_report.violations == () and plain.promotion_eligible is True
     assert plain.cfd_reference_solver["status"] == "mismatch" and plain.cfd_reference_solver["override_used"] is False
     assert "MISMATCH" in plain.cfd_reference_solver_line() and "b" * 64 in plain.cfd_reference_solver_line()
     # even handed a result that still carries the old override
     carried = compare_candidate(ref.hull, ref, tmp_path, metrics=metrics, seakeeping=seak, cfd=accepted)
-    assert [v.gate for v in carried.gate_report.violations] == ["cfd_reference_solver"]
+    assert [v.gate for v in carried.gate_report.cfd_findings] == ["cfd_reference_solver"]
     allowed = compare_candidate(
         ref.hull, ref, tmp_path, metrics=metrics, seakeeping=seak, cfd=found, allow_foreign_cfd_reference=True
     )
@@ -1032,4 +1052,6 @@ def test_a_paired_result_is_reported_by_its_own_differences(baseline_eval: tuple
     assert deltas["6.2kn"]["drag_total_N"] == pytest.approx(-0.10)
 
     report = evaluate_gates(metrics, ref, cfd=_paired_cfd(+0.30, -0.10))
-    assert [v.gate for v in report.violations if v.gate.startswith("cfd_")] == ["cfd_drag_delta_5.5kn"]
+    # Gates version 17: reported as a finding; not a violation.
+    assert [v.gate for v in report.cfd_findings] == ["cfd_drag_delta_5.5kn"]
+    assert not [v for v in report.violations if v.gate.startswith("cfd_")]
