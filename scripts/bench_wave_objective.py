@@ -141,7 +141,9 @@ class _Timers:
         setattr(mod, name, timed)
 
 
-def reference_hull(v: np.ndarray, f: np.ndarray, speeds: np.ndarray, cfg: Any, backend: str) -> dict[str, Any]:
+def reference_hull(
+    v: np.ndarray, f: np.ndarray, speeds: np.ndarray, cfg: Any, backend: str, max_iterations: int = 30
+) -> dict[str, Any]:
     """The unbatched path: one speed after another, with the solver's own functions."""
     from rsi import panel_solver as ps
     from rsi.evaluator import KG_M, LB_TO_KG, RHO_SEAWATER
@@ -152,7 +154,9 @@ def reference_hull(v: np.ndarray, f: np.ndarray, speeds: np.ndarray, cfg: Any, b
     t_free = t_field = t_read = 0.0
     for u in speeds:
         t0 = time.perf_counter()
-        r = ps.solve_free(v, f, float(u), cfg, volume_m3=volume, vcg_m=vcg, rho=RHO_SEAWATER, backend=backend)
+        r = ps.solve_free(
+            v, f, float(u), cfg, volume_m3=volume, vcg_m=vcg, rho=RHO_SEAWATER, backend=backend, max_iterations=max_iterations
+        )
         t1 = time.perf_counter()
         tris = ps.pose_triangles(v, f, r.h_m, r.trim_rad)
         case = ps.solve_wave_field(tris, [float(u)], cfg, rho=RHO_SEAWATER, backend=backend, h=r.h_m, trim=r.trim_rad)
@@ -248,11 +252,11 @@ def _gpu_worker(q_in: Any, q_out: Any, args: argparse.Namespace, opts: dict[str,
         t0 = time.perf_counter()
         try:
             if args.path == "reference":
-                res = reference_hull(v, f, speeds, cfg, args.backend)
+                res = reference_hull(v, f, speeds, cfg, args.backend, args.max_iterations)
             elif args.path == "level":
                 res = level_hull(v, f, speeds, cfg, args.backend)
             else:
-                res = batched_hull(v, f, speeds, cfg, args.backend, opts)
+                res = batched_hull(v, f, speeds, cfg, args.backend, {"max_iterations": args.max_iterations, **opts})
             err = None
         except Exception as exc:  # noqa: BLE001 - a refused hull is a result of the bench
             res, err = {}, f"{type(exc).__name__}: {exc}"
@@ -418,6 +422,7 @@ def main() -> None:
     g.add_argument("--backend", default="cupy")
     g.add_argument("--limit", type=int, default=0)
     g.add_argument("--opts", help="JSON of keyword options for rsi.panel_batch.running_wave_drag")
+    g.add_argument("--max-iterations", type=int, default=30, help="pose iterations per speed (the objective uses 30)")
     g.add_argument("--host-timers", action="store_true")
     g.add_argument("--free-pool", action="store_true", help="give the pool back to the card after every hull")
     g.add_argument("--warm", action="store_true")
