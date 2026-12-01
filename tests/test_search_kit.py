@@ -31,29 +31,53 @@ stop_rule = _load("stop_rule")
 GIB = 1024
 
 
-def test_two_96gb_cards_and_96_threads_give_the_profile_planned_for_that_node():
-    s = node_profile.derive(96, 384, [97 * GIB, 97 * GIB])
-    assert (s["runs"], s["workers"], s["gpus"], s["cap_gib"]) == (8, 11, "0,1", 8)
-    assert s["need_gib"] == 4 * 8 + 2  # four chains on each card
+def _settings(s: dict) -> tuple:
+    return s["runs"], s["workers"], s["solver_procs_per_run"], s["cap_gib"], s["need_gib"], s["gpus"]
+
+
+def test_two_96gb_cards_give_four_chains_a_card_with_four_solver_processes_each():
+    # 16 solver processes a card fit only at the 5 GiB cap: 16 x 5.5 + 2 = 90 GiB
+    assert _settings(node_profile.derive(96, 384, [97 * GIB, 97 * GIB])) == (8, 24, 4, 5, 90, "0,1")
+
+
+def test_the_container_node_of_2026_12_01():
+    # 81.6 CPUs by its cgroup limit, two 96 GB cards: three chains a card
+    assert _settings(node_profile.derive(81, 292, [97252, 97252])) == (6, 24, 4, 5, 68, "0,1")
 
 
 def test_one_96gb_card_is_bound_by_threads_or_by_the_start_of_four_chains_a_card():
     assert node_profile.derive(48, 180, [97 * GIB])["runs"] == 4
     assert node_profile.derive(128, 500, [97 * GIB])["runs"] == 4
-    s = node_profile.derive(24, 90, [97 * GIB])
-    assert (s["runs"], s["workers"], s["gpus"], s["cap_gib"], s["need_gib"]) == (2, 11, "0", 8, 18)
+    # two chains leave room for four processes each at the roomy cap
+    assert _settings(node_profile.derive(24, 90, [97 * GIB])) == (2, 24, 4, 8, 70, "0")
 
 
-def test_a_card_with_13_gib_free_gets_the_tight_cap_and_two_chains():
+def test_a_card_with_13_gib_free_gets_two_chains_with_one_solver_process_each():
     # the measured case: a 24 GiB card of which another user holds 11
-    s = node_profile.derive(24, 47, [13 * GIB + 700])
-    assert (s["runs"], s["cap_gib"], s["need_gib"]) == (2, 5, 12)
+    assert _settings(node_profile.derive(24, 47, [13 * GIB + 700])) == (2, 24, 1, 5, 13, "0")
 
 
-def test_few_threads_still_give_one_chain_and_at_least_four_workers():
+def test_few_threads_give_one_chain_few_workers_and_few_solver_processes():
     s = node_profile.derive(4, 32, [24 * GIB])
-    assert (s["runs"], s["workers"]) == (1, 4)
-    assert node_profile.derive(8, 32, [24 * GIB])["workers"] == 7
+    assert (s["runs"], s["workers"], s["solver_procs_per_run"]) == (1, 4, 1)
+    s = node_profile.derive(8, 32, [24 * GIB])
+    assert (s["runs"], s["workers"], s["solver_procs_per_run"]) == (1, 7, 4)
+    assert s["need_gib"] <= 24
+
+
+def test_workers_are_one_a_hull_from_ten_threads_a_run():
+    assert node_profile.derive(10, 64, [24 * GIB])["workers"] == 24
+    assert node_profile.derive(9, 64, [24 * GIB])["workers"] == 8
+
+
+def test_solver_processes_never_exceed_what_the_fullest_card_holds():
+    for free in range(8 * GIB, 100 * GIB, 3 * GIB + 137):
+        for threads in (8, 24, 81, 192):
+            s = node_profile.derive(threads, 512, [free, free + 9 * GIB])
+            on_card = -(-s["runs"] // 2)
+            held = on_card * s["solver_procs_per_run"] * (s["cap_gib"] + 0.5) + 2
+            assert held <= free / GIB and s["need_gib"] * GIB <= free + GIB, (free, threads, s)
+            assert 1 <= s["solver_procs_per_run"] <= 4
 
 
 def test_main_memory_limits_the_chains():
@@ -72,20 +96,20 @@ def test_no_gpu_or_no_room_is_refused_not_worked_around():
     with pytest.raises(node_profile.NoFit, match="no GPU"):
         node_profile.derive(64, 256, [])
     with pytest.raises(node_profile.NoFit, match="not enough memory"):
-        node_profile.derive(64, 256, [6 * GIB])  # under 5 GiB cap plus 2 GiB left free
+        node_profile.derive(64, 256, [6 * GIB])  # under 5.5 GiB for a process plus 2 GiB left free
     with pytest.raises(node_profile.NoFit, match="not enough memory"):
         node_profile.derive(64, 256, [97 * GIB, 3 * GIB])  # the fullest card decides
 
 
 def test_the_need_is_what_the_fullest_card_carries():
     s = node_profile.derive(96, 384, [97 * GIB, 97 * GIB], runs=5)
-    assert s["need_gib"] == 3 * 8 + 2
+    assert s["need_gib"] == 3 * 4 * 5.5 + 2  # three chains on the first card
 
 
 def test_tune_reads_the_measured_rehearsal():
     # 2 chains on 24 threads: load 7, card 46 % busy, 13.7 GiB free when idle
     t = node_profile.tune(2, 7.0, 46.0, 24, 47, [int(13.7 * GIB)])
-    assert (t["by_cpu"], t["by_gpu"], t["by_memory"]) == (5, 3, 2)
+    assert (t["by_cpu"], t["by_gpu"], t["by_memory"]) == (5, 3, 2)  # (13.7 - 2) // 5.5
     assert (t["runs_fit"], t["bound_by"]) == (2, "memory")
     # the same load on a card with room: the GPU's speed is the bound
     t = node_profile.tune(2, 7.0, 46.0, 24, 90, [97 * GIB])
@@ -176,8 +200,8 @@ def test_node_profile_shell_output_is_what_start_sh_evaluates(tmp_path):
                          capture_output=True, text=True, env=env, check=True).stdout.strip()
     got = subprocess.run(["bash", "-c", f'{out}; echo "$RUNS $WORKERS $POP $PROCS $GPUS $CAP_GIB $NEED_GIB [$PIN]"'],
                          capture_output=True, text=True, check=True).stdout.split()
-    assert got[0] == "1" and got[2:] == ["24", "1", "0", "8", "10", "[]"]
-    assert 4 <= int(got[1]) <= 12
+    assert got[0] == "1" and got[2] == "24" and got[4] == "0" and got[7] == "[]"
+    assert 4 <= int(got[1]) <= 24 and 1 <= int(got[3]) <= 4 and got[5] in ("5", "8")
 
 
 def test_the_kit_names_no_address_and_no_home_directory():

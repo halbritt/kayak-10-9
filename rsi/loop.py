@@ -576,9 +576,16 @@ def _gpu_panel_procs() -> int:
 
 
 def _gpu_executor_devices(gpu_devices: tuple[int, ...] | None, procs_per_device: int) -> tuple[int, ...]:
-    """CUDA device id for each solver process: empty when the parent should solve by itself."""
+    """CUDA device id for each solver process: empty when the parent should solve by itself.
+
+    The parent solves on the default device, which is device 0. So it may take the solves only
+    when the one device asked for is device 0 (or none was asked for). A run sent to another card
+    with one solver process gets one solver process on that card: on a two-card node, 2026-12-01,
+    every chain started with ``--gpu-devices 1`` and one process solved on device 0, which was
+    full while device 1 stood idle.
+    """
     devices = tuple(gpu_devices) if gpu_devices else ((0,) if procs_per_device >= 2 else ())
-    if len(devices) * procs_per_device < 2:
+    if len(devices) * procs_per_device < 2 and devices in ((), (0,)):
         return ()
     return tuple(d for d in devices for _ in range(procs_per_device))
 

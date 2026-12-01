@@ -271,6 +271,9 @@ def test_gpu_executor_devices_and_procs_env(monkeypatch: pytest.MonkeyPatch) -> 
     # Several processes share a card; without --gpu-devices that card is device 0.
     assert _gpu_executor_devices(None, 3) == (0, 0, 0)
     assert _gpu_executor_devices((1,), 2) == (1, 1)
+    # one process on a card that is not the default one: it must run there, not in the parent
+    assert _gpu_executor_devices((1,), 1) == (1,)
+    assert _gpu_executor_devices((3,), 1) == (3,)
     assert _gpu_executor_devices((0, 1), 2) == (0, 0, 1, 1)
 
     monkeypatch.delenv(GPU_PANEL_PROCS_ENV, raising=False)
