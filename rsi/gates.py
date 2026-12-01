@@ -117,11 +117,15 @@ from rsi.fidelity import CfdMetrics, SeakeepingMetrics
 #      (b) Friction: no credit, full debit (rsi.evaluator.charged_friction). The drag of the
 #      speed tables is the baseline's friction, plus the candidate's wave drag, plus the
 #      candidate's friction-formula increase over the baseline where the formula says friction
-#      rose. A decrease earns nothing. Why: converged double-body RANS confirms 16 to 95 % of the
-#      formula's friction gain depending on where skin is removed, changes sign with grid density
-#      for one hull, and differs by a factor of two between turbulence models. The formula's
-#      change and the debit applied are reported (friction_change_<speed>_N,
-#      friction_debit_<speed>_N).
+#      rose. A decrease earns nothing. Why: converged double-body RANS (report
+#      ~/.cache/kayak-10-9/reports/double-body-rans-friction-2026-11-30.md, three meshes, two
+#      turbulence models) confirms the formula for shape changes spread along the body (v0.2.4 to
+#      v0.2.5: 94 to 117 % of the formula's -0.071 N at 5.5 kn) but not for area removed at the
+#      forward waterline, where the searches removed it (winner of k109_rsi_v16_deep: +0.011 to
+#      -0.102 N against the formula's -0.172 N at 5.5 kn). There the method's uncertainty, about
+#      0.05 N, is the size of the answer. An increase is charged in full so that a search cannot
+#      add skin for free. The formula's change and the debit applied are reported
+#      (friction_change_<speed>_N, friction_debit_<speed>_N).
 #      (c) Entry hollow depth is read where it is deepest (waterlines every 2 mm from 50 to
 #      101.6 mm, and 1 mm either side of the deepest), not on six waterlines 10 mm apart, which
 #      missed the hollow at 54 to 56 mm (v0.2.5: 0.13 mm on the six, 0.35 mm at its deepest; the
@@ -133,10 +137,11 @@ from rsi.fidelity import CfdMetrics, SeakeepingMetrics
 #      requires it
 #      (rsi.promote). Why: the paired screen cannot measure differences of the size the search
 #      works with (final report ~/.cache/kayak-10-9/reports/paired-cfd-ensemble-2026-11-30.md).
-#      Its checks trip on pairs with zero difference in about half of the later averaging
-#      windows, and its reading is one draw of a flow that never becomes steady, on a mesh with
-#      four cells per wave height. The cold-start screen compares two such runs made apart and
-#      is weaker still. The limits below (CFD_*) now only say when a finding is written.
+#      A pair with zero difference (the baseline run as its own candidate) trips its checks in
+#      4 of 8 later 600-step windows at 5.5 kn and 7 of 15 at 6.2 kn, and its reading is one draw
+#      of a flow that never becomes steady (the baseline's own drag at 6.2 kn wanders between
+#      20.4 and 26.3 N when continued), on a mesh with 3 to 4 cells per bow-wave height. The
+#      cold-start screen compares two such runs made apart and is weaker still. The limits below (CFD_*) now only say when a finding is written.
 #      Finalist verification (rsi.finalists) changes with (a) and (b): wave-field net drag at 60
 #      and 80 stations, bar applied in the running pose to the value plus its error.
 GATES_VERSION = "17"

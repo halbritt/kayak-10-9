@@ -38,8 +38,10 @@ FAIRNESS_ENTRY_ZONE_TURN_MAX_DEG = 0.03
 #       v0.2.4                                 0.15 mm                0.41 mm at 54 mm
 #       v0.2.5                                 0.13 mm                0.35 mm at 55 mm
 #       0.20 mm control of k109_rsi_v14_cloud  0.20 mm                0.54 mm at 55 mm
-#       winner of k109_rsi_v16_deep            0.74 mm                1.11 mm at 56 mm
+#       winner of k109_rsi_v16_deep            0.74 mm                1.11 mm at 56 mm (fails)
 #       (r0_s5_iter007_cand015)
+#       second finalist of k109_rsi_v16_deep   0.74 mm                1.10 mm at 56 mm (fails)
+#       (r2_r2_s4_iter032_cand015)
 #     (cad/inspect_entry.py, columns "depth_mm" and "deepest", 2026-11-30.)
 #
 # Pinch, measured with cad/inspect_entry.py on the release outer shells (sha256 in

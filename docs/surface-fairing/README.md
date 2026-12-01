@@ -22,6 +22,7 @@ Gates version 16 read the hollow on the six waterlines of the pinch. That missed
 | `v0.2.5` | `0.15°` | `0.13 mm` | `0.35 mm` at `55 mm`, `0.34 m` aft | `+0.029°` |
 | `0.20 mm` control of `k109_rsi_v14_cloud` | `0.14°` | `0.20 mm` | `0.54 mm` at `55 mm`, `0.35 m` aft | `+0.031°` |
 | Winner of `k109_rsi_v16_deep` | `0.16°` | `0.74 mm` | `1.11 mm` at `56 mm`, `0.36 m` aft | `+0.125°` |
+| Second finalist of `k109_rsi_v16_deep` | `0.17°` | `0.74 mm` | `1.10 mm` at `56 mm`, `0.36 m` aft | `+0.129°` |
 
 Hollow depth does not tell a knuckle from a smooth hollow: `v0.2.1` is shallower on the six waterlines than hulls the search found with relaxed turn limits. The pinch reading does. On the faired hulls most of it is the mesh: `0.11–0.14°` on the nearly straight waterlines aft of `1.2 m`. A knuckle below the limit is not seen. The deepest hollow of `v0.2.3`–`v0.2.5` is behind the forefoot, `0.33–0.34 m` aft of the bow. The two turn readings of the former gates are still reported for every hull. Limits and their margins: `rsi/baseline.py` (`FAIRNESS_ENTRY_*`); readings: `python3 cad/inspect_entry.py v0.2.5=hull/kayak-10-9.hull.json --per-line` (column `deepest` is the gate's reading, `depth_mm` the six-waterline reading).
 
@@ -43,14 +44,14 @@ Hollow depth does not tell a knuckle from a smooth hollow: `v0.2.1` is shallower
 and concluded that `0.75 mm` "is where more hollow stops buying speed". The table is a correct record of what the search model returned. The conclusion was wrong in its framing:
 
 - **The gain did not come from the hollow.** It was wetted area. The winner of `k109_rsi_v16_deep` has `115 cm²` less wetted surface than `v0.2.5`; the friction formula credited that, and the credit outweighed a wave penalty. Hollow depth rose with the gain because the shape changes that removed area also hollowed the entry.
-- **The friction formula's credit is not confirmed.** Converged double-body RANS confirms `16` to `95 %` of it depending on where skin is removed, changes sign with grid density for one hull, and differs by a factor of two between turbulence models. Since gates version 17 a decrease of formula friction earns nothing (`rsi/evaluator.py`, `charged_friction`), and under that rule these hulls are slower than `v0.2.5`, not faster.
+- **The friction formula's credit is not confirmed.** Converged double-body RANS confirms the formula for shape changes spread along the body (`v0.2.4` to `v0.2.5`: `94` to `117 %` of its `-0.071 N` at `5.5 kn`), but not for area removed at the forward waterline: for the `k109_rsi_v16_deep` winner it gives `+0.011` to `-0.102 N` against the formula's `-0.172 N`, and the method's uncertainty there is the size of the answer. Since gates version 17 a decrease of formula friction earns nothing (`rsi/evaluator.py`, `charged_friction`), and under that rule these hulls are slower than `v0.2.5`, not faster.
 - **The depths in the table are six-waterline readings**, `0.2` to `0.4 mm` below the deepest hollow of the same hulls.
 
 The version-16 text also cited three checks of two hulls near the limit (`0.70` and `0.76 mm` on the six waterlines) as moving against a deeper hollow. What stands of them:
 
 - Bow dips did rise `13–14 %` against `v0.2.5` (`6 %` at `0.32 mm`); seat acceleration `+3` to `+5 %`; roll fell `4–5 %`. The seakeeping gates against the Epic 18X still passed, one of 49 with no margin left. This is a measurement of those two hulls in waves, and it stands.
 - "Both clear the drag bar (`0.05 N` at `5.5 kn`, level and running pose), by `0.004 N`." That bar read the hull pressure integral, which is not grid-converged on this hull and reads `0.05` to `0.16 N` low on such differences. It does not support a statement about the hollow.
-- "The CFD screen of the `0.76 mm` hull reads `+0.21 N` at `5.5 kn` against its `+0.25 N` limit." The paired screen cannot measure a difference of this size: its checks trip on pairs with zero difference in about half of the later averaging windows. It does not support a statement about the hollow either.
+- "The CFD screen of the `0.76 mm` hull reads `+0.21 N` at `5.5 kn` against its `+0.25 N` limit." The paired screen cannot measure a difference of this size: a pair with zero difference trips its checks in `4` of `8` later averaging windows at `5.5 kn` and `7` of `15` at `6.2 kn`. It does not support a statement about the hollow either.
 
 Kayak-gen's own waterline-hollow rule (`0.02°` from `0.49 m` aft of the bow) is unchanged: two search arms with it freed reached the same computed gain without using it.
 

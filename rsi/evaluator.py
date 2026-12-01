@@ -351,14 +351,15 @@ def charged_friction(formula_N: np.ndarray, baseline_N: np.ndarray) -> np.ndarra
     hull's increase over it where the formula says friction rose. Where the formula says friction
     fell the hull is charged the baseline's friction: a decrease earns nothing.
 
-    Why. The formula overstates what removing wetted area gains. Converged double-body RANS of
-    the hulls of campaign k109_rsi_v16_deep (2026-11-30,
-    ~/.cache/kayak-10-9/campaigns/k109_rsi_v16_deep/double_body/) confirms 16 to 95 % of the
-    formula's friction gain, depending on where on the hull the skin was removed; for one hull
-    the sign of the RANS difference changes with the grid density; and two turbulence models
-    differ by a factor of two on the same pair. A gain that the check confirms between a sixth
-    and nearly all of, and whose sign it cannot fix, cannot be credited. It had been paying for
-    wave penalties: the winner of that campaign was scored faster for 115 cm2 less wetted
+    Why. Converged double-body RANS (2026-11-30, report
+    ~/.cache/kayak-10-9/reports/double-body-rans-friction-2026-11-30.md; three meshes, two
+    turbulence models) confirms the formula for shape changes spread along the body: v0.2.4 to
+    v0.2.5 gains -0.067 to -0.083 N at 5.5 kn against the formula's -0.071 N (94 to 117 %). It
+    does not confirm it for area removed at the forward waterline, which is where the searches
+    removed it: for the winner of campaign k109_rsi_v16_deep RANS gives +0.011 to -0.102 N at
+    5.5 kn, depending on mesh and model, against the formula's -0.172 N. There the method's
+    uncertainty (about 0.05 N) is the size of the answer, so the gain cannot be credited. It
+    had been paying for wave penalties: that winner was scored faster for 115 cm2 less wetted
     surface while its wave drag rose. An increase is still charged in full, so that a search
     cannot add skin for free; that side errs against the candidate.
     """
