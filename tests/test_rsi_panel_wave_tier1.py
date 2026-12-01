@@ -1,4 +1,8 @@
-"""Unit and integration tests for direct 3-grid panel-solver Tier-1 wave drag."""
+"""Unit and integration tests for the panel-solver Tier-1 wave term.
+
+Gates version 17: wave drag read from the wave field of one 60-station solve, hull at its own
+running pose at each speed. A test that evaluates a hull on that grid needs a GPU (wave_gpu).
+"""
 
 from __future__ import annotations
 
@@ -21,9 +25,35 @@ from rsi.gates import GATES_VERSION, evaluate_gates
 from rsi.loop import CampaignConfig, ResumeStateError, run_campaign, write_json_atomic
 from rsi.panel_hull import hull_mesh
 from rsi.panel_solver import KN
+from wave_gpu import require_wave_gpu
+
+
+def test_panel_wave_reference_settings() -> None:
+    """The stored reference carries the wave term of gates version 17, and every speed measured."""
+    ref = load_baseline_reference()
+    pw = ref.panel_wave
+    assert pw is not None
+    assert pw.grid_family == PANEL_WAVE_GRID_FAMILY == ((60, 36, 8),) and pw.grid_name == "wf60"
+    assert (pw.precision, pw.linearisation, pw.lowpass) == ("single", "dawson", 25.0)
+    assert (pw.reading, pw.pose, pw.quadrature) == ("wave_field", "running", None)
+    stored = json.loads((DEFAULT_REPO_ROOT / "rsi" / PANEL_WAVE_REFERENCE_FILE).read_text())
+    assert stored["version"] == 2 and stored["design_hash"] == ref.design_hash
+    assert stored["speeds_kn"] == [float(v) for v in RESISTANCE_SPEEDS_KN]
+    assert sorted(pw.baseline_readings) == [225, 230, 265]
+    # The baseline's own need is recorded, so that a rebuild that moves towards the cap shows.
+    assert pw.pose_max_iterations == 30 and pw.baseline_pose_iterations_max == {225: 12, 230: 13, 265: 14}
+    assert stored["baseline_pose_iterations_max"] == {"225": 12, "230": 13, "265": 14}
+    for lb, rec in pw.baseline_readings.items():
+        run = rec["running"]
+        assert all(run["pose_converged"]) and max(run["pose_iterations"]) <= pw.pose_max_iterations
+        # What the objective uses is the running-pose wave-field value of the record.
+        assert list(pw.baseline_panel_rw_N[lb]) == run["value_N"]
+        assert list(pw.baseline_level_rw_N[lb]) == rec["level"]["value_N"]
+        assert run["value_N"] != rec["level"]["value_N"] and run["value_N"] != run["pressure_N"]
 
 
 def test_panel_wave_reference_and_baseline_self_consistency(tmp_path: Path) -> None:
+    require_wave_gpu()
     ref = load_baseline_reference()
     assert ref.panel_wave is not None
     assert ref.panel_wave.grid_family == PANEL_WAVE_GRID_FAMILY
@@ -33,7 +63,7 @@ def test_panel_wave_reference_and_baseline_self_consistency(tmp_path: Path) -> N
 
     base = evaluate_tier0_tier1(ref.hull, tmp_path / "base_pw", ref)
     assert base.valid, base.error
-    assert base.wave_model == "panel_dawson_3grid"
+    assert base.wave_model == "panel_dawson_wave_field_running_wf60"
     assert base.wave_backend in ("cupy", "numpy")
     assert base.kn_225 == ref.kn_225
     # Michell stays as published in data/kayak-10-9-specs.json (the table pinned in
@@ -46,16 +76,30 @@ def test_panel_wave_reference_and_baseline_self_consistency(tmp_path: Path) -> N
     report = evaluate_gates(base, ref)
     assert report.passed is True, report.violations
     assert abs(report.objectives["speed_gain_kn"]) < 5e-5
+    # Against itself the baseline has no wave difference, no friction change and no debit.
+    for name, val in report.reported.items():
+        if name.startswith(("wave_running_delta", "wave_level_delta", "friction_change", "friction_debit", "net_drag")):
+            assert val is not None and abs(val) < 1e-3, (name, val)
+    assert base.friction_debit_N is not None and max(base.friction_debit_N[225]) < 1e-9
+    assert base.panel_wave_readings is not None and sorted(base.panel_wave_readings) == [225, 230, 265]
 
 
 def test_cpu_numpy_panel_wave_matches_reference(tmp_path: Path) -> None:
+    """The host backend reproduces the stored GPU reference, at the two speeds of the finalist bar.
+
+    Up to gates version 16 this compared all 18 speeds, which shared three assemblies. Each speed
+    now has its own pose iteration on the 60-station grid, about 70 s a flow solve with its
+    readings on numpy, so all 18 would take hours; two speeds keep the comparison of the two
+    backends. It still takes about a quarter of an hour.
+    """
     del tmp_path
     ref = load_baseline_reference()
     assert ref.panel_wave is not None
     V, F = hull_mesh(DEFAULT_REPO_ROOT / "hull" / "kayak-10-9.hull.json")
-    rw_cpu, bk = solve_panel_wave_curve(V, F, 225.0, RESISTANCE_SPEEDS_KN * KN, backend="numpy")
+    idx = [int(np.flatnonzero(np.isclose(RESISTANCE_SPEEDS_KN, kn))[0]) for kn in (5.0, 5.5)]
+    rw_cpu, bk = solve_panel_wave_curve(V, F, 225.0, RESISTANCE_SPEEDS_KN[idx] * KN, backend="numpy")
     assert bk == {"numpy"}
-    assert rw_cpu == pytest.approx(np.asarray(ref.panel_wave.baseline_panel_rw_N[225]), abs=5e-4)
+    assert rw_cpu == pytest.approx(np.asarray(ref.panel_wave.baseline_panel_rw_N[225])[idx], abs=5e-4)
 
 
 def test_refused_geometry_raises_panel_wave_refused(tmp_path: Path) -> None:
@@ -82,7 +126,8 @@ def test_refused_geometry_raises_panel_wave_refused(tmp_path: Path) -> None:
 
 
 def test_gates_v10_provenance_and_multiworker_panel_campaign(tmp_path: Path) -> None:
-    assert GATES_VERSION == "16"
+    assert GATES_VERSION == "17"
+    require_wave_gpu()
     w2 = tmp_path / "w2"
     res = run_campaign(CampaignConfig(iterations=1, population=2, workers=2, seed=17, work_dir=w2, pre_screen=False))
     assert res.status == "completed"
@@ -92,6 +137,8 @@ def test_gates_v10_provenance_and_multiworker_panel_campaign(tmp_path: Path) -> 
     assert prov["panel_grid_family"] == [list(g) for g in PANEL_WAVE_GRID_FAMILY]
     assert prov["panel_precision"] == "single"
     assert prov["panel_linearisation"] == "dawson"
+    assert (prov["panel_grid_name"], prov["panel_lowpass"]) == ("wf60", 25.0)
+    assert (prov["panel_wave_reading"], prov["panel_wave_pose"]) == ("wave_field", "running")
     assert "cupy_version" in prov and "cuda_runtime_version" in prov
 
     w_stale = tmp_path / "stale_v9"
@@ -133,24 +180,34 @@ def test_panel_wave_guards_stale_ref_drift_resume_and_sanity(
     with pytest.raises(ValueError, match="panel_solver_sha256"):
         load_baseline_reference(mock_repo)
 
-    # 2. Sanity checks reject non-positive rw_N and excessive 3-grid spread.
-    monkeypatch.setattr(ps_mod, "static_pose", lambda V, F, vol, trim=0.0: 0.05)
-    monkeypatch.setattr(ps_mod, "pose_triangles", lambda V, F, h, trim=0.0: np.zeros((1, 3, 3)))
+    # 2. Sanity checks reject a non-positive wave drag and wave-field readings that disagree
+    #    (up to gates version 16: three grids that disagree).
+    def fake_wave_term(readings_at):
+        """Stand in for the solver: ``readings_at(speed index)`` gives (wide box, close box, wave cuts)."""
+        def running(vertices, faces, speeds_mps, cfg, **kw):
+            return [
+                ev_mod.RunningWave(
+                    speed_mps=u, pose_converged=True, pose_iterations=5, h_m=0.05, trim_rad=0.0, sinkage_m=0.004,
+                    drag=ps_mod.WaveDrag.from_readings(u, 1.0, *readings_at(i)),
+                )
+                for i, u in enumerate(speeds_mps)
+            ]
+
+        monkeypatch.setattr(ps_mod, "static_pose", lambda V, F, vol, trim=0.0: 0.05)
+        monkeypatch.setattr(ps_mod, "pose_triangles", lambda V, F, h, trim=0.0: np.zeros((1, 3, 3)))
+        monkeypatch.setattr(ps_mod, "solve_wave_field", lambda tris, u, cfg, **kw: SimpleNamespace(speeds=u))
+        monkeypatch.setattr(
+            ps_mod, "wave_drag", lambda case, **kw: [ps_mod.WaveDrag.from_readings(u, 1.0, 1.0, 1.0, 1.0) for u in case.speeds]
+        )
+        monkeypatch.setattr(ev_mod, "running_wave_drag", running)
+
     V0, F0 = np.zeros((3, 3)), np.zeros((1, 3), dtype=int)
-    monkeypatch.setattr(
-        ps_mod,
-        "solve_fixed",
-        lambda tris, u, cfg, **kw: [SimpleNamespace(rw_N=-0.1) for _ in u],
-    )
+    fake_wave_term(lambda i: (-0.1, -0.1, -0.1))
     with pytest.raises(ValueError, match="non-positive rw_N"):
         solve_panel_wave_curve(V0, F0, 225.0, np.array([2.5, 3.0]), backend="numpy")
 
-    monkeypatch.setattr(
-        ps_mod,
-        "solve_fixed",
-        lambda tris, u, cfg, **kw: [SimpleNamespace(rw_N=1.0 if cfg.nx_hull == 45 else 2.2) for _ in u],
-    )
-    with pytest.raises(ValueError, match="grid family disagreement"):
+    fake_wave_term(lambda i: (1.0, 2.2, 1.0))
+    with pytest.raises(ValueError, match="wave-field readings disagree"):
         solve_panel_wave_curve(V0, F0, 225.0, np.array([2.5, 3.0]), backend="numpy")
     monkeypatch.undo()
 
@@ -171,9 +228,12 @@ def test_panel_wave_guards_stale_ref_drift_resume_and_sanity(
     monkeypatch.setattr(ev_mod, "_cupy_usable", lambda _gpu_device=0: False)
     with pytest.raises(RuntimeError, match="drifted"):
         with monkeypatch.context() as mp:
-            mp.setattr(ps_mod, "static_pose", lambda V, F, vol, trim=0.0: 0.05)
-            mp.setattr(ps_mod, "pose_triangles", lambda V, F, h, trim=0.0: np.zeros((1, 3, 3)))
-            mp.setattr(ps_mod, "solve_fixed", lambda tris, u, cfg, **kw: [SimpleNamespace(rw_N=1.0 + 0.3 * i) for i, _ in enumerate(u)])
+            # A solver that returns another wave curve than the stored baseline's.
+            mp.setattr(
+                ev_mod,
+                "solve_panel_wave_curve",
+                lambda V, F, lb, u, **kw: (np.array([1.0 + 0.3 * i for i in range(len(u))]), {"numpy"}),
+            )
             run_campaign(CampaignConfig(iterations=1, population=1, workers=1, work_dir=bad_dir, pre_screen=False))
 
     # Synthetic checkpoint verifying resume solver/grid/precision refusal.
@@ -184,7 +244,7 @@ def test_panel_wave_guards_stale_ref_drift_resume_and_sanity(
     assert base_res.wave_summary["gpu_fallback_count"] == 0
     assert load_campaign_status(res_dir)["wave_summary"]["gpu_fallback_count"] == 0
     st = json.loads((res_dir / "state.json").read_text())
-    st["provenance"]["panel_grid_family"] = [[60, 36, 8]]
+    st["provenance"]["panel_grid_family"] = [[45, 27, 8], [50, 30, 8], [55, 33, 8]]  # gates versions 10 to 16
     write_json_atomic(res_dir / "state.json", st)
     with pytest.raises(ResumeStateError, match="panel_grid_family"):
         run_campaign(CampaignConfig(iterations=2, population=1, seed=9, work_dir=res_dir, resume=True))

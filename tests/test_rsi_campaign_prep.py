@@ -78,6 +78,7 @@ def test_gpu_device_propagates_through_complete_deferred(monkeypatch: pytest.Mon
         linearisation: str = "dawson",
         backend: str = "auto",
         gpu_device: int | None = None,
+        **_wave_term_settings: object,  # gates version 17: low-pass, pose iterations, quadrature, detail
     ) -> tuple[np.ndarray, set[str]]:
         seen_devices.append(gpu_device)
         return np.linspace(1.0, 20.0, len(u_arr)), {"cupy"}
@@ -170,7 +171,7 @@ def _make_dummy_passing_metrics(
         kn_265_exact=dict(ref.kn_265_exact or ref.kn_265),
         kn_230=dict(ref.kn_265),
         kn_230_exact=dict(ref.kn_265_exact or ref.kn_265),
-        wave_model="panel_dawson_3grid",
+        wave_model="panel_dawson_wave_field_running_wf60",
         wave_backend="cupy",
     )
 

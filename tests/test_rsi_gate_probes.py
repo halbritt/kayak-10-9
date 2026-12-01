@@ -93,13 +93,13 @@ def _passing_metrics(ref, hull, *, gain_kn: float = 0.002) -> CandidateMetrics:
         kn_265_exact=dict(ref.kn_265_exact or ref.kn_265),
         kn_230=dict(ref.kn_265),
         kn_230_exact=dict(ref.kn_265_exact or ref.kn_265),
-        wave_model="panel_dawson_3grid",
+        wave_model="panel_dawson_wave_field_running_wf60",
         wave_backend="cupy",
     )
 
 
 def test_gate_relaxation_validation_and_gates_version_unchanged() -> None:
-    assert GATES_VERSION == "16"
+    assert GATES_VERSION == "17"
     r = GateRelaxation(gate="entry_pinch_deg", delta=0.03)
     assert r.to_dict() == {
         "gates": [{"gate": "entry_pinch_deg", "delta": 0.03, "direction": "upper", "unit": "deg"}]

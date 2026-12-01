@@ -391,7 +391,11 @@ def baseline_and_metrics(tmp_path_factory: pytest.TempPathFactory) -> tuple:
 
 
 def _cfd_gates(report) -> dict[str, float]:
-    return {g: m for g, m in report.margins.items() if g.startswith("cfd_")}
+    """Margins of the CFD checks. Since gates version 17 they are reported (cfd_margins), not
+    gate margins: no CFD check fails a hull."""
+    assert not [g for g in report.margins if g.startswith("cfd_")]
+    assert not list(report.cfd_findings)
+    return dict(report.cfd_margins)
 
 
 def test_paired_result_is_judged_on_its_difference_not_on_absolute_drag(baseline_and_metrics: tuple) -> None:
@@ -412,18 +416,18 @@ def test_paired_result_is_judged_on_its_difference_not_on_absolute_drag(baseline
     }
     assert gates["cfd_drag_delta_5.5kn"] == pytest.approx(CFD_PAIRED_DRAG_TOL_N + 0.10)
     assert gates["cfd_drag_delta_6.2kn"] == pytest.approx(CFD_PAIRED_DRAG_TOL_N - 0.02)
-    assert not [v for v in report.violations if v.gate.startswith("cfd_")]
+    assert not list(report.cfd_findings)
 
     worse = evaluate_gates(metrics, ref, cfd=_paired_metrics(-0.10, CFD_PAIRED_DRAG_TOL_N + 0.01))
-    assert [v.gate for v in worse.violations if v.gate.startswith("cfd_")] == ["cfd_drag_delta_6.2kn"]
+    assert [v.gate for v in worse.cfd_findings] == ["cfd_drag_delta_6.2kn"]
 
 
-def test_paired_result_that_has_not_settled_cannot_pass(baseline_and_metrics: tuple) -> None:
+def test_paired_result_that_has_not_settled_is_reported_as_still_moving(baseline_and_metrics: tuple) -> None:
     ref, metrics = baseline_and_metrics
     moving = _paired_metrics(-0.30, -0.30, drift_55=-(CFD_PAIRED_DRIFT_TOL_N + 0.01))
     report = evaluate_gates(metrics, ref, cfd=moving)
-    assert [v.gate for v in report.violations if v.gate.startswith("cfd_")] == ["cfd_settled_5.5kn"]
-    assert "still moving" in next(v.message for v in report.violations if v.gate == "cfd_settled_5.5kn")
+    assert [v.gate for v in report.cfd_findings] == ["cfd_settled_5.5kn"]
+    assert "still moving" in next(v.message for v in report.cfd_findings if v.gate == "cfd_settled_5.5kn")
 
 
 def test_baseline_drift_is_reported_and_does_not_fail_the_result(baseline_and_metrics: tuple) -> None:
@@ -439,7 +443,7 @@ def test_baseline_drift_is_reported_and_does_not_fail_the_result(baseline_and_me
         },
     )
     report = evaluate_gates(metrics, ref, cfd=cfd)
-    assert not [v for v in report.violations if v.gate.startswith("cfd_")]
+    assert not list(report.cfd_findings)
     assert not [g for g in report.margins if g.startswith("cfd_baseline_")]
     assert report.reported == {
         "cfd_baseline_drift_5.5kn_N": CFD_PAIRED_DRIFT_TOL_N,
@@ -452,7 +456,7 @@ def test_baseline_drift_is_reported_and_does_not_fail_the_result(baseline_and_me
     assert not [i for i in diagnosis.items if i.code == "cfd_baseline_drift"]
     # The candidate's own settling is still gated.
     moving = replace(cfd, speeds=_paired_metrics(-0.30, -0.30, drift_62=CFD_PAIRED_DRIFT_TOL_N + 0.01).speeds)
-    assert [v.gate for v in evaluate_gates(metrics, ref, cfd=moving).violations if v.gate.startswith("cfd_")] == [
+    assert [v.gate for v in evaluate_gates(metrics, ref, cfd=moving).cfd_findings] == [
         "cfd_settled_6.2kn"
     ]
 
@@ -466,7 +470,7 @@ def test_paired_result_without_finite_reference_drift_reports_it_as_unmeasured(b
     info = None if info is None else {**info, "solver_identity": dict(_SAME_SOLVER)}
     report = evaluate_gates(metrics, ref, cfd=replace(_paired_metrics(0.0, 0.0), mesh_info=info))
     # Without mesh_info the solver identity is gone too: that is the unknown identity (version 15).
-    assert [v.gate for v in report.violations if v.gate.startswith("cfd_")] == (
+    assert [v.gate for v in report.cfd_findings] == (
         ["cfd_reference_solver"] if info is None else []
     )
     solver = (
@@ -479,15 +483,15 @@ def test_paired_result_without_finite_reference_drift_reports_it_as_unmeasured(b
     assert report.to_dict()["reported"] == expected
 
 
-def test_paired_result_with_a_missing_difference_fails_that_speed(baseline_and_metrics: tuple) -> None:
+def test_paired_result_with_a_missing_difference_names_that_speed(baseline_and_metrics: tuple) -> None:
     ref, metrics = baseline_and_metrics
     cfd = _paired_metrics(-0.1, -0.1)
     speeds = {"5.5kn": cfd.speeds["5.5kn"], "6.2kn": {"drag_total_N": 17.9}}
     report = evaluate_gates(metrics, ref, cfd=replace(cfd, speeds=speeds))
-    assert [v.gate for v in report.violations if v.gate.startswith("cfd_")] == ["cfd_missing_6.2kn"]
+    assert [v.gate for v in report.cfd_findings] == ["cfd_missing_6.2kn"]
     nan = replace(cfd, speeds={**cfd.speeds, "5.5kn": {**cfd.speeds["5.5kn"], "drag_delta_N": float("nan")}})
     report = evaluate_gates(metrics, ref, cfd=nan)
-    assert [v.gate for v in report.violations if v.gate.startswith("cfd_")] == ["cfd_missing_5.5kn"]
+    assert [v.gate for v in report.cfd_findings] == ["cfd_missing_5.5kn"]
 
 
 def test_cold_start_results_keep_the_absolute_screen(baseline_and_metrics: tuple) -> None:
@@ -634,7 +638,7 @@ def test_candidate_is_compared_with_the_baseline_on_the_baselines_own_mesh(
     assert same.speeds["5.5kn"]["drag_delta_N"] == pytest.approx(0.0, abs=1e-7), "the baseline against itself is zero"
 
     report = evaluate_gates(evaluate_tier0_tier1(ref.hull, tmp_path / "t1", ref, skip_resistance=True), ref, cfd=same)
-    assert not [v for v in report.violations if v.gate.startswith("cfd_")]
+    assert not list(report.cfd_findings)
 
 
 def test_a_hull_of_another_topology_is_reported_as_invalid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -814,7 +818,7 @@ def _with_branch(cfd: CfdMetrics, key: str, flagged: bool, attempts: int = 1) ->
     return replace(cfd, speeds={**cfd.speeds, key: {**cfd.speeds[key], **extra}})
 
 
-def test_a_run_that_left_the_baselines_flow_state_is_no_measurement_and_never_passes(baseline_and_metrics: tuple) -> None:
+def test_a_run_that_left_the_baselines_flow_state_is_no_measurement(baseline_and_metrics: tuple) -> None:
     from rsi.diagnose import diagnose_candidate
     from rsi.gates import GATES_VERSION
 
@@ -823,8 +827,10 @@ def test_a_run_that_left_the_baselines_flow_state_is_no_measurement_and_never_pa
     # drag "better" by 0.59 N and, as it happens, settled: both would pass as a measurement
     cfd = _with_branch(_with_branch(_paired_metrics(-0.59, -0.01, drift_55=-0.10), "5.5kn", True, 2), "6.2kn", False)
     report = evaluate_gates(metrics, ref, cfd=cfd)
-    assert not report.passed
-    cfd_violations = [v for v in report.violations if v.gate.startswith("cfd_")]
+    # Gates version 17: the run is still named "no measurement", as a finding. It no longer
+    # fails the hull: no free-surface CFD result does.
+    assert report.passed == evaluate_gates(metrics, ref).passed
+    cfd_violations = list(report.cfd_findings)
     assert [v.gate for v in cfd_violations] == ["cfd_no_measurement_5.5kn"]
     message = cfd_violations[0].message
     assert "left the baseline's flow state" in message and "not a measurement" in message
@@ -851,15 +857,15 @@ def test_a_run_that_left_the_baselines_flow_state_is_no_measurement_and_never_pa
     json.dumps(report.to_dict(), allow_nan=False)
     # a flagged run that is also "still moving" is named once, as what it is
     moving = _with_branch(_paired_metrics(-0.59, -0.01, drift_55=-0.184), "5.5kn", True)
-    assert [v.gate for v in evaluate_gates(metrics, ref, cfd=moving).violations if v.gate.startswith("cfd_")] == [
+    assert [v.gate for v in evaluate_gates(metrics, ref, cfd=moving).cfd_findings] == [
         "cfd_no_measurement_5.5kn"
     ]
     # anything but an explicit false in a result that carries the verdict fails
     odd = replace(cfd, speeds={**cfd.speeds, "5.5kn": {**cfd.speeds["5.5kn"], "branch_change": None}})
-    assert "cfd_no_measurement_5.5kn" in [v.gate for v in evaluate_gates(metrics, ref, cfd=odd).violations]
-    # the optimiser is told nothing about the hull
-    items = [i for i in diagnose_candidate(metrics, report, cfd=cfd).items if i.gate == "cfd_no_measurement_5.5kn"]
-    assert [(i.code, i.groups, i.parameters) for i in items] == [("cfd_no_measurement", (), ())]
+    assert "cfd_no_measurement_5.5kn" in [v.gate for v in evaluate_gates(metrics, ref, cfd=odd).cfd_findings]
+    # the optimiser is told nothing about the hull: a CFD finding is not a violation, and the
+    # diagnosis, which steers the search, has no item for it (gates version 17)
+    assert not [i for i in diagnose_candidate(metrics, report, cfd=cfd).items if (i.gate or "").startswith("cfd_")]
 
 
 def test_an_unflagged_speed_is_judged_exactly_as_before(baseline_and_metrics: tuple) -> None:
@@ -936,7 +942,7 @@ def test_a_flagged_speed_is_run_again_and_accepted_only_if_a_repeat_stays_and_se
         return out, [Path(c).name for c in calls["pair"][before:] if Path(c).parent.name == name]
 
     def cfd_violations(out: CfdMetrics) -> list[str]:
-        return [v.gate for v in evaluate_gates(metrics, ref, cfd=out).violations if v.gate.startswith("cfd_")]
+        return [v.gate for v in evaluate_gates(metrics, ref, cfd=out).cfd_findings]
 
     # 1. nothing flagged: one run per speed, the verdict and the indicators are in the result
     out, ran = run("clean", 1)
@@ -994,7 +1000,7 @@ def test_a_flagged_speed_is_run_again_and_accepted_only_if_a_repeat_stays_and_se
     sp = out.speeds["5.5kn"]
     assert sp["branch_change"] is True and [a["skin_shift_x_m"] for a in sp["attempts"]] == [0.0, *RERUN_SHIFTS_X_M[:2]]
     assert cfd_violations(out) == ["cfd_no_measurement_5.5kn"]
-    assert "3 runs" in next(v.message for v in evaluate_gates(metrics, ref, cfd=out).violations if v.gate.startswith("cfd_no_"))
+    assert "3 runs" in next(v.message for v in evaluate_gates(metrics, ref, cfd=out).cfd_findings if v.gate.startswith("cfd_no_"))
 
     # 6. with the result cache: a stored flagged result is not final while repeats are left; only
     #    the missing repeat is run, and a finished result is then served as it is
@@ -1056,7 +1062,7 @@ def _forget_identity(ref_root: Path) -> None:
 
 
 def _cfd_violations(ref, metrics, cfd) -> list[str]:
-    return [v.gate for v in evaluate_gates(metrics, ref, cfd=cfd).violations if v.gate.startswith("cfd_")]
+    return [v.gate for v in evaluate_gates(metrics, ref, cfd=cfd).cfd_findings]
 
 
 def test_solver_identity_is_the_digest_of_the_binary_the_environment_resolves(tmp_path: Path) -> None:
@@ -1113,7 +1119,7 @@ def test_a_reference_records_the_solver_that_built_it_and_the_same_binary_is_acc
     assert json.loads(Path(out.output_json_path).read_text())["mesh_info"]["solver_identity"]["status"] == "match"
     metrics = evaluate_tier0_tier1(ref.hull, tmp_path / "t1", ref, skip_resistance=True)
     report = evaluate_gates(metrics, ref, cfd=out)
-    assert "cfd_reference_solver" not in [v.gate for v in report.violations]
+    assert "cfd_reference_solver" not in [v.gate for v in report.cfd_findings]
     assert report.reported["cfd_reference_interfoam_sha256"] == _SHA_A
     assert report.reported["cfd_candidate_interfoam_sha256"] == _SHA_A
     assert report.to_dict()["reported"]["cfd_reference_interfoam_sha256"] == _SHA_A, "digests are text, kept as text"
@@ -1151,8 +1157,8 @@ def test_a_reference_built_by_another_solver_binary_is_refused_unless_explicitly
         "mismatch", _SHA_A, _SHA_B,
     )
     report = evaluate_gates(metrics, ref, cfd=refused)
-    assert [v.gate for v in report.violations if v.gate.startswith("cfd_")] == ["cfd_valid"]
-    assert _SHA_A in report.violations[-1].message and _SHA_B in report.violations[-1].message
+    assert [v.gate for v in report.cfd_findings] == ["cfd_valid"]
+    assert _SHA_A in report.cfd_findings[-1].message and _SHA_B in report.cfd_findings[-1].message
     assert report.reported["cfd_reference_interfoam_sha256"] == _SHA_A
     assert report.reported["cfd_candidate_interfoam_sha256"] == _SHA_B
     assert json.loads((ref_root / "meta.json").read_text())["solver_identity"]["interfoam_sha256"] == _SHA_A
@@ -1169,7 +1175,7 @@ def test_a_reference_built_by_another_solver_binary_is_refused_unless_explicitly
     assert block["status"] == "mismatch" and block["foreign_reference_allowed"] is True
     assert (block["reference_interfoam_sha256"], block["candidate_interfoam_sha256"]) == (_SHA_A, _SHA_B)
     report = evaluate_gates(metrics, ref, cfd=allowed)
-    assert "cfd_reference_solver" not in [v.gate for v in report.violations]
+    assert "cfd_reference_solver" not in [v.gate for v in report.cfd_findings]
     assert report.reported["cfd_foreign_reference_allowed"] == 1.0
     assert report.reported["cfd_candidate_interfoam_sha256"] == _SHA_B
 
@@ -1301,7 +1307,7 @@ def test_stamp_cfd_reference_command_records_this_hosts_solver(tmp_path: Path, m
     assert missing.exit_code == 1 and "not a finished paired-CFD reference" in missing.output
 
 
-def test_gates_fail_a_paired_result_whose_solver_identity_differs_or_is_unknown(baseline_and_metrics: tuple) -> None:
+def test_gates_report_a_paired_result_whose_solver_identity_differs_or_is_unknown(baseline_and_metrics: tuple) -> None:
     from rsi.gates import GATES_VERSION
     from rsi.paired_cfd import allow_foreign_reference, clear_foreign_allowance, result_identity_status
 
@@ -1316,14 +1322,17 @@ def test_gates_fail_a_paired_result_whose_solver_identity_differs_or_is_unknown(
 
     foreign = with_block({"reference_interfoam_sha256": _SHA_A, "candidate_interfoam_sha256": _SHA_B, "status": "match"})
     report = evaluate_gates(metrics, ref, cfd=foreign)
-    assert not report.passed and _cfd_violations(ref, metrics, foreign) == ["cfd_reference_solver"]
-    message = next(v.message for v in report.violations if v.gate == "cfd_reference_solver")
+    # Gates version 17: reported as a finding with both digests; it fails nothing.
+    assert report.passed == evaluate_gates(metrics, ref).passed
+    assert _cfd_violations(ref, metrics, foreign) == ["cfd_reference_solver"]
+    message = next(v.message for v in report.cfd_findings if v.gate == "cfd_reference_solver")
     assert "different solver binary" in message and _SHA_A in message and _SHA_B in message
     assert result_identity_status(foreign)["status"] == "mismatch", "the digests decide, not the stored status"
     from rsi.diagnose import diagnose_candidate
 
-    items = [i for i in diagnose_candidate(metrics, report, cfd=foreign).items if i.gate == "cfd_reference_solver"]
-    assert [(i.code, i.groups, i.parameters) for i in items] == [("cfd_reference_solver", (), ())], "not the hull's fault"
+    assert not [
+        i for i in diagnose_candidate(metrics, report, cfd=foreign).items if (i.gate or "").startswith("cfd_")
+    ], "not the hull's fault, and not a violation: the diagnosis has no item for it"
 
     for unknown in (
         with_block(None),  # stored before identities were recorded
@@ -1331,7 +1340,7 @@ def test_gates_fail_a_paired_result_whose_solver_identity_differs_or_is_unknown(
         with_block({"reference_interfoam_sha256": _SHA_A, "candidate_interfoam_sha256": ""}),
     ):
         report = evaluate_gates(metrics, ref, cfd=unknown)
-        message = next(v.message for v in report.violations if v.gate == "cfd_reference_solver")
+        message = next(v.message for v in report.cfd_findings if v.gate == "cfd_reference_solver")
         assert "unknown" in message and "not recorded" in message
         assert result_identity_status(unknown)["status"] == "unknown"
         accepted = allow_foreign_reference(unknown)

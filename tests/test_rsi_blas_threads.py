@@ -76,17 +76,32 @@ def test_the_evaluator_solves_on_the_host_inside_the_raised_count(monkeypatch, p
         monkeypatch.setenv(bt.PANEL_THREADS_ENV, value)
     seen: list[list[int]] = []
 
-    def fake_solve_fixed(_tris, u_arr, _cfg, **kwargs):
+    # The wave term of gates version 17 solves the level pose once (solve_wave_field) and the
+    # running pose through running_wave_drag; both run on the host inside the raised count.
+    def fake_solve_wave_field(_tris, speeds, _cfg, **kwargs):
         assert kwargs["backend"] == "numpy"
         seen.append(_counts())
-        return [SimpleNamespace(rw_N=1.0) for _ in u_arr]
+        return SimpleNamespace(speeds=speeds)
+
+    def fake_running_wave_drag(_v, _f, speeds, _cfg, **kwargs):
+        assert kwargs["backend"] == "numpy"
+        seen.append(_counts())
+        return [
+            ev.RunningWave(
+                speed_mps=u, pose_converged=True, pose_iterations=3, h_m=0.0, trim_rad=0.0, sinkage_m=0.0,
+                drag=ps.WaveDrag.from_readings(u, 1.0, 1.0, 1.0, 1.0),
+            )
+            for u in speeds
+        ]
 
     monkeypatch.setattr(ev.ps, "static_pose", lambda *_a, **_k: 0.0)
     monkeypatch.setattr(ev.ps, "pose_triangles", lambda *_a, **_k: np.zeros((1, 3, 3)))
-    monkeypatch.setattr(ev.ps, "solve_fixed", fake_solve_fixed)
+    monkeypatch.setattr(ev.ps, "solve_wave_field", fake_solve_wave_field)
+    monkeypatch.setattr(ev.ps, "wave_drag", lambda case, **_k: [ps.WaveDrag.from_readings(u, 2.0, 2.0, 2.0, 2.0) for u in case.speeds])
+    monkeypatch.setattr(ev, "running_wave_drag", fake_running_wave_drag)
     rw, used = ev.solve_panel_wave_curve(np.zeros((3, 3)), np.zeros((1, 3), dtype=int), 225.0, np.array([2.0, 3.0]), backend="numpy")
     assert used == {"numpy"} and rw == pytest.approx([1.0, 1.0])
-    assert seen == [[inside] * pinned] * len(ev.PANEL_WAVE_GRID_FAMILY)
+    assert seen == [[inside] * pinned] * 2
     assert _counts() == [1] * pinned
 
 

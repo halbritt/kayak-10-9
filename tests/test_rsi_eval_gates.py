@@ -21,13 +21,17 @@ from rsi.fidelity import (
     resolve_openfoam_bashrc,
 )
 from rsi.gates import evaluate_gates
+from wave_gpu import baseline_tier01_metrics
 
 
 @pytest.fixture(scope="module")
 def baseline_eval() -> tuple:
     ref = load_baseline_reference()
     work_dir = Path.home() / ".cache" / "kayak-10-9" / "test-work" / "tier01_baseline"
-    metrics = evaluate_tier0_tier1(ref.hull, work_dir, ref)
+    # Gates version 17: the real evaluation on a GPU host; without one the wave term of this
+    # same hull comes from the stored reference (wave_gpu.baseline_tier01_metrics says what
+    # that leaves unchecked), so the gate logic below still runs on a host with no GPU.
+    metrics = baseline_tier01_metrics(ref, work_dir)
     return ref, metrics
 
 
@@ -233,16 +237,19 @@ def test_openfoam_staging_dry_run_and_synthetic_parse(monkeypatch: pytest.Monkey
     assert abs(parsed["drag_viscous_N"] - 16.1) < 1e-3
     assert abs(parsed["drag_total_N"] - 20.2) < 1e-3
 
-    # Verify CFD gate rejects dry_run=True, passes on improved drag across all speeds, and fails on regressed drag
+    # Gates version 17: a CFD result is reported and fails nothing. A dry run and a drag over the
+    # screen's limit are named as findings; an improved drag at both speeds leaves none.
     metrics_dummy = evaluate_tier0_tier1(
         ref.hull,
         Path.home() / ".cache" / "kayak-10-9" / "test-work" / "tier01_for_cfd",
         ref,
         skip_resistance=True,
     )
+    no_cfd_passed = evaluate_gates(metrics_dummy, ref).passed
+    assert no_cfd_passed is True
     r_dry = evaluate_gates(metrics_dummy, ref, cfd=cfd_dry)
-    assert r_dry.passed is False
-    assert any(v.gate == "cfd_dry_run" for v in r_dry.violations)
+    assert r_dry.passed is no_cfd_passed
+    assert [v.gate for v in r_dry.cfd_findings] == ["cfd_dry_run"] and not r_dry.violations
 
     # The parsed 20.2 N above only checks the parser. For the gate, both speeds are placed 0.1 N
     # below the active baseline's published drag: 20.2 N was below v0.2.4's 20.523 N at 5.5 kn and
@@ -264,7 +271,9 @@ def test_openfoam_staging_dry_run_and_synthetic_parse(monkeypatch: pytest.Monkey
         posed=cfd_dry.posed,
         speeds={"5.5kn": parsed_55, "6.2kn": parsed_62},
     )
-    assert evaluate_gates(metrics_dummy, ref, cfd=cfd_ok).passed is True
+    r_cfd_ok = evaluate_gates(metrics_dummy, ref, cfd=cfd_ok)
+    assert r_cfd_ok.passed is True and r_cfd_ok.cfd_findings == ()
+    assert r_cfd_ok.cfd_margins["cfd_drag_5.5kn"] == pytest.approx(0.25 + 0.1)
 
     cfd_bad = replace(
         cfd_ok,
@@ -274,8 +283,9 @@ def test_openfoam_staging_dry_run_and_synthetic_parse(monkeypatch: pytest.Monkey
         },
     )
     r_cfd_bad = evaluate_gates(metrics_dummy, ref, cfd=cfd_bad)
-    assert r_cfd_bad.passed is False
-    assert any(v.gate == "cfd_drag_5.5kn" for v in r_cfd_bad.violations)
+    assert r_cfd_bad.passed is no_cfd_passed and not r_cfd_bad.violations
+    assert [v.gate for v in r_cfd_bad.cfd_findings] == ["cfd_drag_5.5kn"]
+    assert r_cfd_bad.cfd_margins["cfd_drag_5.5kn"] == pytest.approx(0.25 - 0.5)
 
 
 def test_gates_fail_closed_on_missing_or_incomplete_metrics(baseline_eval: tuple) -> None:
@@ -324,7 +334,9 @@ def test_gates_fail_closed_on_missing_or_incomplete_metrics(baseline_eval: tuple
         "seak_missing_4.5kn_head_steep",
     }
 
-    # 5. Tier 2 CFD empty speeds, invalid+dry_run, and valid+dry_run all fail
+    # 5. Tier 2 CFD with empty speeds, invalid+dry_run, and valid+dry_run: each is named as a
+    # finding and none of them fails the hull (gates version 17: CFD is reported, not gated)
+    without_cfd = evaluate_gates(metrics, ref)
     cfd_empty = CfdMetrics(
         valid=True,
         error=None,
@@ -336,8 +348,8 @@ def test_gates_fail_closed_on_missing_or_incomplete_metrics(baseline_eval: tuple
         speeds={},
     )
     r_cfd_empty = evaluate_gates(metrics, ref, cfd=cfd_empty)
-    assert r_cfd_empty.passed is False
-    assert {"cfd_missing_5.5kn", "cfd_missing_6.2kn"} <= {v.gate for v in r_cfd_empty.violations}
+    assert r_cfd_empty.passed is without_cfd.passed and r_cfd_empty.violations == without_cfd.violations
+    assert {"cfd_missing_5.5kn", "cfd_missing_6.2kn"} <= {v.gate for v in r_cfd_empty.cfd_findings}
 
     cfd_invalid_dry = CfdMetrics(
         valid=False,
@@ -349,8 +361,8 @@ def test_gates_fail_closed_on_missing_or_incomplete_metrics(baseline_eval: tuple
         staging_dir="staging",
     )
     r_cfd_inv_dry = evaluate_gates(metrics, ref, cfd=cfd_invalid_dry)
-    assert r_cfd_inv_dry.passed is False
-    assert {"cfd_valid", "cfd_dry_run"} <= {v.gate for v in r_cfd_inv_dry.violations}
+    assert r_cfd_inv_dry.passed is without_cfd.passed and r_cfd_inv_dry.violations == without_cfd.violations
+    assert {"cfd_valid", "cfd_dry_run"} <= {v.gate for v in r_cfd_inv_dry.cfd_findings}
 
     cfd_valid_dry = CfdMetrics(
         valid=True,
@@ -363,8 +375,8 @@ def test_gates_fail_closed_on_missing_or_incomplete_metrics(baseline_eval: tuple
         speeds={},
     )
     r_cfd_val_dry = evaluate_gates(metrics, ref, cfd=cfd_valid_dry)
-    assert r_cfd_val_dry.passed is False
-    assert any(v.gate == "cfd_dry_run" for v in r_cfd_val_dry.violations)
+    assert r_cfd_val_dry.passed is without_cfd.passed
+    assert any(v.gate == "cfd_dry_run" for v in r_cfd_val_dry.cfd_findings)
 
 
 def test_parse_openfoam_case_metrics_mismatched_force_and_moment_rows() -> None:
@@ -538,9 +550,10 @@ def test_gates_fail_closed_on_malformed_tier2_and_numpy_bool(baseline_eval: tupl
             speeds=bad_speeds,  # type: ignore[arg-type]
         )
         rep_cfd = evaluate_gates(metrics, ref, cfd=cfd_bad)
-        assert rep_cfd.passed is False
-        assert any(v.gate.startswith("cfd_missing_") for v in rep_cfd.violations)
-        assert json.loads(json.dumps(rep_cfd.to_dict(), allow_nan=False))["passed"] is False
+        # Malformed CFD speeds are named as findings; they fail nothing (gates version 17).
+        assert rep_cfd.passed is evaluate_gates(metrics, ref).passed
+        assert any(v.gate.startswith("cfd_missing_") for v in rep_cfd.cfd_findings)
+        assert json.loads(json.dumps(rep_cfd.to_dict(), allow_nan=False))["cfd_findings"]
 
     # 3. np.bool_(True) rejected in Tier 1 and Tier 2 numeric metric fields
     nb = np.bool_(True)
@@ -607,8 +620,8 @@ def test_gates_fail_closed_on_malformed_tier2_and_numpy_bool(baseline_eval: tupl
         speeds={"5.5kn": {"drag_total_N": nb}, "6.2kn": {"drag_total_N": 25.0}},
     )
     rep_cfd_nb = evaluate_gates(metrics, ref, cfd=cfd_nb)
-    assert rep_cfd_nb.passed is False
-    assert any(v.gate == "cfd_drag_5.5kn" for v in rep_cfd_nb.violations)
+    assert rep_cfd_nb.passed is evaluate_gates(metrics, ref).passed
+    assert any(v.gate == "cfd_drag_5.5kn" for v in rep_cfd_nb.cfd_findings)
     json.dumps(rep_cfd_nb.to_dict(), allow_nan=False)
 
 

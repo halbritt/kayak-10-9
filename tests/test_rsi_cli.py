@@ -443,3 +443,42 @@ def test_promote_passes_the_cfd_repeat_count_on(monkeypatch) -> None:
     for bad in ("-1", "5"):
         assert RUNNER.invoke(app, [*base, "--cfd-rerun-flagged", bad]).exit_code == 2
     assert seen == [1, 0, 3]
+
+
+def test_promote_and_compare_run_no_cfd_unless_asked(monkeypatch) -> None:
+    """Gates version 17: free-surface CFD is reported, not a gate, and is not run by default.
+
+    ``--cfd-mode paired`` and ``cold`` remain and reach promote_candidate and compare_candidate.
+    """
+    import rsi.cli as cli
+
+    seen: list[tuple[str, str | None]] = []
+
+    def fake_promote(candidate, work, **kwargs):
+        seen.append(("promote", kwargs["cfd_mode"]))
+        raise RuntimeError("stop here")
+
+    class _Stop(Exception):
+        pass
+
+    def fake_compare(hull, baseline, work, **kwargs):
+        seen.append(("compare", kwargs["cfd_mode"]))
+        raise _Stop
+
+    monkeypatch.setattr(cli, "promote_candidate", fake_promote)
+    monkeypatch.setattr(cli, "compare_candidate", fake_compare)
+    tail = ["--candidate", "hull/kayak-10-9.hull.json", "--work-dir", str(TEST_WORK_ROOT / "no_cfd")]
+    assert RUNNER.invoke(app, ["promote", *tail, "--dry-run"]).exit_code == 1
+    assert RUNNER.invoke(app, ["promote", *tail, "--dry-run", "--cfd-mode", "none"]).exit_code == 1
+    assert RUNNER.invoke(app, ["promote", *tail, "--dry-run", "--cfd-mode", "paired"]).exit_code == 1
+    assert RUNNER.invoke(app, ["promote", *tail, "--dry-run", "--cfd-mode", "cold"]).exit_code == 1
+    assert isinstance(RUNNER.invoke(app, ["compare", *tail]).exception, _Stop)
+    assert isinstance(RUNNER.invoke(app, ["compare", *tail, "--cfd-mode", "paired"]).exception, _Stop)
+    assert seen == [
+        ("promote", None), ("promote", None), ("promote", "paired"), ("promote", "cold"),
+        ("compare", None), ("compare", "paired"),
+    ]
+    for command in ("promote", "compare"):
+        bad = RUNNER.invoke(app, [command, *tail, "--cfd-mode", "warm"])
+        assert bad.exit_code == 2 and "none, paired, cold" in bad.output
+    assert len(seen) == 6

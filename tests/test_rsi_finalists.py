@@ -46,63 +46,118 @@ def test_select_finalists_takes_the_top_feasible_hulls_after_iteration_zero() ->
         fin.select_finalists(rows, 0)
 
 
-def _tables(dw_level: tuple[float, float, float], dw_running: tuple[float, float, float]) -> tuple[dict, dict]:
-    """Hull and baseline wave-drag tables with the same wave-drag difference on every grid."""
-    base = {pose: {g: [3.0, 4.0, 6.0] for g in fin.GRID_SPECS} for pose in fin.POSES}
+def _readings(wave: tuple[float, float, float], *, spread: float = 0.0, grid_change: float = 0.0) -> dict:
+    """Readings of one hull in one pose: ``{grid: {reading: [per speed]}}``.
+
+    The three wave-field readings on the value grid have the mean ``wave`` and a half range of
+    ``spread`` at 5.5 kn; the second grid reads ``grid_change`` more at 5.5 kn.
+    """
+    def one(extra: float, half: float) -> dict[str, list[float]]:
+        w = [wave[0], wave[1] + extra, wave[2]]
+        return {
+            "pressure_N": [x + 0.4 for x in w],
+            "wide_box_N": [w[0], w[1] + half, w[2]],
+            "close_box_N": list(w),
+            "wave_cut_N": [w[0], w[1] - half, w[2]],
+        }
+
+    return {fin.VALUE_GRID: one(0.0, spread), fin.SECOND_GRID: one(grid_change, 0.0)}
+
+
+BASE_WAVE = (1.3, 3.5, 9.0)
+
+
+def _pair(
+    d_running: tuple[float, float, float],
+    d_level: tuple[float, float, float] = (0.0, -0.10, 0.0),
+    **running_error: float,
+) -> tuple[dict, dict]:
+    """Hull and baseline readings whose wave drag differs by ``d_running`` and ``d_level``."""
+    base = {pose: _readings(BASE_WAVE) for pose in fin.POSES}
     hull = {
-        "level": {g: [b + d for b, d in zip(base["level"][g], dw_level)] for g in fin.GRID_SPECS},
-        "running_common": {g: [b + d for b, d in zip(base["running_common"][g], dw_running)] for g in fin.GRID_SPECS},
+        "running": _readings(tuple(b + d for b, d in zip(BASE_WAVE, d_running)), **running_error),
+        "level": _readings(tuple(b + d for b, d in zip(BASE_WAVE, d_level))),
     }
     return hull, base
 
 
-def test_bar_is_a_gain_above_the_bar_at_5p5_kn_in_both_poses_without_a_loss_at_5_kn() -> None:
+def test_bar_is_applied_in_the_running_pose_to_the_value_plus_its_error() -> None:
     assert fin.SPEEDS_KN == (5.0, 5.5, 6.2)
     assert fin.DRAG_BAR_N == 0.05
+    assert fin.GRID_SPECS == {"wf60": (60, 36, 8), "wf80": (80, 48, 8)}
+    assert (fin.VALUE_GRID, fin.SECOND_GRID, fin.POSE_GRID, fin.BAR_POSE) == ("wf80", "wf60", "wf60", "running")
     no_friction = [0.0, 0.0, 0.0]
 
-    hull, base = _tables((-0.01, -0.08, 0.0), (-0.01, -0.07, 0.0))
-    both = fin.judge_hull(hull, base, no_friction)
-    assert both["clears_bar"] is True and both["bar_failures"] == []
-    assert both["worst_dnet_at_gain_speed_N"] == pytest.approx(-0.07)
-    assert both["poses"]["level"]["families"]["unseen_4grid"]["dnet_N"][1] == pytest.approx(-0.08)
+    # A gain of 0.08 N with no error clears.
+    clear = fin.judge_hull(*_pair((-0.01, -0.08, 0.0)), no_friction)
+    assert clear["clears_bar"] is True and clear["bar_failures"] == [] and clear["level_pose_flags"] == []
+    assert clear["bar_checks"] == {"gain_running": True, "no_loss_at_5kn_running": True, "clears": True}
+    run = clear["poses"]["running"]
+    assert run["dwave_N"][1] == pytest.approx(-0.08) and run["error_N"][1] == pytest.approx(0.0)
+    assert run["dpressure_N"][1] == pytest.approx(-0.08), "the hull-pressure difference is shown beside it"
+    assert clear["worst_dnet_at_gain_speed_N"] == pytest.approx(-0.08)
 
-    # A gain in the level pose alone is not a gain.
-    hull, base = _tables((-0.01, -0.08, 0.0), (-0.01, -0.04, 0.0))
-    one = fin.judge_hull(hull, base, no_friction)
-    assert one["clears_bar"] is False
-    assert one["clears_by_family"]["unseen_4grid"]["gain_level"] is True
-    assert one["clears_by_family"]["unseen_4grid"]["gain_running_common"] is False
-    assert any("running pose" in msg for msg in one["bar_failures"])
+    # The same gain with readings that spread 0.04 N: -0.08 + 0.04 is not beyond the bar.
+    spread = fin.judge_hull(*_pair((-0.01, -0.08, 0.0), spread=0.04), no_friction)
+    assert spread["poses"]["running"]["dwave_N"][1] == pytest.approx(-0.08)
+    assert spread["poses"]["running"]["spread_N"][1] == pytest.approx(0.04)
+    assert spread["worst_dnet_at_gain_speed_N"] == pytest.approx(-0.04)
+    assert spread["clears_bar"] is False and spread["bar_checks"]["gain_running"] is False
+    assert any("not above the bar in the running pose" in msg and "error 0.040" in msg for msg in spread["bar_failures"])
+
+    # The same gain that moves 0.04 N between 60 and 80 stations: not beyond the bar either.
+    moved = fin.judge_hull(*_pair((-0.01, -0.08, 0.0), grid_change=0.04), no_friction)
+    assert moved["poses"]["running"]["grid_N"][1] == pytest.approx(0.04)
+    assert moved["poses"]["running"]["dwave_second_grid_N"][1] == pytest.approx(-0.04)
+    assert moved["clears_bar"] is False
+    # Both at once combine as a root sum of squares; 0.02 and 0.02 leave the gain beyond the bar.
+    both = fin.judge_hull(*_pair((-0.01, -0.08, 0.0), spread=0.02, grid_change=0.02), no_friction)
+    assert both["poses"]["running"]["error_N"][1] == pytest.approx(0.02 * 2**0.5)
+    assert both["worst_dnet_at_gain_speed_N"] == pytest.approx(-0.08 + 0.02 * 2**0.5) and both["clears_bar"] is True
 
     # A gain at 5.5 kn bought with a loss at 5.0 kn does not clear.
-    hull, base = _tables((+0.02, -0.08, 0.0), (-0.01, -0.07, 0.0))
-    lose = fin.judge_hull(hull, base, no_friction)
-    assert lose["clears_bar"] is False
-    assert lose["clears_by_family"]["unseen_4grid"]["no_loss_at_5kn"] is False
-    assert any("loses at 5 kn" in msg for msg in lose["bar_failures"])
-
-    # Friction counts: the same wave gain no longer clears once friction takes it back.
-    hull, base = _tables((-0.01, -0.08, 0.0), (-0.01, -0.07, 0.0))
-    assert fin.judge_hull(hull, base, [0.0, 0.03, 0.0])["clears_bar"] is False
+    lose = fin.judge_hull(*_pair((+0.02, -0.08, 0.0)), no_friction)
+    assert lose["clears_bar"] is False and lose["bar_checks"]["no_loss_at_5kn_running"] is False
+    assert any("loses at 5 kn in the running pose" in msg for msg in lose["bar_failures"])
 
     # Exactly the bar is not "more than" the bar.
-    fam = {"dnet_N": [0.0, -fin.DRAG_BAR_N, 0.0], "std_dw_N": [0.0, 0.0, 0.0]}
-    assert fin.family_clears(fam, fam)["clears"] is False
+    edge = fin.judge_hull(*_pair((0.0, -fin.DRAG_BAR_N, 0.0)), no_friction)
+    assert edge["clears_bar"] is False
 
 
-def test_bar_is_judged_on_unseen_grids_not_on_the_search_grids() -> None:
-    hull, base = _tables((0.0, -0.08, 0.0), (0.0, -0.08, 0.0))
-    for grid in fin.GRID_SPECS:
-        if grid not in fin.FAMILIES[fin.SEARCH_FAMILY]:
-            for pose in fin.POSES:
-                hull[pose][grid] = list(base[pose][grid])  # the gain exists on the search grids only
-    out = fin.judge_hull(hull, base, [0.0, 0.0, 0.0])
-    assert out["clears_bar"] is False
-    assert out["poses"]["level"]["shrinkage_vs_search_mN"]["unseen_4grid"][1] == pytest.approx(80.0)
-    assert not set(fin.BAR_FAMILIES) & {fin.SEARCH_FAMILY}
-    for name in fin.BAR_FAMILIES:
-        assert not set(fin.FAMILIES[name]) & set(fin.FAMILIES[fin.SEARCH_FAMILY])
+def test_friction_is_a_debit_never_a_credit() -> None:
+    # An increase of formula friction takes the wave gain back.
+    charged = fin.judge_hull(*_pair((-0.01, -0.08, 0.0)), [0.0, 0.04, 0.0])
+    assert charged["friction_debit_N"] == [0.0, 0.04, 0.0]
+    assert charged["poses"]["running"]["dnet_N"][1] == pytest.approx(-0.04) and charged["clears_bar"] is False
+    # A decrease does not make a wave loss into a gain, or a small gain into a cleared bar.
+    credited = fin.judge_hull(*_pair((-0.01, -0.03, 0.0)), [-0.5, -0.5, -0.5])
+    assert credited["friction_change_N"] == [-0.5, -0.5, -0.5] and credited["friction_debit_N"] == [0.0, 0.0, 0.0]
+    assert credited["poses"]["running"]["dnet_N"][1] == pytest.approx(-0.03) and credited["clears_bar"] is False
+
+
+def test_a_level_pose_loss_is_flagged_and_does_not_fail_the_hull() -> None:
+    out = fin.judge_hull(*_pair((-0.01, -0.08, 0.0), d_level=(0.0, +0.06, 0.0)), [0.0, 0.0, 0.0])
+    assert out["clears_bar"] is True and out["bar_failures"] == []
+    assert out["poses"]["level"]["dnet_N"][1] == pytest.approx(0.06)
+    assert out["level_pose_flags"] == ["loses at 5.5 kn at level pose: net +0.060 N with error 0.000 N"]
+    assert fin.cleared_text(out) == (
+        "clears the drag bar in the running pose (flag: loses at 5.5 kn at level pose: net +0.060 N with error 0.000 N)"
+    )
+    # A level-pose gain alone is not a gain.
+    level_only = fin.judge_hull(*_pair((-0.01, -0.02, 0.0), d_level=(0.0, -0.20, 0.0)), [0.0, 0.0, 0.0])
+    assert level_only["clears_bar"] is False and level_only["level_pose_flags"] == []
+
+
+def test_the_old_grid_families_are_gone_from_the_verdict() -> None:
+    for name in ("FAMILIES", "BAR_FAMILIES", "SEARCH_FAMILY", "family_stats", "family_clears"):
+        assert not hasattr(fin, name)
+    bar = fin.bar_definition()
+    assert bar["pose"] == "running" and bar["applied_to"] == "value_plus_error" and bar["reading"] == "wave_field"
+    assert bar["friction"] == "debit_only" and (bar["value_grid"], bar["second_grid"]) == ("wf80", "wf60")
+    cfg = fin.grid_config("wf80")
+    assert (cfg.nx_hull, cfg.ny_fs, cfg.nz_hull) == (80, 48, 8)
+    assert cfg.lowpass == fin.ps.LOWPASS_RATE and cfg.wave_field is True and cfg.precision == "single"
 
 
 def test_auto_backend_uses_the_gpu_only_for_grids_that_fit_in_free_memory() -> None:
@@ -111,8 +166,8 @@ def test_auto_backend_uses_the_gpu_only_for_grids_that_fit_in_free_memory() -> N
     assert set(fin.plan_devices("auto", 24 * 2**30, False).values()) == {"numpy"}
     assert set(fin.plan_devices("auto", 24 * 2**30, True).values()) == {"cupy"}
     assert set(fin.plan_devices("auto", 300 * 2**20, True).values()) == {"numpy"}
-    tight = fin.plan_devices("auto", fin.gpu_bytes_needed("g50") + fin.GPU_RESERVE_BYTES, True)
-    assert tight["g40"] == "cupy" and tight["g50"] == "cupy" and tight["g70"] == "numpy"
+    tight = fin.plan_devices("auto", fin.gpu_bytes_needed("wf60") + fin.GPU_RESERVE_BYTES, True)
+    assert tight["wf60"] == "cupy" and tight["wf80"] == "numpy"
     with pytest.raises(RuntimeError):
         fin.plan_devices("cupy", 24 * 2**30, False)
     with pytest.raises(ValueError):
@@ -155,7 +210,7 @@ def _stage1(rows: list[tuple[str, bool]]) -> dict[str, Any]:
                 "clears_bar": ok,
                 "unseen_rank": i,
                 "search_rank": i,
-                "bar_failures": [] if ok else ["unseen_4grid: loses at 5 kn"],
+                "bar_failures": [] if ok else ["loses at 5 kn in the running pose: net +0.020 N with error 0.000 N"],
             }
             for i, (cid, ok) in enumerate(rows, start=1)
         ],
@@ -299,10 +354,10 @@ def test_solves_already_on_disk_are_reused_and_a_cut_line_is_ignored(tmp_path: P
     cache = tmp_path / fin.SOLVE_CACHE_FILE
     done = [{"key": f"k{i}", "label": f"hull g{i}", "rw_N": [1.0, 2.0, 3.0], "backend": "numpy", "elapsed_s": 1.0} for i in range(2)]
     cache.write_text("".join(json.dumps(r) + "\n" for r in done) + '{"key": "k2", "rw_')
-    tasks = [{"key": f"k{i}", "grid": "g70", "label": ""} for i in range(2)] * 2
+    tasks = [{"key": f"k{i}", "grid": "wf80", "label": ""} for i in range(2)] * 2
     notes: list[str] = []
     out = fin.run_solves(
-        tasks, {"g70": "cupy"}, cache_path=cache, allow_host_fallback=False, cpu_workers=1, cpu_threads=1, log=notes.append
+        tasks, {"wf80": "cupy"}, cache_path=cache, allow_host_fallback=False, cpu_workers=1, cpu_threads=1, log=notes.append
     )
     assert set(out) == {"k0", "k1"} and out["k1"]["rw_N"] == [1.0, 2.0, 3.0]
     assert notes == [f"stage 1: 2 of 2 panel solves reused from {cache}"]
@@ -352,18 +407,23 @@ def _fake_stage1_solvers(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any]) 
         lambda *a, **k: {"friction_by_position_N": [1.0, 1.0, 1.0], "michell_N": [1.0, 1.0, 1.0]},
     )
 
-    def running_pose(hull_path: Path, *a: Any, **k: Any) -> list[dict[str, float]]:
-        seen["pose_hull"] = str(hull_path)
-        return [{"speed_kn": kn, "sinkage_m": 0.001, "trim_rad": 0.0} for kn in fin.SPEEDS_KN]
-
     def run_solves(tasks: list[dict[str, Any]], devices: dict[str, str], **k: Any) -> dict[str, dict[str, Any]]:
-        seen["solved_hulls"] = sorted({t["hull_path"] for t in tasks})
-        return {
-            t["key"]: {"key": t["key"], "rw_N": [3.0, 4.0 + gain_of(t["hull_path"]), 6.0], "backend": "numpy"}
-            for t in tasks
-        }
+        out: dict[str, dict[str, Any]] = {}
+        for t in tasks:
+            if t["kind"] == "pose":
+                # Every hull is set free at its own pose, on the pose grid.
+                assert t["grid"] == fin.POSE_GRID
+                seen.setdefault("pose_hulls", []).append(t["hull_path"])
+                poses = [{"speed_kn": kn, "sinkage_m": 0.001, "trim_rad": 0.0, "iterations": 5} for kn in fin.SPEEDS_KN]
+                out[t["key"]] = {"key": t["key"], "poses": poses, "backend": "numpy"}
+            else:
+                seen.setdefault("solved_hulls", set()).add(t["hull_path"])
+                seen.setdefault("solved", set()).add((t["grid"], tuple(tuple(q) for q in t["poses"])))
+                wave = [3.0, 4.0 + gain_of(t["hull_path"]), 6.0]
+                readings = {key: list(wave) for key in fin.READING_KEYS}
+                out[t["key"]] = {"key": t["key"], "readings": readings, "backend": "numpy"}
+        return out
 
-    monkeypatch.setattr(fin, "baseline_running_pose", running_pose)
     monkeypatch.setattr(fin, "run_solves", run_solves)
 
 
@@ -393,10 +453,12 @@ def test_stage1_compares_hull_files_with_a_given_baseline_hull(tmp_path: Path, m
     assert base["repository_baseline_design_hash"] == repo_hash and base["is_repository_baseline"] is False
     # No campaign directory was read, so nothing can be said about "the campaign's baseline".
     assert base["campaign_baseline_design_hash"] is None and base["is_campaign_baseline"] is None
-    # The running pose is the given baseline's, and the repository hull was never solved.
-    assert seen["pose_hull"] == str(old_base)
-    assert seen["solved_hulls"] == sorted([str(old_base), str(fast), str(slow)])
-    assert json.loads((out / "baseline_running_pose.json").read_text())["key"].startswith(old_hash)
+    # Every hull is solved at its own running pose, and the repository hull was never solved.
+    assert sorted(seen["pose_hulls"]) == sorted([str(old_base), str(fast), str(slow)])
+    assert sorted(seen["solved_hulls"]) == sorted([str(old_base), str(fast), str(slow)])
+    level, running = ((0.0, 0.0),) * 3, ((0.001, 0.0),) * 3
+    assert seen["solved"] == {(g, pose) for g in ("wf60", "wf80") for pose in (level, running)}
+    assert [q["sinkage_m"] for q in stage1["baseline_running_pose"]] == [0.001] * 3
 
     assert stage1["selection"] == {"mode": "candidate_files", "top": None, "candidate_files": [str(fast), str(slow), str(fast)]}
     by_cid = {r["candidate_id"]: r for r in stage1["finalists"]}
@@ -415,7 +477,7 @@ def test_stage1_compares_hull_files_with_a_given_baseline_hull(tmp_path: Path, m
     summary = fin.build_summary(stage1, None)
     assert summary["baseline"] == base and summary["selection"]["mode"] == "candidate_files"
     assert summary["hulls"][0]["design_hash"] == fast_hash
-    assert summary["hulls"][0]["clears_by_family"]["unseen_4grid"]["gain_running_common"] is True
+    assert summary["hulls"][0]["bar_checks"]["gain_running"] is True
     text = "\n".join(fin.summary_lines(summary))
     assert old_hash in text and "NOT the repository baseline" in text
 
@@ -441,7 +503,7 @@ def test_is_campaign_baseline_is_about_the_comparison_baseline(tmp_path: Path, m
     assert repo["design_hash"] == repo["repository_baseline_design_hash"] == fin.hull_design_hash(REPO_HULL)
     assert repo["campaign_baseline_design_hash"] == old_hash and repo["is_campaign_baseline"] is False
     assert any("not the hull this campaign searched from" in n for n in notes)
-    assert seen["pose_hull"] == str(REPO_HULL)
+    assert str(REPO_HULL) in seen["pose_hulls"]
 
     # Against the hull the campaign did search from.
     notes.clear()

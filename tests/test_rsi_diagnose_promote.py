@@ -20,7 +20,7 @@ from rsi.diagnose import (
     diagnose_candidate,
     diagnose_validation_error,
 )
-from rsi.evaluator import evaluate_tier0_tier1
+from wave_gpu import baseline_tier01_metrics
 from rsi.fidelity import CfdMetrics, SeakeepingMetrics, resolve_openfoam_bashrc
 from rsi.gates import evaluate_gates
 from rsi.genome import DesignSpace, vector_to_hull
@@ -43,7 +43,10 @@ atexit.register(shutil.rmtree, TEST_WORK_ROOT, ignore_errors=True)
 def baseline_eval() -> tuple:
     ref = load_baseline_reference()
     work_dir = TEST_WORK_ROOT / "baseline_eval"
-    metrics = evaluate_tier0_tier1(ref.hull, work_dir, ref)
+    # Gates version 17: the real evaluation on a GPU host; without one the wave term of this
+    # same hull comes from the stored reference (wave_gpu.baseline_tier01_metrics), so the
+    # diagnosis, comparison and promotion logic below still runs on a host with no GPU.
+    metrics = baseline_tier01_metrics(ref, work_dir)
     assert metrics.valid is True, metrics.error
     return ref, metrics
 
@@ -93,13 +96,14 @@ def _write_verification(
     """A verify-finalists result for one hull, built by the code that writes the real one.
 
     The hull gains 0.08 N at 5.5 kn in the level pose and ``-gain_running_N`` in the running pose
-    on every grid; the bar verdict comes from ``fin.judge_hull``.
+    on both grids and in every wave-field reading; the bar verdict comes from ``fin.judge_hull``.
     """
-    base = {pose: {g: [3.0, 4.0, 6.0] for g in fin.GRID_SPECS} for pose in fin.POSES}
-    hull = {
-        "level": {g: [3.0, 4.0 - 0.08, 6.0] for g in fin.GRID_SPECS},
-        "running_common": {g: [3.0, 4.0 + gain_running_N, 6.0] for g in fin.GRID_SPECS},
-    }
+
+    def table(wave: list[float]) -> dict[str, dict[str, list[float]]]:
+        return {g: {key: list(wave) for key in fin.READING_KEYS} for g in fin.GRID_SPECS}
+
+    base = {pose: table([3.0, 4.0, 6.0]) for pose in fin.POSES}
+    hull = {"level": table([3.0, 4.0 - 0.08, 6.0]), "running": table([3.0, 4.0 + gain_running_N, 6.0])}
     stage1 = {
         "campaign_dir": None,
         "baseline": {"design_hash": base_hash, "hull_path": "hull/kayak-10-9.hull.json", "is_repository_baseline": True},
@@ -126,10 +130,11 @@ def test_unseen_grid_check_reads_a_verify_finalists_result(tmp_path: Path) -> No
         assert (ok["ok"], ok["may_apply"], ok["status"], ok["skipped"]) == (True, True, "cleared", False)
         assert ok["candidate_id"] == "cand" and ok["verification_baseline_design_hash"] == base
         assert ok["worst_dnet_at_gain_speed_N"] == pytest.approx(-0.08)
-        assert ok["clears_by_family"]["unseen_4grid"] == {"gain_level": True, "gain_running_common": True, "no_loss_at_5kn": True, "clears": True}
+        assert ok["bar_checks"] == {"gain_running": True, "no_loss_at_5kn_running": True, "clears": True}
+        assert ok["level_pose_flags"] == [] and "running pose" in ok["detail"]
     good = tmp_path / "okFalse.json"
 
-    # Cleared in the level pose only.
+    # A gain in the level pose only: the bar is applied in the running pose.
     one_pose = unseen_grid_check(_write_verification(tmp_path / "one.json", cand, base, gain_running_N=-0.04), cand, base)
     assert (one_pose["ok"], one_pose["may_apply"], one_pose["status"]) == (False, False, "not_cleared")
     assert "running pose" in one_pose["detail"]
@@ -141,10 +146,11 @@ def test_unseen_grid_check_reads_a_verify_finalists_result(tmp_path: Path) -> No
     assert (other["ok"], other["status"]) == (False, "candidate_not_found")
 
     raw = json.loads(good.read_text())
-    # A file that says "clears" without the result per pose, or that contradicts itself, is not enough.
+    # A file that says "clears" without the bar checks, or that contradicts itself, is not enough.
     for tag, edit in (
-        ("incomplete", lambda h: h.pop("clears_by_family")),
-        ("not_cleared", lambda h: h["clears_by_family"]["shifted_5grid"].update(gain_running_common=False)),
+        ("incomplete", lambda h: h.pop("bar_checks")),
+        ("not_cleared", lambda h: h["bar_checks"].update(gain_running=False)),
+        ("not_cleared", lambda h: h["bar_checks"].update(no_loss_at_5kn_running=False)),
         ("not_cleared", lambda h: h.update(clears_bar=False)),
     ):
         doc = json.loads(json.dumps(raw))
@@ -462,23 +468,15 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
     assert rep_ok_dry.promotion_eligible is False
     assert target_hull.read_bytes() == original_bytes
 
-    # 4. --apply refused without Tier 2, with quick=True Capytaine, and with dry_run=True CFD
+    # 4. --apply refused without Tier 2 seakeeping, and with quick=True Capytaine. Gates version
+    # 17: the CFD result is not what refuses. The two cases are refused for their seakeeping with
+    # or without a CFD result, and the drag check would let them through.
+    base_hash, cand_hash = ref.design_hash, cand_hull.design_hash()
+    verification = _write_verification(TEST_WORK_ROOT / "verif" / "finalist_verification.json", cand_hash, base_hash)
     for tag, sk, cf in (
         ("no_tier2", None, None),
         ("quick_seak", replace(seak, quick=True), cfd),
-        ("dry_cfd", seak, replace(cfd, dry_run=True)),
-        ("passing_cold_screen", seak, cfd),
-        (
-            "bad_cfd",
-            seak,
-            replace(
-                cfd,
-                speeds={
-                    **cfd.speeds,
-                    "5.5kn": {**cfd.speeds["5.5kn"], "drag_total_N": ref.openfoam.speed_5_5kn.drag_total_N + 1.0},
-                },
-            ),
-        ),
+        ("quick_seak_no_cfd", replace(seak, quick=True), None),
     ):
         rep_refused = promote_candidate(
             cand_path,
@@ -489,10 +487,67 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
             metrics=metrics,
             seakeeping=sk,
             cfd=cf,
+            finalist_verification=verification,
         )
         assert rep_refused.applied is False, tag
         assert rep_refused.passed is False, tag
+        assert rep_refused.promotion_eligible is False and "full seakeeping" in rep_refused.reason, tag
+        assert rep_refused.unseen_grid_check["status"] == "cleared", tag
         assert target_hull.read_bytes() == original_bytes, tag
+
+    # 4a. Free-surface CFD is reported and never fails or blocks a hull (gates version 17). Each
+    # of these results stopped the promotion up to version 16: no CFD at all, a dry run, the cold
+    # screen alone, a cold screen 1 N over the baseline, a paired result 1 N over its limit that
+    # had not settled, and a paired run that left the baseline's flow state.
+    over = replace(
+        cfd,
+        speeds={
+            **cfd.speeds,
+            "5.5kn": {**cfd.speeds["5.5kn"], "drag_total_N": ref.openfoam.speed_5_5kn.drag_total_N + 1.0},
+        },
+    )
+    paired_over = _paired_cfd(+1.0, +1.0)
+    paired_over = replace(
+        paired_over, speeds={k: {**v, "drag_delta_drift_N": 0.5} for k, v in paired_over.speeds.items()}
+    )
+    left = _paired_cfd(-0.6, 0.0)
+    left = replace(left, speeds={**left.speeds, "5.5kn": {**left.speeds["5.5kn"], "branch_change": True}})
+    for tag, cf, findings in (
+        ("no_cfd", None, []),
+        ("dry_cfd", replace(cfd, dry_run=True), ["cfd_dry_run"]),
+        ("passing_cold_screen", cfd, []),
+        ("cold_screen_over", over, ["cfd_drag_5.5kn"]),
+        (
+            "paired_over_and_moving",
+            paired_over,
+            ["cfd_drag_delta_5.5kn", "cfd_settled_5.5kn", "cfd_drag_delta_6.2kn", "cfd_settled_6.2kn"],
+        ),
+        ("paired_left_the_flow_state", left, ["cfd_no_measurement_5.5kn"]),
+    ):
+        rep_cfd = promote_candidate(
+            cand_path,
+            TEST_WORK_ROOT / f"prom_cfd_{tag}",
+            repo_root=staged_repo,
+            dry_run=False,
+            apply=True,
+            metrics=metrics,
+            seakeeping=seak,
+            cfd=cf,
+            finalist_verification=verification,
+        )
+        assert rep_cfd.applied is True and rep_cfd.passed is True and rep_cfd.promotion_eligible is True, tag
+        assert rep_cfd.comparison.tier2_complete is True and rep_cfd.comparison.tier2_passed is True, tag
+        assert [v.gate for v in rep_cfd.comparison.gate_report.cfd_findings] == findings, tag
+        assert not [v for v in rep_cfd.comparison.gate_report.violations if v.gate.startswith("cfd_")], tag
+        cfd_dict = rep_cfd.to_dict()
+        assert [f["gate"] for f in cfd_dict["gates"]["cfd_findings"]] == findings, tag
+        assert (cfd_dict["comparison"]["candidate"]["cfd"] is None) == (cf is None), tag
+        if cf is not None and cf.mode == "paired_warm_start":
+            # The solver identity of a paired result is still reported.
+            assert cfd_dict["cfd_reference_solver"]["status"] == "match", tag
+            assert cfd_dict["gates"]["reported"]["cfd_reference_interfoam_sha256"], tag
+        assert Hull.model_validate_json(target_hull.read_text()).design_hash() == cand_hash, tag
+        target_hull.write_bytes(original_bytes)  # put the staged repository back for the next case
 
     # Nothing was applied so far, so nothing is reported as left behind.
     assert rep_ok_dry.follow_up == [] and rep_ok_dry.follow_up_lines() == []
@@ -508,8 +563,6 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
         )
 
     # 4b. Every Tier 0/1/2 gate passes, and --apply still refuses without the unseen-grid drag check.
-    base_hash, cand_hash = ref.design_hash, cand_hull.design_hash()
-    verification = _write_verification(TEST_WORK_ROOT / "verif" / "finalist_verification.json", cand_hash, base_hash)
     refusals = {
         "missing": None,
         "not_cleared": _write_verification(TEST_WORK_ROOT / "verif" / "one_pose.json", cand_hash, base_hash, gain_running_N=-0.04),
@@ -572,7 +625,8 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
     target_hull.write_bytes(original_bytes)  # put the staged repository back for the next case
 
     # 4d. A paired CFD result against a reference built by another solver binary, or by an unknown
-    # one, fails its own gate: nothing is applied. The explicit override applies and is recorded.
+    # one, is reported with both digests and the finding cfd_reference_solver. Up to gates version
+    # 16 it stopped the promotion; now the hull is applied. The explicit override is recorded.
     drift = {"baseline_drift_N": {"5.5kn": 0.0, "6.2kn": 0.0}}
     foreign_block = {"reference_interfoam_sha256": "b" * 64, "candidate_interfoam_sha256": "9" * 64}
     foreign = replace(_paired_cfd(0.0, 0.0), mesh_info={**drift, "solver_identity": foreign_block})
@@ -582,13 +636,15 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
             cand_path, TEST_WORK_ROOT / f"prom_foreign_{status}", repo_root=staged_repo, dry_run=False, apply=True,
             metrics=metrics, seakeeping=seak, cfd=result, finalist_verification=verification,
         )
-        assert rep_foreign.applied is False and rep_foreign.passed is False and rep_foreign.promotion_eligible is False
-        assert [v.gate for v in rep_foreign.comparison.gate_report.violations] == ["cfd_reference_solver"], status
+        assert rep_foreign.applied is True and rep_foreign.passed is True and rep_foreign.promotion_eligible is True
+        assert rep_foreign.comparison.gate_report.violations == (), status
+        assert [v.gate for v in rep_foreign.comparison.gate_report.cfd_findings] == ["cfd_reference_solver"], status
+        assert "cfd_reference_solver" in rep_foreign.reason and "reported, not a gate" in rep_foreign.reason
         foreign_dict = rep_foreign.to_dict()
         assert foreign_dict["cfd_reference_solver"]["status"] == status
         assert foreign_dict["cfd_reference_solver"]["override_requested"] is False
         assert foreign_dict["foreign_cfd_reference_allowed"] is False
-        assert target_hull.read_bytes() == original_bytes, status
+        target_hull.write_bytes(original_bytes)
     allowed_work = TEST_WORK_ROOT / "prom_foreign_allowed"
     rep_allowed = promote_candidate(
         cand_path, allowed_work, repo_root=staged_repo, dry_run=False, apply=True,
@@ -619,7 +675,8 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
     assert (same_chk["status"], same_chk["override_requested"], same_chk["override_used"]) == ("match", True, False)
     assert rep_same.to_dict()["foreign_cfd_reference_allowed"] is False
 
-    # 5. Only executed paired CFD can qualify a passing candidate for promotion.
+    # 5. A candidate that passes the gates with full seakeeping and has cleared the drag check is
+    # applied (a paired CFD result is given here and reported; 4a applies without one).
     builder_calls: list[str] = []
 
     def failing_builder(argv: list[str], cwd: Path) -> tuple[int, str]:
@@ -646,7 +703,7 @@ def test_promote_candidate_dry_run_and_apply_strict_gating(baseline_eval: tuple)
     )
     assert rep_applied.unseen_grid_check["status"] == "cleared" and rep_applied.unseen_grid_check["ok"] is True
     assert rep_applied.to_dict()["unseen_grid_check_skipped"] is False
-    assert "cleared the unseen-grid drag bar" in rep_applied.reason
+    assert "cleared the unseen-grid drag bar (wave field, running pose)" in rep_applied.reason
     assert rep_applied.applied is True
     assert rep_applied.passed is True
     assert rep_applied.promotion_eligible is True
