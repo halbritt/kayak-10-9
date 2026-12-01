@@ -803,9 +803,10 @@ class CampaignConfig:
     # Gates version 18: the search's wave curve is SEARCH_WAVE_SPEEDS_KN, and each candidate's
     # pose iteration starts and steps from the baseline's (rsi.evaluator.build_pose_guides, kept in
     # <work_dir>/pose_guides.json). The baseline itself is evaluated unguided. wave_guide=False
-    # evaluates every candidate unguided; reuse_lu is rsi.panel_batch's option (off by default).
+    # evaluates every candidate unguided. reuse_lu is rsi.panel_batch's option, on in the search
+    # (rsi.gates, version 18 (d)); the baseline is solved with fresh factorisations.
     wave_guide: bool = True
-    reuse_lu: bool = False
+    reuse_lu: bool = True
     # Where the pose guides are kept: None is <work_dir>/pose_guides.json. A deep search of many
     # stages and seed chains names one file for all of them; the key in the file decides whether
     # it is reused (rsi.evaluator.load_or_build_pose_guides).
@@ -1879,7 +1880,11 @@ def run_campaign(
                 )
                 guides_raw.append(pg.to_dict())
             guides = guides_raw[0]
-        return {"speeds_kn": [float(v) for v in SEARCH_WAVE_SPEEDS_KN], "guides": guides, "reuse_lu": bool(config.reuse_lu)}
+        return {
+            "speeds_kn": [float(v) for v in SEARCH_WAVE_SPEEDS_KN],
+            "guides": guides,
+            "reuse_lu": bool(config.reuse_lu) and guided,
+        }
 
     def _eval_one(hull: Hull, c_dir: Path, *, other_loads: str = "solve", guided: bool = True) -> CandidateMetrics:
         # other_loads: see rsi.evaluator.complete_deferred_panel_wave. Set for the search's

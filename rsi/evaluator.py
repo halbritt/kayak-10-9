@@ -832,7 +832,7 @@ def _wave_term_on_backend(
         "speeds_kn": [u / ps.KN for u in speeds],
         "backend": backend,
         "guided": guide is not None,
-        "reuse_lu": bool(reuse_lu),
+        "reuse_lu": bool(reuse_lu) and backend != "numpy",  # the option acts on CuPy only
         **stats,
         "running": {
             **lists([r.drag for r in running]),

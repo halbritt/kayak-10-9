@@ -362,10 +362,13 @@ def run(
     reuse_lu: Annotated[
         bool,
         typer.Option(
-            "--reuse-lu",
-            help="Reuse LU factors across the poses of one speed (rsi.panel_batch; off by default)",
+            "--reuse-lu/--no-reuse-lu",
+            help=(
+                "Reuse LU factors across the poses of one speed (rsi.panel_batch; on by default since "
+                "gates version 18). The baseline is always solved with fresh factorisations"
+            ),
         ),
-    ] = False,
+    ] = True,
     pose_guides: Annotated[
         Path | None,
         typer.Option(
