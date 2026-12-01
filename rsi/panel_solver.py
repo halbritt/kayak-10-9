@@ -443,10 +443,15 @@ def _panel_edges(xp: Any, pan: PanelSet, dtype: Any) -> tuple[Any, Any, Any, Any
     return c, nrm, d, nu
 
 
-# Match the float32 CuPy operations in _influence_block below. Each thread keeps
-# the four corners of one point-panel pair in registers. Disabling implicit FMA
-# preserves intermediate rounding. Leave the four-edge einsum to CuPy so its
-# reduction order still matches the reference for each batch shape.
+# One float32 point-panel pair per thread: the four edge logarithms, the solid angle and their
+# combination into the velocity, with the arithmetic of the CuPy operations in _influence_block
+# below, operation for operation. Implicit FMA is off so that every product and sum rounds as
+# CuPy's separate array operations do. The sum over the four edges is CuPy's einsum, a batched
+# matrix product in cuBLAS, which adds the four products in one of two orders depending on the
+# shape of the arrays (``order``; see _edge_sum_order). tests/test_panel_solver_gpu.py compares
+# this kernel with the CuPy operations bit for bit.
+# ``sign`` mirrors the point and the velocity (the images in y = 0 and z = 0); ``add`` adds the
+# velocity to what ``out`` holds, which is how the caller sums a panel and its image.
 _GPU_INFLUENCE_SOURCE = r"""
 __device__ float dot3(float3 a, float3 b) {
     return a.x*b.x + a.y*b.y + a.z*b.z;
@@ -460,32 +465,51 @@ __device__ float solid_angle(float3 a, float3 b, float3 c, float ra, float rb, f
     return atan2f(numerator, denominator);
 }
 extern "C" __global__ void influence(const float3* points, const float3* corners,
-        const float* lengths, int npoints, int npanels, int coplanar,
-        float* logs, float* angles) {
+        const float* lengths, const float* nu, const float* normals,
+        int npoints, int npanels, int coplanar, int order, float scale,
+        float sx, float sy, float sz, int add, float* out) {
     size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= (size_t)npoints * npanels) return;
     size_t j = index % npanels;
     float3 p = points[index / npanels];
+    p = make_float3(p.x*sx, p.y*sy, p.z*sz);
     float3 v[4];
     float r[4];
+    float lg[4];
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         float3 c = corners[4*j + k];
         v[k] = make_float3(c.x-p.x, c.y-p.y, c.z-p.z);
         r[k] = sqrtf(dot3(v[k], v[k]));
     }
-
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
         float s = r[k] + r[(k+1)%4];
         float d = lengths[4*j+k];
-        float lg = logf((s+d)/fmaxf(s-d, 1.1754943508222875e-38f));
-        logs[index*4+k] = lg;
+        lg[k] = logf((s+d)/fmaxf(s-d, 1.1754943508222875e-38f));
     }
+    float omega = 0.0f;
     if (!coplanar) {
-        float omega = 2*(solid_angle(v[0],v[1],v[2],r[0],r[1],r[2]) +
-                         solid_angle(v[0],v[2],v[3],r[0],r[2],r[3]));
-        angles[index] = omega;
+        omega = 2*(solid_angle(v[0],v[1],v[2],r[0],r[1],r[2]) +
+                   solid_angle(v[0],v[2],v[3],r[0],r[2],r[3]));
+    }
+    const float* e = nu + 12*j;
+    const float sgn[3] = {sx, sy, sz};
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        float w;
+        if (order) {
+            w = fmaf(lg[1], e[3+c], lg[0]*e[c]) + fmaf(lg[3], e[9+c], lg[2]*e[6+c]);
+        } else {
+            w = lg[0]*e[c];
+            w = w + lg[1]*e[3+c];
+            w = w + lg[2]*e[6+c];
+            w = w + lg[3]*e[9+c];
+        }
+        if (!coplanar) w = w - omega*normals[3*j+c];
+        w = w*scale;
+        if (add) out[index*3+c] = out[index*3+c] + w*sgn[c];
+        else out[index*3+c] = w*sgn[c];
     }
 }
 """
@@ -496,6 +520,44 @@ def _gpu_edge_kernel(xp: Any) -> Any:
     return xp.RawKernel(_GPU_INFLUENCE_SOURCE, "influence", options=("--fmad=false",))
 
 
+_EDGE_SUM_ORDER: dict[tuple[int, int], int] = {}  # (panels, points of a chunk) -> 0, 1 or -1
+_EDGE_SUM_PROBE = "float32 a0, float32 a1, float32 a2, float32 a3, float32 b0, float32 b1, float32 b2, float32 b3"
+
+
+def _edge_sum_order(xp: Any, n: int, m: int) -> int:  # pragma: no cover - GPU only
+    """How CuPy's einsum adds the four edge products for ``m`` points and ``n`` panels.
+
+    0: one product after another, ``((p0 + p1) + p2) + p3``. 1: two fused pairs,
+    ``fma(l1, n1, l0 * n0) + fma(l3, n3, l2 * n2)``. -1: neither, and the caller keeps the
+    einsum. cuBLAS picks by the shape (on CUDA 12.9: the pairs from 360 panels up whatever the
+    number of points, the plain sum for few panels and few points), so the question is put to
+    the einsum itself, once for each shape, on random numbers of that shape. The influence
+    kernel can then repeat CuPy's bits on any card and library version, or step aside.
+    """
+    key = (n, m)
+    known = _EDGE_SUM_ORDER.get(key)
+    if known is not None:
+        return known
+    rng = np.random.default_rng(n * 1_000_003 + m)
+    lg = xp.asarray(rng.standard_normal((m, n, 4)), dtype=np.float32)
+    nu = xp.asarray(rng.standard_normal((n, 4, 3)), dtype=np.float32)
+    ref = xp.einsum("mnk,nkc->mnc", lg, nu)
+    args = [lg[:, :, k, None] for k in range(4)] + [nu[None, :, k, :] for k in range(4)]
+    plain = xp.ElementwiseKernel(
+        _EDGE_SUM_PROBE, "float32 o", "float r = a0*b0; r = r + a1*b1; r = r + a2*b2; o = r + a3*b3;",
+        "panel_edge_sum_plain", options=("--fmad=false",),
+    )
+    pairs = xp.ElementwiseKernel(
+        _EDGE_SUM_PROBE, "float32 o", "float r = fmaf(a1, b1, a0*b0); float q = fmaf(a3, b3, a2*b2); o = r + q;",
+        "panel_edge_sum_pairs", options=("--fmad=false",),
+    )
+    is_plain = not bool((plain(*args).view(np.uint32) != ref.view(np.uint32)).any())
+    is_pairs = not bool((pairs(*args).view(np.uint32) != ref.view(np.uint32)).any())
+    order = 1 if is_pairs and not is_plain else (0 if is_plain and not is_pairs else -1)
+    _EDGE_SUM_ORDER[key] = order
+    return order
+
+
 def _influence_block(
     xp: Any,
     pts: Any,
@@ -504,6 +566,8 @@ def _influence_block(
     coplanar: bool = False,
     pair_budget: int = 250_000,
     dtype: Any = np.float64,
+    sign: tuple[float, float, float] | None = None,
+    add_to: Any = None,
 ) -> Any:
     """Velocity at ``pts`` (m, 3) induced by unit source density on each panel: (m, n, 3).
 
@@ -511,6 +575,12 @@ def _influence_block(
     ``1/(4 pi) sum_k nu_k ln[(r_k + r_k+1 + d_k) / (r_k + r_k+1 - d_k)]`` over the edges, and along
     the normal it is the solid angle the panel subtends, over 4 pi, signed by the side.
     ``coplanar`` skips the solid angle for points in the plane of every panel and outside them.
+
+    ``sign`` (three of +1 or -1) gives the influence of the panels' image: the points are
+    mirrored, and so is the velocity returned. ``add_to`` is an (m, n, 3) array the result is
+    added to and which is returned, in place of a new array. On a GPU in single precision both
+    are done in the one kernel that computes the influence; elsewhere by the array operations
+    they stand for, with the same result.
     """
     n = pan.n
     if pts.ndim != 2 or pts.shape[1] != 3:
@@ -519,39 +589,58 @@ def _influence_block(
         raise ValueError("each panel needs four 3D corners and one 3D normal")
     m = int(pts.shape[0])
     c, nrm, d, nu = _panel_edges(xp, pan, dtype)
+    step = max(1, pair_budget // max(n, 1))
+    gpu_kernel = None
+    spans: list[tuple[int, int, int]] = []  # (first point, points, order of the edge sum)
+    if xp is not np and pts.dtype == dtype == np.float32 and n:  # pragma: no cover - GPU only
+        gpu_kernel = _gpu_edge_kernel(xp)
+        # the CuPy operations below work on chunks of ``step`` points and a shorter last one,
+        # and the einsum's order goes with the chunk's shape
+        whole = (m // step) * step
+        if gpu_kernel is not None and whole:
+            spans.append((0, whole, _edge_sum_order(xp, n, step)))
+        if gpu_kernel is not None and m > whole:
+            spans.append((whole, m - whole, _edge_sum_order(xp, n, m - whole)))
+        if any(order < 0 for _, _, order in spans):
+            gpu_kernel = None
+    if gpu_kernel is not None:  # pragma: no cover - GPU only
+        out = xp.empty((m, n, 3), dtype=dtype) if add_to is None else add_to
+        sx, sy, sz = (1.0, 1.0, 1.0) if sign is None else sign
+        if len({order for _, _, order in spans}) == 1:
+            spans = [(0, m, spans[0][2])]
+        pts, c, d, nu, nrm = (xp.ascontiguousarray(v) for v in (pts, c, d, nu, nrm))
+        for first, count, order in spans:
+            gpu_kernel(
+                ((count * n + 127) // 128,), (128,),
+                (
+                    pts[first : first + count], c, d, nu, nrm, np.int32(count), np.int32(n), np.int32(coplanar),
+                    np.int32(order), np.float32(1.0 / FOUR_PI), np.float32(sx), np.float32(sy), np.float32(sz),
+                    np.int32(add_to is not None), out[first : first + count],
+                ),
+            )
+        return out
+
+    mirror = None if sign is None else xp.asarray(sign, dtype=dtype)
+    if mirror is not None:
+        pts = pts * mirror
     out = xp.empty((m, n, 3), dtype=dtype)
     tiny = float(np.finfo(dtype).tiny)
-    step = max(1, pair_budget // max(n, 1))
-
-    gpu_kernel = None
-    if xp is not np and pts.dtype == dtype == np.float32 and n:
-        gpu_kernel = _gpu_edge_kernel(xp)
-        pts, c, d = (xp.ascontiguousarray(v) for v in (pts, c, d))
 
     def chunk(s: int) -> None:
         p = pts[s : s + step]
-        if gpu_kernel is not None:
-            pairs = len(p) * n
-            lg = xp.empty((len(p), n, 4), dtype=dtype)
-            omega = xp.empty(0 if coplanar else (len(p), n), dtype=dtype)
-            gpu_kernel(
-                ((pairs + 127) // 128,), (128,),
-                (p, c, d, np.int32(len(p)), np.int32(n), np.int32(coplanar), lg, omega),
-            )
-        else:
-            rv = c[None, :, :, :] - p[:, None, None, :]
-            r = xp.sqrt((rv * rv).sum(-1))
-            ssum = r + xp.roll(r, -1, axis=2)
-            lg = xp.log((ssum + d[None]) / xp.maximum(ssum - d[None], tiny))
-            if not coplanar:
-                a, b, cc, e = rv[:, :, 0], rv[:, :, 1], rv[:, :, 2], rv[:, :, 3]
-                ra, rb, rc, re = r[:, :, 0], r[:, :, 1], r[:, :, 2], r[:, :, 3]
-                ac = (a * cc).sum(-1)
-                num1 = (a * xp.cross(b, cc)).sum(-1)
-                den1 = ra * rb * rc + (a * b).sum(-1) * rc + ac * rb + (b * cc).sum(-1) * ra
-                num2 = (a * xp.cross(cc, e)).sum(-1)
-                den2 = ra * rc * re + ac * re + (a * e).sum(-1) * rc + (cc * e).sum(-1) * ra
-                omega = 2.0 * (xp.arctan2(num1, den1) + xp.arctan2(num2, den2))
+        rv = c[None, :, :, :] - p[:, None, None, :]
+        r = xp.sqrt((rv * rv).sum(-1))
+        ssum = r + xp.roll(r, -1, axis=2)
+        lg = xp.log((ssum + d[None]) / xp.maximum(ssum - d[None], tiny))
+        if not coplanar:
+            a, b, cc, e = rv[:, :, 0], rv[:, :, 1], rv[:, :, 2], rv[:, :, 3]
+            ra, rb, rc, re = r[:, :, 0], r[:, :, 1], r[:, :, 2], r[:, :, 3]
+            ac = (a * cc).sum(-1)
+            num1 = (a * xp.cross(b, cc)).sum(-1)
+            den1 = ra * rb * rc + (a * b).sum(-1) * rc + ac * rb + (b * cc).sum(-1) * ra
+            num2 = (a * xp.cross(cc, e)).sum(-1)
+            den2 = ra * rc * re + ac * re + (a * e).sum(-1) * rc + (cc * e).sum(-1) * ra
+            omega = 2.0 * (xp.arctan2(num1, den1) + xp.arctan2(num2, den2))
         v = xp.einsum("mnk,nkc->mnc", lg, nu)
         if not coplanar:
             v -= omega[:, :, None] * nrm[None, :, :]
@@ -567,6 +656,11 @@ def _influence_block(
         for s in starts:
             chunk(s)
     out *= 1.0 / FOUR_PI
+    if mirror is not None:
+        out = out * mirror
+    if add_to is not None:
+        add_to += out
+        return add_to
     return out
 
 
@@ -598,14 +692,12 @@ def velocity_influence(
         diag = v[idx, idx, :]
         vn = (diag * nrm).sum(-1)
         v[idx, idx, :] = diag + (0.5 - vn)[:, None] * nrm
-    my = xp.asarray([1.0, -1.0, 1.0], dtype=dtype)
-    v += _influence_block(xp, pts * my, pan, **kw) * my
+    _influence_block(xp, pts, pan, sign=(1.0, -1.0, 1.0), add_to=v, **kw)
     if not z_image:
         return v
-    mz = xp.asarray([1.0, 1.0, -1.0], dtype=dtype)
     kz = dict(pair_budget=pair_budget, dtype=dtype)
-    w = _influence_block(xp, pts * mz, pan, **kz) * mz
-    w += _influence_block(xp, pts * (my * mz), pan, **kz) * (my * mz)
+    w = _influence_block(xp, pts, pan, sign=(1.0, 1.0, -1.0), **kz)
+    _influence_block(xp, pts, pan, sign=(1.0, -1.0, -1.0), add_to=w, **kz)
     return v, w
 
 

@@ -74,21 +74,51 @@ def test_gpu_free_run_reaches_the_same_pose() -> None:
 
 
 @pytest.mark.parametrize("coplanar", [False, True])
-def test_fused_edges_preserve_float32_influence(wigley, monkeypatch, coplanar):
-    """Compare before the dense solve, which can hide an altered edge term."""
+@pytest.mark.parametrize(
+    ("stations", "pair_budget"),
+    [
+        (20, 8000),  # 160 hull panels, chunks of 50 points: cuBLAS adds the edge products one by one
+        (48, 250_000),  # 384 hull panels: it adds them as two fused pairs, as on every working grid
+        (48, 8000),  # the same panels in chunks of 20 points
+        (20, 160),  # one point to a chunk: the kernel steps aside where neither order is the einsum's
+    ],
+)
+def test_fused_influence_preserves_the_float32_bits_of_the_array_operations(
+    wigley, monkeypatch, coplanar, stations, pair_budget
+):
+    """Compare before the dense solve, which can hide an altered edge term.
+
+    The kernel computes the velocity influence of a block in one pass: edge logarithms, solid
+    angle, the sum over the four edges, the scaling, and the image's mirroring and addition.
+    The reference is the same block by CuPy's array operations.
+    """
     import numpy as np
 
-    grid = ps._build_grid(wigley[0], ps.PanelConfig(nx_hull=20, ny_fs=12))
+    grid = ps._build_grid(wigley[0], ps.PanelConfig(nx_hull=stations, ny_fs=12))
     # Exercise both curved and horizontal panels, incomplete launch blocks and different
     # last-chunk sizes. The coplanar shortcut is meaningful on the horizontal panel set.
     panels = grid.fs if coplanar else grid.hull
     points = panels.centre[1::3] if coplanar else grid.fs_pts[2::7]
     points = cupy.asarray(points, dtype=cupy.float32)
-    kwargs = dict(coplanar=coplanar, dtype=np.float32, pair_budget=8000)
+    kwargs = dict(coplanar=coplanar, dtype=np.float32, pair_budget=pair_budget)
+    image = dict(sign=(1.0, -1.0, 1.0))
     fused = ps._influence_block(cupy, points, panels, **kwargs)
+    fused_sum = ps._influence_block(cupy, points, panels, add_to=fused.copy(), **image, **kwargs)
     monkeypatch.setattr(ps, "_gpu_edge_kernel", lambda xp: None)
     reference = ps._influence_block(cupy, points, panels, **kwargs)
+    reference_sum = ps._influence_block(cupy, points, panels, add_to=reference.copy(), **image, **kwargs)
     cupy.testing.assert_array_equal(fused.view(cupy.uint32), reference.view(cupy.uint32))
+    cupy.testing.assert_array_equal(fused_sum.view(cupy.uint32), reference_sum.view(cupy.uint32))
+    # the image is the block at the mirrored points, mirrored back
+    mirror = cupy.asarray(image["sign"], dtype=cupy.float32)
+    plain = ps._influence_block(cupy, points * mirror, panels, **kwargs) * mirror
+    cupy.testing.assert_array_equal((reference + plain).view(cupy.uint32), reference_sum.view(cupy.uint32))
+
+
+def test_the_edge_sum_order_is_found_for_working_grids() -> None:
+    """At 60 stations (480 hull and 5,760 surface panels) the kernel must not have to step aside."""
+    for panels, points in ((480, 520), (480, 40), (5760, 43), (5760, 41), (5760, 7)):
+        assert ps._edge_sum_order(cupy, panels, points) in (0, 1), (panels, points)
 
 
 def test_influence_checks_shapes_before_cuda_launch(wigley):
