@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Write data/rsi-friction-reference.json: the baseline hull's own local-friction ratios.
+"""Write data/rsi-friction-reference.json: the baseline hull's own friction by the formula.
 
-The RSI evaluator charges a candidate's friction relative to these (rsi.evaluator
-local_friction_ratio), so the baseline keeps its published speeds. Run this again whenever
-hull/kayak-10-9.hull.json changes; rsi.baseline refuses a file made for another hull.
+Per load and speed it holds the baseline's local-friction ratio (rsi.evaluator
+local_friction_ratio) and its friction in newtons (ITTC-57 on its own wetted area). The RSI
+evaluator takes a candidate's formula friction relative to the ratios, and charges every hull the
+newtons plus the candidate's increase over them, never less (rsi.evaluator.charged_friction,
+gates version 17). Run this again whenever hull/kayak-10-9.hull.json changes; rsi.baseline
+refuses a file made for another hull. It needs no panel solve: the evaluation stops before it.
 
 Usage: python scripts/build_rsi_friction_reference.py [--work-dir DIR]
 """
@@ -31,16 +34,17 @@ def main() -> None:
     ref = load_baseline_reference(ROOT, with_friction_reference=False, with_panel_wave_reference=False)
     with tempfile.TemporaryDirectory() as tmp:
         metrics = evaluate_tier0_tier1(ref.hull, args.work_dir or Path(tmp), ref)
-    if not metrics.valid or not metrics.friction_ratio:
+    if not metrics.valid or not metrics.friction_ratio or not metrics.friction_formula_N:
         raise SystemExit(f"baseline evaluation failed: {metrics.error}")
     out = {
         "metadata": {
-            "what": "local-friction ratio of the baseline hull per load (lb) and speed",
-            "definition": "rsi.evaluator.local_friction_ratio",
+            "what": "local-friction ratio and friction in newtons of the baseline hull per load (lb) and speed",
+            "definition": "rsi.evaluator.local_friction_ratio; friction_N is hydro.ittc57 on the static wetted area",
         },
         "design_hash": ref.design_hash,
         "speeds_kn": [float(v) for v in RESISTANCE_SPEEDS_KN],
         "ratio": {str(lb): list(vals) for lb, vals in sorted(metrics.friction_ratio.items())},
+        "friction_N": {str(lb): list(vals) for lb, vals in sorted(metrics.friction_formula_N.items())},
     }
     path = ROOT / "data" / FRICTION_REFERENCE_FILE
     path.write_text(json.dumps(out, indent=1) + "\n")
