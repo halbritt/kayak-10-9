@@ -45,13 +45,17 @@ from rsi.evaluator import (
     PANEL_WAVE_POSE,
     PANEL_WAVE_PRECISION,
     PANEL_WAVE_READING,
-    RESISTANCE_SPEEDS_KN,
+    SEARCH_WAVE_SPEEDS_KN,
+    SPEED_LOADS_LB,
     CandidateMetrics,
     LoadEvalMetrics,
+    PoseGuides,
+    _speed_indices,
     check_fast_waterline_hollow,
     check_geometric_proposal_gates,
     complete_deferred_panel_wave,
     evaluate_tier0_tier1,
+    load_or_build_pose_guides,
     prepare_tier0_tier1_cpu,
 )
 from rsi.fidelity import (
@@ -579,6 +583,23 @@ def _gpu_executor_devices(gpu_devices: tuple[int, ...] | None, procs_per_device:
     return tuple(d for d in devices for _ in range(procs_per_device))
 
 
+def _wave_kwargs(wave_raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Keyword arguments of the search's wave term for rsi.evaluator (gates version 18).
+
+    ``wave_raw`` is what run_campaign hands a worker: ``speeds_kn`` (SEARCH_WAVE_SPEEDS_KN),
+    ``guides`` (PoseGuides.to_dict(), or None for an unguided evaluation such as the baseline's)
+    and ``reuse_lu``. None gives no arguments: the full, unguided wave term.
+    """
+    if wave_raw is None:
+        return {}
+    guides = wave_raw.get("guides")
+    return {
+        "wave_speeds_kn": tuple(float(v) for v in wave_raw["speeds_kn"]),
+        "pose_guides": None if guides is None else PoseGuides.from_dict(guides),
+        "reuse_lu": bool(wave_raw.get("reuse_lu", False)),
+    }
+
+
 def _prescreen_and_evaluate_cpu(
     hull_json: str,
     cand_dir_str: str,
@@ -587,11 +608,12 @@ def _prescreen_and_evaluate_cpu(
     pre_screen: bool,
     relax_raw: dict[str, Any] | None = None,
     other_loads: str = "solve",
+    wave_raw: dict[str, Any] | None = None,
 ) -> tuple[CandidateMetrics, tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]] | None]:
     """Worker-safe CPU stage: Tier 0/1 geometry, hydrostatics, GZ, local friction, Michell.
 
-    ``other_loads`` matters only when the panel solve runs in this worker
-    (_panel_in_workers_mode); see rsi.evaluator.complete_deferred_panel_wave.
+    ``other_loads`` and ``wave_raw`` (_wave_kwargs) matter only when the panel solve runs in this
+    worker (_panel_in_workers_mode); see rsi.evaluator.complete_deferred_panel_wave.
     """
     hull = Hull.model_validate_json(hull_json)
     cand_dir = Path(cand_dir_str)
@@ -619,7 +641,7 @@ def _prescreen_and_evaluate_cpu(
         stop_early=True,
         include_michell=False,
         skip_tier0_hydro_gz=True,
-        **({} if mode is None else {"panel_backend": mode, "panel_other_loads": other_loads}),
+        **({} if mode is None else {"panel_backend": mode, "panel_other_loads": other_loads, **_wave_kwargs(wave_raw)}),
     )
 
 
@@ -662,6 +684,7 @@ def _complete_panel_wave_worker(
     gpu_device: int | None,
     relax_raw: dict[str, Any] | None = None,
     other_loads: str = "solve",
+    wave_raw: dict[str, Any] | None = None,
 ) -> CandidateMetrics:
     baseline = _WORKER_BASELINES.get(repo_root_str)
     if baseline is None:
@@ -677,6 +700,7 @@ def _complete_panel_wave_worker(
         gpu_device=gpu_device,
         other_loads=other_loads,
         gate_relaxation=relax_obj,
+        **_wave_kwargs(wave_raw),
     )
 
 
@@ -703,8 +727,9 @@ def _prescreen_and_evaluate(
     gpu_device: int | None = None,
     relax_raw: dict[str, Any] | None = None,
     other_loads: str = "solve",
+    wave_raw: dict[str, Any] | None = None,
 ) -> CandidateMetrics:
-    """Worker-safe evaluation: fast single-pass Tier 0 gate + Tier 1."""
+    """Worker-safe evaluation: fast single-pass Tier 0 gate + Tier 1 (``wave_raw``: _wave_kwargs)."""
     hull = Hull.model_validate_json(hull_json)
     cand_dir = Path(cand_dir_str)
     cand_dir.mkdir(parents=True, exist_ok=True)
@@ -726,6 +751,7 @@ def _prescreen_and_evaluate(
         include_michell=False,
         skip_tier0_hydro_gz=True,
         panel_other_loads=other_loads,
+        **_wave_kwargs(wave_raw),
     )
 
 
@@ -774,6 +800,16 @@ class CampaignConfig:
     gate_relaxation: GateRelaxation | None = None
     # Loads whose panel-wave curve the search computes for each candidate (SEARCH_LOADS).
     search_loads: str = "all"
+    # Gates version 18: the search's wave curve is SEARCH_WAVE_SPEEDS_KN, and each candidate's
+    # pose iteration starts and steps from the baseline's (rsi.evaluator.build_pose_guides, kept in
+    # <work_dir>/pose_guides.json). The baseline itself is evaluated unguided. wave_guide=False
+    # evaluates every candidate unguided; reuse_lu is rsi.panel_batch's option (off by default).
+    wave_guide: bool = True
+    reuse_lu: bool = False
+    # Where the pose guides are kept: None is <work_dir>/pose_guides.json. A deep search of many
+    # stages and seed chains names one file for all of them; the key in the file decides whether
+    # it is reused (rsi.evaluator.load_or_build_pose_guides).
+    pose_guides_path: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -797,6 +833,9 @@ class CampaignConfig:
             "stop_patience_iters": self.stop_patience_iters,
             "stop_min_gain_kn": self.stop_min_gain_kn,
             "search_loads": self.search_loads,
+            "wave_guide": self.wave_guide,
+            "reuse_lu": self.reuse_lu,
+            "pose_guides_path": str(self.pose_guides_path) if self.pose_guides_path is not None else None,
             "gate_relaxation": (
                 self.gate_relaxation.to_dict() if self.gate_relaxation is not None else None
             ),
@@ -1788,6 +1827,10 @@ def run_campaign(
         "stop_min_gain_kn": config.stop_min_gain_kn,
         "gate_relaxation": relax_raw,
         "search_loads": config.search_loads,
+        # Gates version 18: the search's wave curve and how its poses are found.
+        "wave_speeds_kn": [float(v) for v in SEARCH_WAVE_SPEEDS_KN],
+        "wave_guide": bool(config.wave_guide),
+        "reuse_lu": bool(config.reuse_lu),
     }
     if relax_raw is not None:
         provenance["analysis_mode"] = "gate_probe"
@@ -1806,9 +1849,42 @@ def run_campaign(
                 },
             )
 
-    def _eval_one(hull: Hull, c_dir: Path, *, other_loads: str = "solve") -> CandidateMetrics:
+    wave_search = evaluator_fn is None and not config.skip_resistance and baseline.panel_wave is not None
+    # Loads whose curve a candidate may need: the gated load, and the others when they are solved.
+    guide_loads = tuple(lb for lb in SPEED_LOADS_LB if config.search_loads == "all" or lb in GATED_LOADS_LB)
+    guides_raw: list[dict[str, Any] | None] = []
+
+    def _wave_raw(guided: bool) -> dict[str, Any] | None:
+        """The search's wave term for one evaluation (_wave_kwargs): SEARCH_WAVE_SPEEDS_KN, and the
+        campaign's pose guides when ``guided`` and config.wave_guide. They are built from the
+        baseline, or read from config.pose_guides_path (default <work_dir>/pose_guides.json) when
+        its key matches, at the first guided evaluation."""
+        if not wave_search:
+            return None
+        guides = None
+        if guided and config.wave_guide:
+            if not guides_raw:
+                pg, status = load_or_build_pose_guides(
+                    Path(config.pose_guides_path) if config.pose_guides_path is not None else work / "pose_guides.json",
+                    baseline,
+                    cand_root / "pose_guide_baseline",
+                    guide_loads,
+                    SEARCH_WAVE_SPEEDS_KN,
+                    gpu_device=(gpu_devices[0] if gpu_devices else None),
+                )
+                print(
+                    f"[rsi] pose guides ({', '.join(str(lb) for lb in guide_loads)} lb, "
+                    f"{len(SEARCH_WAVE_SPEEDS_KN)} speeds, {pg.backend}): {status}",
+                    flush=True,
+                )
+                guides_raw.append(pg.to_dict())
+            guides = guides_raw[0]
+        return {"speeds_kn": [float(v) for v in SEARCH_WAVE_SPEEDS_KN], "guides": guides, "reuse_lu": bool(config.reuse_lu)}
+
+    def _eval_one(hull: Hull, c_dir: Path, *, other_loads: str = "solve", guided: bool = True) -> CandidateMetrics:
         # other_loads: see rsi.evaluator.complete_deferred_panel_wave. Set for the search's
         # candidates only (cand_other_loads); the baseline and the seed hull always get every load.
+        # guided: the baseline is evaluated without the pose guide (gates version 18).
         if relax_raw is not None:
             c_dir.mkdir(parents=True, exist_ok=True)
             write_json_atomic(
@@ -1830,6 +1906,7 @@ def run_campaign(
             gpu_device=(gpu_devices[0] if gpu_devices else None),
             relax_raw=relax_raw,
             other_loads=other_loads,
+            wave_raw=_wave_raw(guided),
         )
 
     ledger_entries: list[dict[str, Any]] = []
@@ -1884,8 +1961,9 @@ def run_campaign(
                 "panel_wave_reading",
                 "panel_wave_pose",
                 "panel_solver_sha256",
+                "wave_speeds_kn",
             ):
-                if key == "panel_solver_sha256" and key not in state.provenance:
+                if key in ("panel_solver_sha256", "wave_speeds_kn") and key not in state.provenance:
                     continue
                 if state.provenance.get(key) != provenance.get(key):
                     raise ResumeStateError(
@@ -1951,7 +2029,9 @@ def run_campaign(
 
         # Evaluate baseline anchor first
         base_dir = cand_root / "baseline"
-        base_metrics = _eval_one(baseline.hull, base_dir)
+        # Unguided: the baseline's own curve is compared with the reference, and the guides are
+        # made from it, not applied to it.
+        base_metrics = _eval_one(baseline.hull, base_dir, guided=False)
         if evaluator_fn is None and not config.skip_resistance and baseline.panel_wave is not None:
             if (
                 not base_metrics.valid
@@ -1959,7 +2039,10 @@ def run_campaign(
                 or base_metrics.kn_225_exact is None
             ):
                 raise RuntimeError(f"Fresh baseline panel evaluation failed: {base_metrics.error}")
-            ref_rw = np.asarray(baseline.panel_wave.baseline_panel_rw_N[225], dtype=float)
+            # The reference holds every speed of RESISTANCE_SPEEDS_KN; the search solves SEARCH_WAVE_SPEEDS_KN.
+            ref_rw = np.asarray(baseline.panel_wave.baseline_panel_rw_N[225], dtype=float)[
+                _speed_indices(SEARCH_WAVE_SPEEDS_KN)
+            ]
             # None is a speed whose running pose did not settle; the reference has every speed.
             got_rw = np.asarray(
                 [math.nan if x is None else float(x) for x in base_metrics.panel_rw_225_N], dtype=float
@@ -1967,8 +2050,12 @@ def run_campaign(
             if not np.all(np.isfinite(got_rw)):
                 raise RuntimeError(
                     "Fresh baseline panel_rw_225_N drifted from rsi/panel_wave_reference.json: not measured at "
-                    f"{RESISTANCE_SPEEDS_KN[int(np.flatnonzero(~np.isfinite(got_rw))[0])]:.2f} kn "
+                    f"{SEARCH_WAVE_SPEEDS_KN[int(np.flatnonzero(~np.isfinite(got_rw))[0])]:.2f} kn "
                     "(the running pose did not settle)"
+                )
+            if got_rw.shape != ref_rw.shape:
+                raise RuntimeError(
+                    f"Fresh baseline panel_rw_225_N has {len(got_rw)} speeds; the search solves {len(ref_rw)}"
                 )
             max_rw_diff = float(np.max(np.abs(got_rw - ref_rw)))
             if max_rw_diff > 1e-3:
@@ -2313,6 +2400,7 @@ def run_campaign(
             # Step 2: Evaluate batch (using persistent worker pool when workers > 1)
             batch_metrics: list[CandidateMetrics] = []
             if valid_batch:
+                cand_wave_raw = _wave_raw(True)
                 if eval_pool is not None:
                     futures = [
                         eval_pool.submit(
@@ -2324,6 +2412,7 @@ def run_campaign(
                             config.pre_screen,
                             relax_raw,
                             cand_other_loads,
+                            cand_wave_raw,
                         )
                         for _, cand_id, _, cand_hull, _ in valid_batch
                     ]
@@ -2350,6 +2439,7 @@ def run_campaign(
                                             None,
                                             relax_raw,
                                             cand_other_loads,
+                                            cand_wave_raw,
                                         ),
                                     )
                                 )
@@ -2370,6 +2460,7 @@ def run_campaign(
                                     gpu_device=single_gpu,
                                     other_loads=cand_other_loads,
                                     gate_relaxation=relax_obj,
+                                    **_wave_kwargs(cand_wave_raw),
                                 )
                             batch_metrics.append(m)
                 else:

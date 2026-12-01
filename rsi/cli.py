@@ -348,6 +348,35 @@ def run(
             ),
         ),
     ] = "all",
+    wave_guide: Annotated[
+        bool,
+        typer.Option(
+            "--wave-guide/--no-wave-guide",
+            help=(
+                "Start and step each candidate's running-pose iteration from the baseline's (gates "
+                "version 18; on by default). The guides are made once per campaign and kept in "
+                "<work_dir>/pose_guides.json. The baseline itself is always evaluated unguided"
+            ),
+        ),
+    ] = True,
+    reuse_lu: Annotated[
+        bool,
+        typer.Option(
+            "--reuse-lu",
+            help="Reuse LU factors across the poses of one speed (rsi.panel_batch; off by default)",
+        ),
+    ] = False,
+    pose_guides: Annotated[
+        Path | None,
+        typer.Option(
+            "--pose-guides",
+            help=(
+                "File of the pose guides (default <work_dir>/pose_guides.json). Stages and seed chains "
+                "of one deep search can share one file; it is rebuilt when its key (solver files, grid, "
+                "loads, speeds, baseline hull) does not match"
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Execute or resume a multi-iteration recursive self-improvement campaign."""
     if search_loads not in SEARCH_LOADS:
@@ -401,6 +430,9 @@ def run(
         stop_min_gain_kn=stop_min_gain_kn,
         gate_relaxation=parsed_relaxation,
         search_loads=search_loads,
+        wave_guide=wave_guide,
+        reuse_lu=reuse_lu,
+        pose_guides_path=pose_guides,
     )
     try:
         result = run_campaign(cfg)
