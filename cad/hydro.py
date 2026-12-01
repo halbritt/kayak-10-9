@@ -138,15 +138,30 @@ def immersed_volume(V: np.ndarray, F: np.ndarray, heel: float = 0.0, trim: float
     return float((az * (((z0 + z1) + z2) / 3.0)).sum())
 
 
+def fast_volume_enabled() -> bool:
+    """Whether float_at's sinkage search reads ``immersed_volume`` (default) or ``immersed``.
+
+    On unless ``KAYAK109_HYDRO_FAST_VOLUME`` is ``0``, ``false``, ``no`` or ``off``. Any other value
+    that is not empty and not ``1``, ``true``, ``yes`` or ``on`` is an error.
+    """
+    raw = os.environ.get(FAST_VOLUME_ENV, "").strip().lower()
+    if raw in ("", "1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{FAST_VOLUME_ENV} must be 1 or 0, got {raw!r}")
+
+
 def float_at(V: np.ndarray, F: np.ndarray, mass: float, rho: float, cg: np.ndarray, heel: float = 0.0, free_trim: bool = True, trim: float = 0.0) -> dict:
     """Solve sinkage (and optional free trim) so displaced mass = mass and LCB = LCG.
 
-    With ``KAYAK109_HYDRO_FAST_VOLUME=1`` (opt-in) the sinkage search reads the volume from
-    ``immersed_volume``, which gives the same bits as ``immersed(...)["vol"]`` in about a fifth of
-    the time; the result is the same to the last bit.
+    The sinkage search reads the volume from ``immersed_volume``, which gives the same bits as
+    ``immersed(...)["vol"]`` in about a fifth of the time; the result is the same to the last bit.
+    This is the default since gates version 18 (opt-in before). ``KAYAK109_HYDRO_FAST_VOLUME=0``
+    (or ``false``, ``no``) turns it off and reads ``immersed(...)["vol"]`` instead.
     """
     vol0 = mass / rho
-    fast = os.environ.get(FAST_VOLUME_ENV, "").strip() in ("1", "true", "yes")
+    fast = fast_volume_enabled()
     corner = np.ascontiguousarray(np.asarray(F).T) if fast else None
 
     def volume(tr: float, h: float) -> float:

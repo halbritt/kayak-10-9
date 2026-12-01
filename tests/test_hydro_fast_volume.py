@@ -37,10 +37,23 @@ def test_immersed_volume_gives_the_bits_of_immersed(mesh) -> None:
 def test_float_at_with_the_fast_volume_is_the_same_to_the_last_bit(mesh, monkeypatch, heel) -> None:
     v, f = mesh
     cg = np.array([float(np.mean(v[:, 0])), 0.0, float(v[:, 2].min()) + 0.25])
-    monkeypatch.delenv(hydro.FAST_VOLUME_ENV, raising=False)
+    monkeypatch.setenv(hydro.FAST_VOLUME_ENV, "0")
     plain = hydro.float_at(v, f, 102.0, hydro.RHO_SEAWATER, cg, heel=heel)
-    monkeypatch.setenv(hydro.FAST_VOLUME_ENV, "1")
+    monkeypatch.delenv(hydro.FAST_VOLUME_ENV, raising=False)  # on by default
     fast = hydro.float_at(v, f, 102.0, hydro.RHO_SEAWATER, cg, heel=heel)
     for key in ("vol", "trim", "h", "GZ", "dx", "awp", "IT", "IL"):
         assert fast[key] == plain[key], key
     assert np.array_equal(fast["B"], plain["B"]) and np.array_equal(fast["tris"], plain["tris"])
+
+
+def test_the_fast_volume_is_on_by_default_and_the_switch_turns_it_off(monkeypatch) -> None:
+    monkeypatch.delenv(hydro.FAST_VOLUME_ENV, raising=False)
+    assert hydro.fast_volume_enabled()
+    for off in ("0", "false", "no", "OFF"):
+        monkeypatch.setenv(hydro.FAST_VOLUME_ENV, off)
+        assert not hydro.fast_volume_enabled()
+    monkeypatch.setenv(hydro.FAST_VOLUME_ENV, "1")
+    assert hydro.fast_volume_enabled()
+    monkeypatch.setenv(hydro.FAST_VOLUME_ENV, "maybe")
+    with pytest.raises(ValueError, match="must be 1 or 0"):
+        hydro.fast_volume_enabled()
