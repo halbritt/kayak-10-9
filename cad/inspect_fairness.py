@@ -120,6 +120,62 @@ def entry_readings(aft, y, spacing):
     return float(gap[deepest]), float(aft[start + deepest]), float(change[sharpest]), float(aft[sharpest])
 
 
+# Hollow depth is read where it is deepest (RSI gates version 17). The six waterlines 10 mm apart
+# that the pinch is read on miss it: on every hull measured the deepest hollow lies 54 to 56 mm
+# above the keel, and reads 0.2 to 0.4 mm more there than on the 50 and 60 mm waterlines. The
+# ladder below has a waterline every 2 mm, and the reading adds one 1 mm either side of the
+# deepest of them. The shells this is used on have a vertex row about every 4 mm of girth, so a
+# hollow cannot hide between waterlines 2 mm apart.
+ENTRY_HOLLOW_STEP_M = 0.002
+ENTRY_HOLLOW_REFINE_M = 0.001
+
+
+def entry_hollow_heights(lowest, highest, step=ENTRY_HOLLOW_STEP_M):
+    """Heights ``lowest``, ``lowest + step``, ... up to ``highest``, which is always included."""
+    count = int(np.floor((highest - lowest) / step + 1e-9))
+    heights = [round(lowest + i * step, 9) for i in range(count + 1)]
+    if highest - heights[-1] > 1e-9:
+        heights.append(float(highest))
+    return tuple(heights)
+
+
+def deepest_entry_hollow(depth_at, heights, refine=ENTRY_HOLLOW_REFINE_M):
+    """The deepest hollow over a ladder of waterlines: ``(depth_mm, height_m, aft_m)``.
+
+    ``depth_at(height)`` returns ``(hollow_depth_mm, hollow_aft_m)`` of the waterline at that
+    height above the keel (the first two values of ``entry_readings``). It is called for every
+    height of ``heights``, then ``refine`` below and above the deepest of them where that stays
+    inside the ladder. ``refine=0`` reads the ladder only.
+    """
+    best = None
+    for z in heights:
+        depth, aft = depth_at(z)
+        if best is None or depth > best[0]:
+            best = (float(depth), float(z), float(aft))
+    if best is None:
+        raise ValueError("no waterline height given")
+    if refine > 0.0:
+        centre = best[1]
+        for z in (centre - refine, centre + refine):
+            if min(heights) - 1e-12 <= z <= max(heights) + 1e-12:
+                depth, aft = depth_at(z)
+                if depth > best[0]:
+                    best = (float(depth), float(z), float(aft))
+    return best
+
+
+def entry_band_mesh(mesh, x_max, z_low, z_high):
+    """The faces of ``mesh`` that a waterline between ``z_low`` and ``z_high`` can cut forward of ``x_max``.
+
+    ``cut_line`` on this mesh returns the same values as on the whole shell for waterlines in
+    the band and stations up to ``x_max``; it has a few percent of the faces to go through.
+    """
+    tri = mesh.vertices[mesh.faces]
+    z = tri[:, :, 2]
+    keep = (z.min(axis=1) <= z_high) & (z.max(axis=1) >= z_low) & (tri[:, :, 0].min(axis=1) <= x_max)
+    return trimesh.Trimesh(vertices=mesh.vertices, faces=mesh.faces[keep], process=False)
+
+
 def section_curve(mesh, x):
     ring = max(mesh.section([1, 0, 0], [x, 0, 0]).discrete, key=len)[:, 1:]
     # Follow the closed section at equal arc intervals, starting at the keel.

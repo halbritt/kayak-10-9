@@ -3,8 +3,12 @@
 Each shell is either an outer-shell STL in metres (+X aft) or a hull JSON, which is meshed as
 rsi.evaluator meshes it (441 stations, 129 points per half section). The two gated readings,
 hollow depth and pinch, come from inspect_fairness.entry_readings, which states the stretch of
-each waterline they are read on (bow to mid-length, less the stem). The other columns are read on
-the pinch stretch and are for judging the limits:
+each waterline they are read on (bow to mid-length, less the stem). The pinch is the worst of
+six waterlines 10 mm apart. The hollow depth the gate reads (RSI gates version 17) is the deepest
+between the lowest and the highest of them, on waterlines 2 mm apart and 1 mm either side of the
+deepest (inspect_fairness.deepest_entry_hollow): the table gives it as ``deepest`` with its
+height above the keel, beside ``depth_mm``, the worst of the six waterlines, which is what gates
+version 16 read. The other columns are read on the pinch stretch and are for judging the limits:
 
 - turn_max: largest outward turn across adjoining 50 mm spans (positive = hollow);
 - chg100: largest change of turn between places 100 mm apart;
@@ -32,6 +36,9 @@ from inspect_fairness import (
     ENTRY_PINCH_START_AFT_M,
     ENTRY_STRING_START_AFT_M,
     cut_line,
+    deepest_entry_hollow,
+    entry_band_mesh,
+    entry_hollow_heights,
     entry_readings,
     string_gap,
     turn_change,
@@ -41,7 +48,8 @@ from inspect_fairness import (
 STEP_M = 0.002
 SPAN_M = 0.05
 HEIGHTS_M = (0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.1016, 0.13, 0.16)
-# Heights the RSI gates read (rsi.evaluator.ENTRY_HEIGHTS_M).
+# Heights the RSI pinch gate reads (rsi.evaluator.ENTRY_HEIGHTS_M). The hollow gate reads the
+# band between the lowest and the highest of them (rsi.evaluator.ENTRY_HOLLOW_BAND_M).
 GATED_HEIGHTS_M = (0.05, 0.06, 0.07, 0.08, 0.09, 0.1016)
 GAP_EDGE_MM = 0.005  # a hollow's length is measured where the string gap exceeds this
 
@@ -144,6 +152,16 @@ def inspect(mesh):
             where = key.rsplit("_", 1)[0] + "_aft_m"
             if where in lines[f"{z:g}"]:
                 worst[where] = lines[f"{z:g}"][where]
+    # The hollow where it is deepest, as rsi.evaluator reads it for the gate.
+    band = entry_band_mesh(mesh, float(x[-1]) + STEP_M, keel + GATED_HEIGHTS_M[0] - 1e-6, keel + GATED_HEIGHTS_M[-1] + 1e-6)
+
+    def hollow_at(z):
+        return entry_readings(aft, cut_line(band, x, [0, 1], keel + z), STEP_M)[:2]
+
+    depth, height, where = deepest_entry_hollow(hollow_at, entry_hollow_heights(GATED_HEIGHTS_M[0], GATED_HEIGHTS_M[-1]))
+    worst["deepest_hollow_mm"] = depth
+    worst["deepest_hollow_height_m"] = height
+    worst["deepest_hollow_aft_m"] = where
     return {"length_m": float(stern - bow), "gated_heights_worst": worst, "waterlines": lines}
 
 
@@ -171,6 +189,7 @@ def _fmt(v, nd=3):
 
 def _row(g):
     return (
+        f"{_fmt(g('deepest_hollow_mm'), 2)} {_fmt((g('deepest_hollow_height_m') or 0) * 1000 or None, 2)}  "
         f"{_fmt(g('hollow_depth_mm'), 2)}  {_fmt(g('hollow_depth_aft_m'), 2)}  {_fmt(g('hollow_length_m'), 2)}"
         f"  {_fmt(g('pinch_deg'), 2)}  {_fmt(g('pinch_aft_m'), 2)}  {_fmt(g('turn_change_100mm_deg'), 2)}"
         f"  {_fmt(g('outward_spike_deg'))}  {_fmt(g('turn_above_neighbours_deg'))}"
@@ -179,7 +198,7 @@ def _row(g):
     )
 
 
-COLUMNS = "depth_mm  @m  len_m  pinch   @m  chg100   spike  vs_nbr  turn_max   @m  old_entry old_fwd stem_mm"
+COLUMNS = "deepest @mm  depth_mm  @m  len_m  pinch   @m  chg100   spike  vs_nbr  turn_max   @m  old_entry old_fwd stem_mm"
 
 
 def print_report(label, report):
@@ -190,7 +209,7 @@ def print_report(label, report):
 
 
 def print_table(reports):
-    print("\nWorst reading over the gated waterlines (50 to 101.6 mm above the keel)")
+    print("\nWorst reading over the gated waterlines (50 to 101.6 mm above the keel); deepest: the hollow gate's reading")
     width = max(len(label) for label in reports) + 1
     print(f"{'hull':<{width}} {COLUMNS}")
     for label, rep in reports.items():
