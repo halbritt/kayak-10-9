@@ -6,6 +6,7 @@ from collections.abc import Iterator, Sequence
 import contextlib
 from dataclasses import asdict, dataclass, replace
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ from kayakgen.eval.resistance import resistance_curve
 from kayakgen.model.hull import Hull
 from kayakgen.services.evaluation import solve_target_draft
 
+from rsi import panel_batch as pb
 from rsi import panel_solver as ps
 from rsi.banded_solve import install_kayakgen_band_solve
 from rsi.baseline import (
@@ -68,6 +70,17 @@ SPEED_LOADS_LB = (225, 230, 265)
 OTHER_LOADS_MODES = ("solve", "if_gates_pass", "skip")
 HEEL_DEGS = (10, 20, 30)
 RESISTANCE_SPEEDS_KN = np.arange(3.5, 7.76, 0.25)
+# Speeds of the wave curve in the search's Tier 1 (gates version 18): 4.25 to 6.5 kn in steps of
+# 0.25 kn, the same numbers as those entries of RESISTANCE_SPEEDS_KN. The speeds at 40, 60, 90 and
+# 120 W of the baseline lie between 4.40 and 6.18 kn at every load. On 57 searched hulls the speed
+# tables and the objective from these ten speeds were the same to the last bit as from all
+# eighteen (2026-12-01, scripts/bench_wave_objective.py studies): the interpolation reads only the
+# two speeds that bracket each power. A hull whose speed at one of those powers lies outside them
+# is not measured (_speed_tables_from_waves); nothing is extrapolated. Verification and promotion
+# solve every speed of RESISTANCE_SPEEDS_KN (complete_deferred_panel_wave without wave_speeds_kn).
+SEARCH_WAVE_SPEEDS_KN = RESISTANCE_SPEEDS_KN[
+    (RESISTANCE_SPEEDS_KN > 4.25 - 1e-9) & (RESISTANCE_SPEEDS_KN < 6.5 + 1e-9)
+]
 POWER_LEVELS_W = (40.0, 60.0, 90.0, 120.0)
 KAYAKGEN_RES_SPEEDS_KN = np.array([4.5, 5.0, 5.5, 6.0, 6.2], dtype=float)
 TRANSITION_OFFSETS_M = [1.2, 1.0, 0.8, 0.6, 0.4, 0.2, 0.0, -0.2, -0.4]
@@ -702,6 +715,9 @@ def running_wave_drag(
     max_iterations: int = PANEL_WAVE_POSE_MAX_ITERATIONS,
     close_ny: int = ps.CLOSE_BOX_NY,
     close_nz: int = ps.CLOSE_BOX_NZ,
+    guide: Sequence[pb.PoseGuide] | None = None,
+    reuse_lu: bool = False,
+    stats: dict[str, Any] | None = None,
 ) -> list[RunningWave]:
     """Wave drag of a hull at its own running pose at each speed, read from the wave field.
 
@@ -710,49 +726,53 @@ def running_wave_drag(
     reading out. Everything the evaluator needs of the solver for the running pose goes through
     this one function.
 
-    It is written with one call after another: at each speed ``ps.solve_free`` sets the hull free
-    to sink and trim on ``cfg``, then ``ps.solve_wave_field`` solves the flow at the settled pose
-    once more with the solution kept, and ``ps.wave_drag`` reads it. Most of its time is host
-    work inside the pose iteration (measured 2026-11-30: 80 % of 90 s a hull, in
-    ``ps.hydrostatics``). It is not optimised here: a batched implementation that iterates all
-    speeds together on the GPU and reuses the last iterate's solution, with the same results, is
-    being built beside the solver, and its call replaces this body.
+    Since gates version 18 it calls ``rsi.panel_batch.running_wave_drag``, which iterates all
+    speeds at once (flow solves on CUDA streams, re-balance on host threads), finds the static pose
+    once and reads the wave field from the last pose's solution instead of solving that pose a
+    second time. Without ``guide`` and ``reuse_lu`` it gives, at every speed, the bits of the
+    per-speed calls of gates version 17 (``ps.solve_free``, then ``ps.solve_wave_field`` at the
+    settled pose and ``ps.wave_drag``; tests/test_panel_batch.py, tests/test_panel_batch_gpu.py).
+
+    ``guide``: one ``rsi.panel_batch.PoseGuide`` per speed (``build_pose_guides``). Each speed's
+    pose iteration then starts at the guide hull's pose and steps by Newton's method with its
+    derivative; the test for convergence is unchanged, so the result agrees with the unguided
+    one within the pose tolerance, not to the bit. Only the search passes it (gates version 18).
+    ``reuse_lu``: see ``rsi.panel_batch.running_wave_drag``; off by default.
+    ``stats``, when given, gets ``flow_solves`` and, when guided, ``guide_restarts``.
     """
+    curve = pb.running_wave_drag(
+        vertices,
+        faces,
+        [float(v) for v in speeds_mps],
+        cfg,
+        volume_m3=volume_m3,
+        vcg_m=vcg_m,
+        rho=rho,
+        backend=backend,
+        max_iterations=max_iterations,
+        close_ny=close_ny,
+        close_nz=close_nz,
+        guide=None if guide is None else list(guide),
+        reuse_lu=reuse_lu,
+    )
+    if stats is not None:
+        stats["flow_solves"] = int(curve.flow_solves)
+        if guide is not None:
+            stats["guide_restarts"] = int(curve.seconds.get("guide_restarts", 0))
     out: list[RunningWave] = []
-    for u in (float(v) for v in speeds_mps):
-        free = ps.solve_free(
-            vertices,
-            faces,
-            u,
-            cfg,
-            volume_m3=volume_m3,
-            vcg_m=vcg_m,
-            rho=rho,
-            backend=backend,
-            max_iterations=max_iterations,
-        )
-        drag: ps.WaveDrag | None = None
-        if free.pose_converged:
-            case = ps.solve_wave_field(
-                ps.pose_triangles(vertices, faces, free.h_m, free.trim_rad),
-                [u],
-                cfg,
-                rho=rho,
-                backend=backend,
-                h=free.h_m,
-                trim=free.trim_rad,
-            )
-            drag = ps.wave_drag(case, close_ny=close_ny, close_nz=close_nz)[0]
-            del case
+    for row in curve.rows:
+        res = row.result
+        converged = bool(res.pose_converged)
         out.append(
             RunningWave(
-                speed_mps=u,
-                pose_converged=bool(free.pose_converged),
-                pose_iterations=int(free.pose_iterations or 0),
-                h_m=float(free.h_m),
-                trim_rad=float(free.trim_rad),
-                sinkage_m=float(free.sinkage_m if free.sinkage_m is not None else math.nan),
-                drag=drag,
+                speed_mps=float(row.speed_mps),
+                pose_converged=converged,
+                pose_iterations=int(res.pose_iterations or 0),
+                h_m=float(res.h_m),
+                trim_rad=float(res.trim_rad),
+                sinkage_m=float(res.sinkage_m if res.sinkage_m is not None else math.nan),
+                # a speed whose pose did not settle is not measured: its last pose's reading is dropped
+                drag=row.drag if converged else None,
             )
         )
     return out
@@ -768,12 +788,16 @@ def _wave_term_on_backend(
     *,
     pose_max_iterations: int,
     close: dict[str, int],
+    guide: Sequence[pb.PoseGuide] | None = None,
+    reuse_lu: bool = False,
 ) -> dict[str, Any]:
     """Wave-field readings of one hull at one load on one backend: level pose and running pose.
 
     Level pose: the hull at its static waterplane, every speed from one assembly. Running pose:
-    ``running_wave_drag``. A speed whose running pose did not settle is not measured: its
-    readings are None, ``pose_converged`` says so, and no other value is put in its place.
+    ``running_wave_drag`` (with ``guide`` and ``reuse_lu``). A speed whose running pose did not
+    settle is not measured: its readings are None, ``pose_converged`` says so, and no other value
+    is put in its place. The record says how the running pose was found: ``guided``,
+    ``reuse_lu``, ``flow_solves`` (and ``guide_restarts`` when guided).
     """
     speeds = [float(u) for u in u_arr]
     h0 = ps.static_pose(V, F, volume, 0.0)
@@ -782,6 +806,7 @@ def _wave_term_on_backend(
     )
     level = ps.wave_drag(level_case, **close)
     del level_case
+    stats: dict[str, Any] = {}
     running = running_wave_drag(
         V,
         F,
@@ -792,6 +817,9 @@ def _wave_term_on_backend(
         rho=RHO_SEAWATER,
         backend=backend,
         max_iterations=pose_max_iterations,
+        guide=guide,
+        reuse_lu=reuse_lu,
+        stats=stats,
         **close,
     )
 
@@ -803,6 +831,9 @@ def _wave_term_on_backend(
     return {
         "speeds_kn": [u / ps.KN for u in speeds],
         "backend": backend,
+        "guided": guide is not None,
+        "reuse_lu": bool(reuse_lu),
+        **stats,
         "running": {
             **lists([r.drag for r in running]),
             "pose_converged": [bool(r.pose_converged) for r in running],
@@ -829,6 +860,8 @@ def solve_panel_wave_curve(
     backend: str = "auto",
     gpu_device: int | None = None,
     detail: dict[str, Any] | None = None,
+    guide: Sequence[pb.PoseGuide] | None = None,
+    reuse_lu: bool = False,
 ) -> tuple[np.ndarray, set[str]]:
     """Wave resistance of the Tier 1 wave term at each speed, and the backends that solved it.
 
@@ -849,7 +882,8 @@ def solve_panel_wave_curve(
 
     A hull the solver refuses, a measured reading that is not finite and positive and measured
     readings that disagree (PANEL_WAVE_MAX_READING_*) raise ValueError ``panel_wave_refused``.
-    With ``backend="auto"`` a GPU failure that is not a refusal (no room on the card, a CUDA
+    ``guide`` and ``reuse_lu`` go to ``running_wave_drag`` (the search passes the guide; gates
+    version 18). With ``backend="auto"`` a GPU failure that is not a refusal (no room on the card, a CUDA
     error) sends the whole load to the host, where it takes hours.
     """
     if len(grid_family) != 1:
@@ -881,12 +915,14 @@ def solve_panel_wave_curve(
             if bk == "cupy":
                 with _cupy_device_scope(gpu_device):
                     record = _wave_term_on_backend(
-                        V, F, volume, u_arr, cfg, bk, pose_max_iterations=pose_max_iterations, close=close
+                        V, F, volume, u_arr, cfg, bk, pose_max_iterations=pose_max_iterations, close=close,
+                        guide=guide, reuse_lu=reuse_lu,
                     )
             else:
                 with host_solve_threads(bk):
                     record = _wave_term_on_backend(
-                        V, F, volume, u_arr, cfg, bk, pose_max_iterations=pose_max_iterations, close=close
+                        V, F, volume, u_arr, cfg, bk, pose_max_iterations=pose_max_iterations, close=close,
+                        guide=guide, reuse_lu=reuse_lu,
                     )
             used_backends.add(bk)
             break
@@ -929,23 +965,258 @@ def solve_panel_wave_curve(
     return vals, used_backends
 
 
+def _speed_indices(speeds_kn: Sequence[float]) -> np.ndarray:
+    """Indices in RESISTANCE_SPEEDS_KN of ``speeds_kn``, which must be some of its entries, rising."""
+    want = np.asarray(speeds_kn, dtype=float)
+    idx = []
+    for kn in want:
+        hit = np.flatnonzero(np.abs(RESISTANCE_SPEEDS_KN - kn) < 1e-9)
+        if len(hit) != 1:
+            raise ValueError(f"wave curve speed {kn!r} kn is not one of RESISTANCE_SPEEDS_KN")
+        idx.append(int(hit[0]))
+    if len(idx) < 2 or any(b <= a for a, b in zip(idx, idx[1:])):
+        raise ValueError(f"wave curve speeds must be at least two rising entries of RESISTANCE_SPEEDS_KN, got {list(want)}")
+    return np.asarray(idx, dtype=int)
+
+
+def wave_term_not_full(metrics: CandidateMetrics) -> str | None:
+    """Why a hull's wave term is not the full, unguided one; None when it is.
+
+    The full wave term solves every speed of RESISTANCE_SPEEDS_KN with each speed's pose iteration
+    started at the static pose and fresh factorisations. Verification and promotion use only that
+    (gates version 18): metrics from the search (``SEARCH_WAVE_SPEEDS_KN``, pose guides) are
+    computed again there. Metrics without a panel-wave record (rejected before the wave solve, or
+    another wave model) have nothing to say here and give None.
+    """
+    for lb, rec in sorted((metrics.panel_wave_readings or {}).items()):
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("guided"):
+            return f"the {lb} lb wave curve was found with the search's pose guide"
+        if rec.get("reuse_lu"):
+            return f"the {lb} lb wave curve was solved with reused LU factors"
+        sp = rec.get("speeds_kn")
+        if sp is not None and (
+            len(sp) != len(RESISTANCE_SPEEDS_KN) or not np.allclose(np.asarray(sp, dtype=float), RESISTANCE_SPEEDS_KN, rtol=0.0, atol=1e-9)
+        ):
+            return f"the {lb} lb wave curve has the search's speeds ({float(sp[0]):.2f} to {float(sp[-1]):.2f} kn, {len(sp)} speeds)"
+    return None
+
+
+POSE_GUIDES_VERSION = 1
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def pose_guide_key(baseline: BaselineReference, loads: Sequence[int], speeds_kn: Sequence[float]) -> dict[str, Any]:
+    """Everything that decides the pose guides of a campaign (``build_pose_guides``).
+
+    The solver files (rsi/panel_solver.py and rsi/panel_batch.py), the wave term's grid and
+    settings in the baseline reference, the loads and speeds, and the baseline hull. Guides kept
+    with a campaign whose key differs from this are built again (``load_or_build_pose_guides``).
+    """
+    pw = baseline.panel_wave
+    if pw is None:
+        raise ValueError("the baseline reference has no panel wave term: there is nothing to guide")
+    here = Path(__file__).resolve().parent
+    return {
+        "version": POSE_GUIDES_VERSION,
+        "panel_solver_sha256": _file_sha256(here / "panel_solver.py"),
+        "panel_batch_sha256": _file_sha256(here / "panel_batch.py"),
+        "grid_family": [list(g) for g in pw.grid_family],
+        "precision": pw.precision,
+        "linearisation": pw.linearisation,
+        "lowpass": float(pw.lowpass),
+        "quadrature": None if pw.quadrature is None else dict(pw.quadrature),
+        "pose_max_iterations": int(pw.pose_max_iterations),
+        "mesh_resolution": list(pw.mesh_resolution),
+        "loads": sorted(int(lb) for lb in loads),
+        "speeds_kn": [float(v) for v in speeds_kn],
+        "baseline_design_hash": baseline.design_hash,
+        "baseline_hull_sha256": hashlib.sha256(baseline.hull.model_dump_json().encode()).hexdigest(),
+    }
+
+
+@dataclass(frozen=True)
+class PoseGuides:
+    """The pose guides of a campaign (gates version 18): per load, one ``rsi.panel_batch.PoseGuide``
+    per speed, made from the baseline hull by ``build_pose_guides``.
+
+    ``key`` is ``pose_guide_key`` of what they were made from; ``backend`` and ``seconds`` are for
+    the record.
+    """
+
+    key: dict[str, Any]
+    by_load: dict[int, tuple[pb.PoseGuide, ...]]
+    backend: str = ""
+    seconds: float = 0.0
+
+    def for_load(self, lb: int, speeds_kn: Sequence[float]) -> list[pb.PoseGuide]:
+        """The guides of load ``lb`` at ``speeds_kn``, in that order. ValueError when one is missing."""
+        guides = self.by_load.get(int(lb))
+        if guides is None:
+            raise ValueError(f"no pose guide for {int(lb)} lb (the guides hold {sorted(self.by_load)} lb)")
+        out = []
+        for kn in speeds_kn:
+            u = float(kn) * ps.KN
+            hit = [g for g in guides if abs(g.speed_mps - u) <= 1e-9 * max(abs(u), 1.0)]
+            if len(hit) != 1:
+                raise ValueError(f"no pose guide for {float(kn):.2f} kn at {int(lb)} lb")
+            out.append(hit[0])
+        return out
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "backend": self.backend,
+            "seconds": self.seconds,
+            "by_load": {str(lb): [g.to_dict() for g in gs] for lb, gs in sorted(self.by_load.items())},
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "PoseGuides":
+        return cls(
+            key=dict(raw["key"]),
+            by_load={int(lb): tuple(pb.PoseGuide.from_dict(g) for g in gs) for lb, gs in raw["by_load"].items()},
+            backend=str(raw.get("backend", "")),
+            seconds=float(raw.get("seconds", 0.0)),
+        )
+
+
+def build_pose_guides(
+    baseline: BaselineReference,
+    work_dir: Path,
+    loads: Sequence[int],
+    speeds_kn: Sequence[float],
+    *,
+    backend: str = "auto",
+    gpu_device: int | None = None,
+) -> PoseGuides:
+    """Pose guides of the baseline hull at ``loads`` and ``speeds_kn`` (``rsi.panel_batch.pose_guide``).
+
+    The baseline is meshed as every hull is (``prepare_tier0_tier1_cpu``) and solved on the wave
+    term's grid and settings of the reference. For each load and speed: its converged running
+    pose (unguided), and the derivative of the re-balanced pose with respect to the pose solved,
+    by central differences (four more flow solves a speed), with which a like hull's iteration
+    takes Newton steps. A baseline speed whose pose does not converge is an error.
+    """
+    pw = baseline.panel_wave
+    if pw is None:
+        raise ValueError("the baseline reference has no panel wave term: there is nothing to guide")
+    t0 = time.monotonic()
+    _, state = prepare_tier0_tier1_cpu(
+        baseline.hull, Path(work_dir), baseline, defer_panel_wave=True, include_michell=False, mesh_resolution=tuple(pw.mesh_resolution)
+    )
+    if state is None:
+        raise RuntimeError("the baseline hull did not reach the wave solve; no pose guide can be made")
+    V, F, _ = state
+    cfg = wave_term_config(
+        pw.grid_family[0], precision=pw.precision, linearisation=pw.linearisation, lowpass=pw.lowpass, quadrature=pw.quadrature
+    )
+    dev_idx = 0 if gpu_device is None else int(gpu_device)
+    bk = ("cupy" if _cupy_usable(dev_idx) else "numpy") if backend == "auto" else backend
+    u = [float(kn) * ps.KN for kn in speeds_kn]
+    by_load: dict[int, tuple[pb.PoseGuide, ...]] = {}
+    scope = _cupy_device_scope(gpu_device) if bk == "cupy" else host_solve_threads(bk)
+    with scope:
+        for lb in sorted(int(x) for x in loads):
+            by_load[lb] = tuple(
+                pb.pose_guide(
+                    V,
+                    F,
+                    u,
+                    cfg,
+                    volume_m3=lb * LB_TO_KG / RHO_SEAWATER,
+                    vcg_m=float(np.asarray(V)[:, 2].min()) + KG_M,
+                    rho=RHO_SEAWATER,
+                    backend=bk,
+                    max_iterations=int(pw.pose_max_iterations),
+                )
+            )
+    if bk == "cupy":
+        _free_cupy_pool(gpu_device)
+    return PoseGuides(
+        key=pose_guide_key(baseline, loads, speeds_kn), by_load=by_load, backend=bk, seconds=round(time.monotonic() - t0, 1)
+    )
+
+
+def load_or_build_pose_guides(
+    path: Path,
+    baseline: BaselineReference,
+    work_dir: Path,
+    loads: Sequence[int],
+    speeds_kn: Sequence[float],
+    *,
+    backend: str = "auto",
+    gpu_device: int | None = None,
+) -> tuple[PoseGuides, str]:
+    """The campaign's pose guides from ``path``, built afresh when the file is missing or its key differs.
+
+    Returns the guides and what happened: ``"loaded"``, ``"built: no guide file"``, or
+    ``"rebuilt: <keys> changed"`` (the stored guides were made from another solver, grid,
+    load set, speed set or baseline hull). A file that cannot be read is rebuilt too. The file is
+    written whole (temporary file and rename), so campaigns that share it read either the old
+    guides or the new ones.
+    """
+    path = Path(path)
+    want = pose_guide_key(baseline, loads, speeds_kn)
+    status = "built: no guide file"
+    if path.is_file():
+        try:
+            stored = PoseGuides.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        except Exception as exc:  # noqa: BLE001 - an unreadable file is replaced
+            status = f"rebuilt: the guide file could not be read ({type(exc).__name__}: {exc})"
+        else:
+            changed = sorted(k for k in set(want) | set(stored.key) if want.get(k) != stored.key.get(k))
+            if not changed:
+                return stored, "loaded"
+            status = f"rebuilt: {', '.join(changed)} changed"
+    guides = build_pose_guides(baseline, work_dir, loads, speeds_kn, backend=backend, gpu_device=gpu_device)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")  # several campaigns may share one file
+    tmp.write_text(json.dumps(guides.to_dict(), indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return guides, status
+
+
 def wave_model_name(pw: PanelWaveReference) -> str:
     """Name of the wave term in a hull's metrics, for example ``panel_dawson_wave_field_running_wf60``."""
     return f"panel_{pw.linearisation}_{pw.reading}_{pw.pose}_{pw.grid_name}"
 
 
 def _speed_tables_from_waves(
-    rf_arr: np.ndarray, rw_arr: np.ndarray, u_arr: np.ndarray, lb: int
+    rf_arr: np.ndarray,
+    rw_arr: np.ndarray,
+    u_arr: np.ndarray,
+    lb: int,
+    speeds_kn: np.ndarray = RESISTANCE_SPEEDS_KN,
 ) -> tuple[dict[int, float], dict[int, float]]:
-    """Speed at each power of POWER_LEVELS_W from friction and wave drag at RESISTANCE_SPEEDS_KN.
+    """Speed at each power of POWER_LEVELS_W from friction and wave drag at ``speeds_kn``.
+
+    ``rf_arr``, ``rw_arr`` and ``u_arr`` (the same speeds in m/s) are given at each of
+    ``speeds_kn``: RESISTANCE_SPEEDS_KN, or the search's SEARCH_WAVE_SPEEDS_KN.
 
     A NaN in ``rw_arr`` is a speed that was not measured (its running pose did not settle). The
     speed at a power is interpolated between the two speeds whose power brackets it. If a speed
     that this interpolation reads is not measured, the hull cannot be scored: ValueError naming
     the speed and the power. A speed that no power level reads may be missing; the curve must
     still rise through every measured speed.
+
+    A power outside the curve, below the power of its slowest measured speed or above that of its
+    fastest, is not measured either (gates version 18): ValueError naming the load, the power and
+    the speed it lies beyond. Nothing is extrapolated. (Up to gates version 17 ``np.interp`` would
+    have returned the end speed of the curve there, silently; on the 3.5 to 7.75 kn curve of those
+    versions no hull came near either end.)
     """
+    speeds_kn = np.asarray(speeds_kn, dtype=float)
     rw = np.asarray(rw_arr, dtype=float)
+    if not (len(speeds_kn) == len(rw) == len(rf_arr) == len(u_arr)):
+        raise ValueError(
+            f"speed tables at {lb} lb: {len(speeds_kn)} speeds but {len(rf_arr)} friction, {len(rw)} wave "
+            f"and {len(u_arr)} speed values"
+        )
     ok = np.isfinite(rw)
     idx = np.flatnonzero(ok)
     if len(idx) < 2:
@@ -962,11 +1233,19 @@ def _speed_tables_from_waves(
         missing = [k for k in range(lo, hi) if not ok[k]]
         if missing:
             raise ValueError(
-                f"wave drag not measured at {RESISTANCE_SPEEDS_KN[missing[0]]:.2f} kn at {lb} lb (the running "
+                f"wave drag not measured at {speeds_kn[missing[0]]:.2f} kn at {lb} lb (the running "
                 f"pose did not settle), and the speed at {int(p)} W is read from it"
             )
+        if p < pwr_w[idx[0]] or p > pwr_w[idx[-1]]:
+            side, end = ("below", idx[0]) if p < pwr_w[idx[0]] else ("above", idx[-1])
+            raise ValueError(
+                f"speed not measured at {lb} lb: the speed at {int(p)} W lies {side} {speeds_kn[end]:.2f} kn, "
+                f"the {'slowest' if side == 'below' else 'fastest'} speed of the wave curve "
+                f"({speeds_kn[idx[0]]:.2f} to {speeds_kn[idx[-1]]:.2f} kn, {pwr_w[idx[0]]:.1f} to "
+                f"{pwr_w[idx[-1]]:.1f} W); it is not extrapolated"
+            )
     exact_tbl = {
-        int(p): float(np.interp(p, pwr_w[idx], RESISTANCE_SPEEDS_KN[idx]))
+        int(p): float(np.interp(p, pwr_w[idx], speeds_kn[idx]))
         for p in POWER_LEVELS_W
     }
     return {int(p): round(val, 2) for p, val in exact_tbl.items()}, exact_tbl
@@ -988,6 +1267,9 @@ def prepare_tier0_tier1_cpu(
     include_michell: bool = True,
     skip_tier0_hydro_gz: bool = False,
     panel_other_loads: str = "solve",
+    wave_speeds_kn: Sequence[float] | None = None,
+    pose_guides: "PoseGuides | None" = None,
+    reuse_lu: bool = False,
 ) -> tuple[CandidateMetrics, tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]] | None]:
     """Run CPU Tier 0/1 geometry, hydrostatics, stability, friction, and Michell evaluation.
 
@@ -995,8 +1277,9 @@ def prepare_tier0_tier1_cpu(
     ``(partial_metrics, (V, F, rf_by_load))`` so a single parent process can finish the
     panel-solver solves on GPU without creating multiple CUDA contexts.
 
-    ``panel_other_loads`` is passed to complete_deferred_panel_wave when the panel solve runs
-    here (``defer_panel_wave=False``); see there.
+    ``panel_other_loads``, ``wave_speeds_kn``, ``pose_guides`` and ``reuse_lu`` are passed to
+    complete_deferred_panel_wave when the panel solve runs here (``defer_panel_wave=False``);
+    see there.
     """
     base_floors = getattr(baseline, "floors", None) if baseline is not None else None
     base_225 = baseline.loads.get(225) if baseline is not None else None
@@ -1530,6 +1813,9 @@ def prepare_tier0_tier1_cpu(
         gpu_device=gpu_device,
         other_loads=panel_other_loads,
         gate_relaxation=gate_relaxation,
+        wave_speeds_kn=wave_speeds_kn,
+        pose_guides=pose_guides,
+        reuse_lu=reuse_lu,
     ), None
 
 
@@ -1544,8 +1830,20 @@ def complete_deferred_panel_wave(
     gpu_device: int | None = None,
     other_loads: str = "solve",
     gate_relaxation: Any | None = None,
+    wave_speeds_kn: Sequence[float] | None = None,
+    pose_guides: "PoseGuides | None" = None,
+    reuse_lu: bool = False,
 ) -> CandidateMetrics:
     """Finish panel-solver wave drag and speed tables on a CPU-prepared candidate.
+
+    Wave curve (gates version 18). By default every speed of the reference
+    (RESISTANCE_SPEEDS_KN) is solved and each speed's pose iteration starts at the static pose:
+    the full, unguided wave term, which the baseline reference, verification and promotion use.
+    The search passes ``wave_speeds_kn=SEARCH_WAVE_SPEEDS_KN`` (a subset of RESISTANCE_SPEEDS_KN;
+    the friction curve is read at the same speeds) and ``pose_guides`` (``build_pose_guides``),
+    which start and step each speed's pose iteration from the baseline's; ``reuse_lu`` is the
+    solver's option of that name. The record of each load (``panel_wave_readings``) says which
+    was used (``speeds_kn``, ``guided``, ``reuse_lu``), and ``wave_term_not_full`` reads it.
 
     ``other_loads`` says what happens to the loads of SPEED_LOADS_LB that no gate reads (those
     not in rsi.gates.GATED_LOADS_LB: 230 and 265 lb). Only candidate evaluation in
@@ -1569,6 +1867,11 @@ def complete_deferred_panel_wave(
     if not metrics.valid or metrics.skip_resistance or baseline.panel_wave is None:
         return metrics
     pw_ref = baseline.panel_wave
+    if wave_speeds_kn is None:
+        sel = np.arange(len(RESISTANCE_SPEEDS_KN))
+    else:
+        sel = _speed_indices(wave_speeds_kn)
+    curve_kn = RESISTANCE_SPEEDS_KN[sel]
     t0 = time.monotonic()
     solve_s = 0.0
 
@@ -1590,11 +1893,13 @@ def complete_deferred_panel_wave(
         try:
             if not np.array_equal(np.asarray(pw_ref.speeds_kn, dtype=float), RESISTANCE_SPEEDS_KN):
                 raise ValueError("baseline panel wave reference is not on RESISTANCE_SPEEDS_KN")
-            u_arr = RESISTANCE_SPEEDS_KN * ps.KN
+            u_arr = curve_kn * ps.KN
             for lb in loads:
-                rf_arr = rf_by_load.get(lb)
-                if rf_arr is None:
+                rf_full = rf_by_load.get(lb)
+                if rf_full is None:
                     raise ValueError(f"missing local-friction curve for {lb} lb")
+                rf_arr = np.asarray(rf_full, dtype=float)[sel]
+                guide = None if pose_guides is None else pose_guides.for_load(lb, curve_kn)
                 if (pw_ref.reading, pw_ref.pose) != (PANEL_WAVE_READING, PANEL_WAVE_POSE):
                     raise ValueError(
                         f"baseline panel wave reference asks for reading {pw_ref.reading!r} in pose "
@@ -1615,11 +1920,13 @@ def complete_deferred_panel_wave(
                     backend=panel_backend,
                     gpu_device=gpu_device,
                     detail=detail,
+                    guide=guide,
+                    reuse_lu=reuse_lu,
                 )
                 used_backends.update(bk)
                 if detail:
                     readings[lb] = detail
-                tables[lb] = _speed_tables_from_waves(rf_arr, rw_panel, u_arr, lb)
+                tables[lb] = _speed_tables_from_waves(rf_arr, rw_panel, u_arr, lb, curve_kn)
                 if lb == 225:
                     panel_rw_225 = tuple(float(x) if math.isfinite(x) else None for x in rw_panel)
         except Exception as exc:  # noqa: BLE001
@@ -1701,11 +2008,16 @@ def evaluate_tier0_tier1(
     include_michell: bool = True,
     skip_tier0_hydro_gz: bool = False,
     panel_other_loads: str = "solve",
+    wave_speeds_kn: Sequence[float] | None = None,
+    pose_guides: "PoseGuides | None" = None,
+    reuse_lu: bool = False,
 ) -> CandidateMetrics:
     """Evaluate a candidate Hull using kayakgen (Tier 0) and SculptedKayakSurface (Tier 1).
 
     Every load is solved unless ``panel_other_loads`` says otherwise (see
-    complete_deferred_panel_wave); only the campaign's candidate evaluation sets it.
+    complete_deferred_panel_wave); only the campaign's candidate evaluation sets it. The same
+    holds for ``wave_speeds_kn``, ``pose_guides`` and ``reuse_lu``: by default the wave term is the
+    full, unguided one (every speed of RESISTANCE_SPEEDS_KN), which verification and promotion use.
     """
     metrics, state = prepare_tier0_tier1_cpu(
         hull,
@@ -1735,6 +2047,9 @@ def evaluate_tier0_tier1(
         gpu_device=gpu_device,
         other_loads=panel_other_loads,
         gate_relaxation=gate_relaxation,
+        wave_speeds_kn=wave_speeds_kn,
+        pose_guides=pose_guides,
+        reuse_lu=reuse_lu,
     )
 
 
