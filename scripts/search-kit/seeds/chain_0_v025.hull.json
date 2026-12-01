@@ -1,0 +1,195 @@
+{
+  "schema_version": "1",
+  "name": "Sporty tourer deck study",
+  "length_m": 5.47,
+  "beam_oa_m": 0.498,
+  "beam_wl_m": 0.498,
+  "draft_m": 0.103,
+  "deck_height_m": 0.19,
+  "Cp": 0.58,
+  "Cm": 0.6666666666666666,
+  "deck_flatness": 8.0,
+  "center_box_ratio": 0.0,
+  "bow_rake": 1.0,
+  "stern_rake": 1.0,
+  "LCB_frac": 0.5,
+  "rocker_bow_m": 0.0,
+  "rocker_stern_m": 0.0,
+  "geometry_kind": "distribution_v2",
+  "distribution_v2": {
+    "schema_version": "1",
+    "waterline_half_breadth": {
+      "schema_version": "1",
+      "kind": "polynomial",
+      "coefficients": [
+        0.25022426433664746,
+        0.04950671070560443,
+        -0.23195953315,
+        -0.051992230675,
+        -0.018264731186647464,
+        0.0024855199693955693
+      ]
+    },
+    "draft_profile": {
+      "schema_version": "1",
+      "kind": "polynomial",
+      "coefficients": [
+        0.103,
+        -0.0009362328851157364,
+        -0.05348869917467443
+      ]
+    },
+    "section_area_curve": {
+      "schema_version": "1",
+      "kind": "polynomial",
+      "coefficients": [
+        0.0
+      ]
+    },
+    "deck_freeboard": {
+      "schema_version": "1",
+      "kind": "key_points",
+      "knots": [
+        [
+          -1.0,
+          0.234
+        ],
+        [
+          -0.75,
+          0.225
+        ],
+        [
+          -0.45,
+          0.226
+        ],
+        [
+          -0.26,
+          0.219
+        ],
+        [
+          -0.08,
+          0.184
+        ],
+        [
+          0.08,
+          0.152
+        ],
+        [
+          0.24,
+          0.134
+        ],
+        [
+          0.55,
+          0.132
+        ],
+        [
+          0.82,
+          0.13
+        ],
+        [
+          1.0,
+          0.115
+        ]
+      ]
+    },
+    "rocker": {
+      "schema_version": "1",
+      "kind": "polynomial",
+      "coefficients": [
+        0.0,
+        0.0,
+        0.0070203142,
+        0.0016760007000000002
+      ]
+    },
+    "rocker_bow_m": 0.0,
+    "rocker_stern_m": 0.0,
+    "lcb_target_frac": 0.5,
+    "max_beam_position_frac": 0.5,
+    "cross_section_family": "round",
+    "deadrise_deg": 0.0,
+    "chine_radius_m": 0.02,
+    "bow_flare_deg": 8.0,
+    "multi_chine_count": 2,
+    "topsides": {
+      "sheer_beam_ratio": 1.0,
+      "sheer_height_frac": {
+        "schema_version": "1",
+        "kind": "key_points",
+        "knots": [
+          [
+            -1.0,
+            0.76
+          ],
+          [
+            -0.45,
+            0.72
+          ],
+          [
+            -0.25,
+            0.74
+          ],
+          [
+            0.05,
+            0.83
+          ],
+          [
+            0.25,
+            0.88
+          ],
+          [
+            0.75,
+            0.89
+          ],
+          [
+            1.0,
+            0.88
+          ]
+        ]
+      },
+      "sheer_plan": {
+        "max_half_breadth_m": 0.285,
+        "max_position_xi": 0.3963199566,
+        "forward_exponent": 1.4901655204,
+        "aft_exponent": 1.9901395553
+      },
+      "deck_crown_exponent": {
+        "schema_version": "1",
+        "kind": "ramp",
+        "forward": 2.6928161712,
+        "aft": 9.7295472683,
+        "forward_xi": -0.35,
+        "aft_xi": 0.2
+      },
+      "shoulder_round_m": 0.0681255651,
+      "bilge_round_m": {
+        "schema_version": "1",
+        "kind": "ramp",
+        "forward": 0.0736623190222393,
+        "aft": 0.0173606701,
+        "forward_xi": -0.4948453504,
+        "aft_xi": 0.1220298969
+      }
+    },
+    "section_side_exponent": {
+      "schema_version": "1",
+      "kind": "ramp",
+      "forward": 1.9054541819462647,
+      "aft": 1.050043647525,
+      "forward_xi": -0.488910473788639,
+      "aft_xi": 0.75
+    },
+    "surface_fairing": {
+      "longitudinal_spans": 12,
+      "transverse_spans": 22,
+      "fit_stations": 441,
+      "fit_half_girth_points": 129,
+      "end_preserve_m": 0.25,
+      "end_blend_m": 0.35,
+      "boundary_preserve_frac": 0.12,
+      "beam_control_draft_m": 0.1016,
+      "target_beam_m": 0.49971653976222286
+    }
+  },
+  "hull_class": "sea_kayak"
+}

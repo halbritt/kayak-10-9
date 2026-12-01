@@ -1,0 +1,55 @@
+{
+ "_note": "Host profiles of start.sh. Each run is one seed chain: one `rsi run` per stage with WORKERS evaluation workers and KAYAK_RSI_GPU_PANEL_PROCS solver processes (1: the run's own process solves). Wave-stage throughput below is rsi.evaluator.complete_deferred_panel_wave as the search runs it (225 lb, ten speeds, pose guides, level pose included), 32 searched hulls, 2026-12-01; the gates-17 path did 92 hulls/h with 4 processes on the 3090.",
+ "peecee": {
+  "host": "peecee-wsl: i9-12900KS 24 threads, RTX 3090 Ti 24 GiB of which about 13 GiB free (the Windows host's own GPU users hold about 11 GiB)",
+  "runs": 2,
+  "workers_per_run": 12,
+  "population": 24,
+  "solver_procs_per_run": 1,
+  "gpus": "0",
+  "cupy_cap_gib_per_process": 5,
+  "streams": 2,
+  "needs_free_gib": 12,
+  "why": "two solver processes fit the free memory (about 5 GiB each at 60 stations with two solves in flight); two chains interleave their CPU and GPU phases",
+  "measured": {
+   "wave_stage_hulls_per_h": {
+    "1 process, reuse_lu": 829,
+    "2 processes, reuse_lu": 1302,
+    "2 processes, fresh LU": 1213
+   },
+   "card": "13.7 GiB free, Windows host's users on the card",
+   "campaign_rehearsal": "2026-12-01 05:38-06:00 PST, this profile (2 runs x 12 workers, 1 solver process each, 5 iterations a stage, 13.7 GiB free): 720 hulls in 20.2 min = 2,135 hulls/h, 263 reached the wave solve (780/h) and all of them passed every gate (36.5 % of hulls); GPU 46 % busy (whole card), load average about 7 of 24 threads; baseline scored 0.0 against itself; best +0.00243 kn after 3 stages; killed at 05:49:50 with stop.sh (GPU back to the Windows host's 10.8 GiB at once) and started again: arm_strict_r1 stage 2 resumed from its checkpoint, no candidate twice, no iteration gap. Both the card and the CPU had room: a third run would need a solver-memory cap near 4 GiB to fit (not tried)"
+  }
+ },
+ "proximal": {
+  "host": "proximal: i5-11400F 12 threads shared (8 at most, pinned to 0-7), RTX 3090 24 GiB when the local LLM service is not loaded",
+  "runs": 1,
+  "workers_per_run": 6,
+  "population": 24,
+  "solver_procs_per_run": 2,
+  "gpus": "0",
+  "cupy_cap_gib_per_process": 5,
+  "streams": 2,
+  "needs_free_gib": 14,
+  "env": {
+   "CUDA_PATH": "/usr/local/cuda-12.8"
+  },
+  "why": "the GPU is normally held by llama-27b; start.sh refuses unless 14 GiB are free and never touches the service. CPU-bound at 8 threads",
+  "measured": {
+   "wave_stage_hulls_per_h": {
+    "2 processes": 1427,
+    "3 processes": 1665,
+    "3 processes, reuse_lu": 1929,
+    "4 processes": "1721 / 1755 / 1766",
+    "4 processes, reuse_lu": "1967 / 1784 / 1864"
+   },
+   "campaign_rehearsal": "profile proximal, 1 run x 6 workers on 8 threads, 4 iterations a stage: 192 hulls in 7.6 min (about 1,500 hulls/h, CPU-bound), 32 % reached the wave solve and all of those passed, GPU 20 % busy; stage 2 killed mid-stage and resumed"
+  }
+ },
+ "rented": {
+  "host": "a rented node, whatever it has: one GPU or several, any thread count",
+  "settings": "derived on the node by node_profile.py from its threads, memory and the free memory of every GPU (run it there to see them); RUNS_OVERRIDE=n asks for n chains",
+  "why": "the node that can be had changes from day to day, so nothing about it is written down here. The start is 12 threads and one solver process per chain and at most 4 chains per GPU, the shape rehearsed on peecee-wsl. That start is safe, not best: rehearse.sh measures the load average and GPU use, and rehearsal_report.py says how many chains the node has room for.",
+  "measured": "nothing yet on a rented GPU node. For scale: 4 solver processes on an RTX 3090 do about 1,900 wave solves/h, and about a third of the hulls of a search reach the wave solve."
+ }
+}

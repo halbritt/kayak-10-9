@@ -1,0 +1,4 @@
+{
+ "_note": "Deep search on wave drag under gates version 18 (gates-17 objective: wave-field reading in the running pose on grid wf60, friction no credit / full debit, hollow at its deepest <= 0.75 mm, pinch 0.35 deg; search Tier 1 on 4.25-6.5 kn with the baseline's Newton pose guide). One arm, no relaxation: every hull that passes is promotable. Each run is one seed chain; chain k starts from seeds/chain_<k mod n>.hull.json.",
+ "arms": [ {"name": "strict", "relax": {}} ]
+}
