@@ -240,7 +240,7 @@ def test_report_reads_the_containers_own_cpu_time_and_leaves_out_the_start_up(tm
     out = _rehearsal(tmp_path, samples)
     assert "8.0 threads busy (CPU time used)" in out
     assert "GPU busy 50 %" in out
-    assert "(7 samples, start-up left out)" in out  # 1200..1600 and 1800..2200; 1000, 1100, 1700 are start-up
+    assert "(10 samples, start-up left out)" in out  # 1200..1600 and 1800..2200; 1000, 1100, 1700 are start-up
 
 
 def test_report_falls_back_to_the_load_average_and_says_so(tmp_path):
