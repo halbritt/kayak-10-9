@@ -364,7 +364,10 @@ def test_the_campaign_guides_its_candidates_and_not_its_baseline(
     assert (prov["wave_guide"], prov["reuse_lu"]) == (True, True)
     rows = [json.loads(ln) for ln in (work / "ledger.jsonl").read_text().splitlines() if ln.strip()]
     base_row = next(r for r in rows if r["candidate_id"] == "baseline")
-    assert base_row["gate_report"]["objectives"]["speed_gain_kn"] == 0.0
+    # The baseline's stored speed table was computed on another host: the same stored curve and
+    # friction give it to the bit on peecee-wsl and 2.1e-12 kn away on proximal (both at 10 and at
+    # 18 speeds, which agree to the bit there), as the friction parts do in test_rsi_objective_v17.
+    assert base_row["gate_report"]["objectives"]["speed_gain_kn"] == pytest.approx(0.0, abs=1e-9)
 
     # --no-wave-guide: nothing is guided
     calls.clear()
