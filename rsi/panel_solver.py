@@ -1121,6 +1121,119 @@ def _lateral_lowpass(xp: Any, f: Any, order: int) -> Any:
     return out
 
 
+# The free-surface operator of solve_fixed in one float32 pass: each thread makes one element of
+# ca * d_xi(f) + cb * d_eta(f) + cc * f [+ coef * lateral_lowpass(f)] from the neighbours of that
+# element in f, with the arithmetic of the array operations of _d_xi, _d_eta and _lateral_lowpass,
+# operation for operation and in their order (implicit FMA off). The array operations make a
+# dozen whole-matrix temporaries and some forty passes over a matrix of 36 million numbers at 60
+# stations; this reads f once and writes the result once. The low-pass is rebuilt at each element
+# from the 2 * order / 2 + 1 values around it across the rows. tests/test_panel_solver_gpu.py
+# compares it with the array operations bit for bit.
+_GPU_FS_OPERATOR_SOURCE = r"""
+#define MAXR 4
+extern "C" __global__ void fs_operator(const float* f, const float* ca, const float* cb,
+        const float* cc, const float* coef, int nxf, int ny, int n, int half_order, float* out) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= (size_t)nxf * ny * n) return;
+    size_t c = index % n;
+    size_t row = index / n;
+    int j = (int)(row % ny);
+    int i = (int)(row / ny);
+    size_t si = (size_t)ny * n;  // step along the grid lines
+    const float* p = f + index;
+    float dxi;
+    if (i >= 3) {
+        dxi = 10.0f*p[0] - 15.0f*p[-(ptrdiff_t)si];
+        dxi = dxi + 6.0f*p[-2*(ptrdiff_t)si];
+        dxi = (dxi - p[-3*(ptrdiff_t)si]) / 6.0f;
+    } else if (i == 2) {
+        dxi = 1.5f*p[0] - 2.0f*p[-(ptrdiff_t)si];
+        dxi = dxi + 0.5f*p[-2*(ptrdiff_t)si];
+    } else if (i == 1) {
+        dxi = p[0] - p[-(ptrdiff_t)si];
+    } else {
+        dxi = 0.0f;
+    }
+    float deta;
+    if (j == 0) {
+        deta = -1.5f*p[0] + 2.0f*p[n];
+        deta = deta - 0.5f*p[2*n];
+    } else if (j == ny - 1) {
+        deta = 1.5f*p[0] - 2.0f*p[-(ptrdiff_t)n];
+        deta = deta + 0.5f*p[-2*(ptrdiff_t)n];
+    } else {
+        deta = 0.5f*(p[n] - p[-(ptrdiff_t)n]);
+    }
+    float acc = ca[row]*dxi;
+    acc = acc + cb[row]*deta;
+    acc = acc + cc[row]*p[0];
+    if (half_order > 0) {
+        // w[k] holds row j - half_order + k of the current level, where that row exists
+        float w[2*MAXR + 1];
+        int r = half_order;
+        #pragma unroll
+        for (int k = 0; k < 2*MAXR + 1; ++k) {
+            int m = j - r + k;
+            if (k <= 2*r && m >= 0 && m < ny) w[k] = p[(ptrdiff_t)(m - j) * n];
+        }
+        for (int level = 1; level <= r; ++level) {
+            float nw[2*MAXR + 1];
+            // rows within r - level of j are needed at this level
+            for (int k = level; k <= 2*r - level; ++k) {
+                int m = j - r + k;
+                if (m < 0 || m >= ny) continue;
+                if (m == 0) nw[k] = 0.25f*(w[k] - w[k+1]);
+                else if (m == ny - 1) nw[k] = 0.25f*(w[k] - w[k-1]);
+                else nw[k] = 0.5f*w[k] - 0.25f*(w[k+1] + w[k-1]);
+            }
+            for (int k = level; k <= 2*r - level; ++k) w[k] = nw[k];
+        }
+        acc = acc + coef[row]*w[r];
+    }
+    out[index] = acc;
+}
+"""
+
+
+@lru_cache(maxsize=1)
+def _gpu_fs_operator_kernel(xp: Any) -> Any:  # pragma: no cover - GPU only
+    return xp.RawKernel(_GPU_FS_OPERATOR_SOURCE, "fs_operator", options=("--fmad=false",))
+
+
+def _free_surface_operator(xp: Any, f3: Any, ca: Any, cb: Any, cc: Any, coef: Any, order: int) -> Any:
+    """``ca D_xi f + cb D_eta f + cc f``, plus ``coef S f`` (``_lateral_lowpass`` of ``order``) unless ``coef`` is None.
+
+    ``f3`` is (nxf, ny, n), the others (nxf, ny). On a GPU in single precision this is one kernel
+    with the bits of the array operations it stands for; elsewhere it is those operations.
+    """
+    nxf, ny, n = (int(s) for s in f3.shape)
+    if (
+        xp is not np
+        and f3.dtype == np.float32
+        and nxf >= 4
+        and ny >= 3
+        and (coef is None or order // 2 <= 4)
+        and all(a.dtype == np.float32 for a in (ca, cb, cc) + (() if coef is None else (coef,)))
+    ):  # pragma: no cover - GPU only
+        f3 = xp.ascontiguousarray(f3)
+        out = xp.empty_like(f3)
+        ca, cb, cc = (xp.ascontiguousarray(a) for a in (ca, cb, cc))
+        cf = ca if coef is None else xp.ascontiguousarray(coef)
+        total = nxf * ny * n
+        _gpu_fs_operator_kernel(xp)(
+            ((total + 255) // 256,), (256,),
+            (f3, ca, cb, cc, cf, np.int32(nxf), np.int32(ny), np.int32(n),
+             np.int32(0 if coef is None else order // 2), out),
+        )
+        return out
+    lmat = ca[:, :, None] * _d_xi(xp, f3, upstream_zero=True)
+    lmat += cb[:, :, None] * _d_eta(xp, f3)
+    lmat += cc[:, :, None] * f3
+    if coef is not None:
+        lmat += coef[:, :, None] * _lateral_lowpass(xp, f3, order)
+    return lmat
+
+
 # --------------------------------------------------------------------------------------------
 # the flow solve at one pose
 # --------------------------------------------------------------------------------------------
@@ -1224,15 +1337,12 @@ def solve_fixed(
     cc = dq2 / (2.0 * q2)
 
     f3 = fmat.reshape(grid.nxf, grid.ny, n)
-    lmat = ca[:, :, None] * _d_xi(xp, f3, upstream_zero=True)
-    lmat += cb[:, :, None] * _d_eta(xp, f3)
-    lmat += cc[:, :, None] * f3
+    coef = None
     if cfg.lowpass != 0.0:
         # mu S[D phi'] beside D(D phi'): ca * x_xi is the stream speed along the grid lines, so a
         # row-to-row saw-tooth of D phi' decays at the rate mu = lowpass / lwl per metre of x
         coef = (ca * x_xi) * dt(cfg.lowpass / grid.lwl)
-        lmat += coef[:, :, None] * _lateral_lowpass(xp, f3, cfg.lowpass_order)
-    lmat = lmat.reshape(nf, n)
+    lmat = _free_surface_operator(xp, f3, ca, cb, cc, coef, cfg.lowpass_order).reshape(nf, n)
 
     a_mat = xp.empty((n, n), dtype=dt)
     a_mat[:nh, :nh] = (v_hh * nrm_h[:, None, :]).sum(-1)

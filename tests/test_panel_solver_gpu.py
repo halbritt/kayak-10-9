@@ -131,3 +131,53 @@ def test_influence_checks_shapes_before_cuda_launch(wigley):
         ps.velocity_influence(cupy, points[:, :2], grid.hull, dtype=np.float32)
     with pytest.raises(ValueError, match="four 3D corners"):
         ps.velocity_influence(cupy, points, replace(grid.hull, corners=grid.hull.corners[:-1]), dtype=np.float32)
+
+
+def _fs_operator_by_array_operations(f3, ca, cb, cc, coef, order):
+    lmat = ca[:, :, None] * ps._d_xi(cupy, f3, upstream_zero=True)
+    lmat += cb[:, :, None] * ps._d_eta(cupy, f3)
+    lmat += cc[:, :, None] * f3
+    if coef is not None:
+        lmat += coef[:, :, None] * ps._lateral_lowpass(cupy, f3, order)
+    return lmat
+
+
+@pytest.mark.parametrize(
+    ("nxf", "ny", "n", "order"),
+    [
+        (12, 7, 33, 6),  # the solver's default order
+        (12, 7, 33, 2),
+        (9, 11, 20, 8),  # the largest order the kernel takes
+        (6, 3, 17, 6),  # fewer rows across than the low-pass reaches
+        (5, 4, 9, 4),
+        (12, 7, 33, None),  # no low-pass term
+    ],
+)
+def test_fused_free_surface_operator_preserves_the_float32_bits_of_the_array_operations(nxf, ny, n, order):
+    import numpy as np
+
+    rng = np.random.default_rng(nxf * 100 + ny)
+    f3 = cupy.asarray(rng.standard_normal((nxf, ny, n)), dtype=cupy.float32)
+    f3[0, 0, :4] = 0.0  # signed zeros through the first column, where the difference is zero
+    ca, cb, cc, coef = (cupy.asarray(rng.standard_normal((nxf, ny)), dtype=cupy.float32) for _ in range(4))
+    coef = None if order is None else coef
+    fused = ps._free_surface_operator(cupy, f3, ca, cb, cc, coef, order or 6)
+    reference = _fs_operator_by_array_operations(f3, ca, cb, cc, coef, order or 6)
+    cupy.testing.assert_array_equal(fused.view(cupy.uint32), reference.view(cupy.uint32))
+
+
+def test_fused_free_surface_operator_on_a_working_grid(wigley):
+    """The operator as solve_fixed builds it at 60 stations, from the real influence of the surface."""
+    import numpy as np
+
+    cfg = ps.PanelConfig(nx_hull=60, ny_fs=36, nz_hull=8, precision="single", lowpass=ps.LOWPASS_RATE)
+    grid = ps._build_grid(wigley[0], cfg)
+    v = ps.velocity_influence(cupy, grid.fs_pts, grid.hull, dtype=np.float32)
+    f3 = cupy.ascontiguousarray(v[:, :, 0] + 0.3 * v[:, :, 1]).reshape(grid.nxf, grid.ny, grid.hull.n)
+    xc = cupy.asarray(grid.fs_pts[:, 0], dtype=cupy.float32).reshape(grid.nxf, grid.ny)
+    yc = cupy.asarray(grid.fs_pts[:, 1], dtype=cupy.float32).reshape(grid.nxf, grid.ny)
+    ca, cb, cc = ps._d_xi(cupy, xc, upstream_zero=False), ps._d_eta(cupy, yc), xc * yc
+    coef = ca * np.float32(cfg.lowpass / grid.lwl)
+    fused = ps._free_surface_operator(cupy, f3, ca, cb, cc, coef, cfg.lowpass_order)
+    reference = _fs_operator_by_array_operations(f3, ca, cb, cc, coef, cfg.lowpass_order)
+    cupy.testing.assert_array_equal(fused.view(cupy.uint32), reference.view(cupy.uint32))
