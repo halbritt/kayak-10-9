@@ -2,10 +2,18 @@
 
 Two stages, always in this order:
 
-1. Drag on panel grids the search never used (``run_stage1``). Each finalist and the comparison
-   baseline are solved on twelve grids in two poses (level, and the baseline's computed
-   running pose), the Tier 1 friction difference is added, and each finalist gets a verdict
-   against ``DRAG_BAR_N``. This stage decides "faster" and reads no seakeeping result.
+1. Net drag from the wave field (``run_stage1``). Each finalist and the comparison baseline are
+   solved with the lateral low-pass term on at 60 and at 80 stations, in two poses: each hull at
+   its own free sinkage and trim at each speed (running), and at its static waterplane (level).
+   The wave drag is read from the wave field (``rsi.panel_solver.wave_drag``) with its error
+   estimate: the spread of the three readings and the change from 60 to 80 stations. The
+   friction debit is added (``rsi.evaluator.charged_friction``: an increase of formula friction
+   counts, a decrease earns nothing). The bar ``DRAG_BAR_N`` is applied in the running pose to
+   the value plus its error. The level-pose values are reported, and a level-pose loss is
+   flagged in the verdict text; it does not fail a hull. This stage decides "faster" and reads
+   no seakeeping result. The twelve pressure-route grids and five grid families of gates
+   versions up to 16 are gone from this module: the hull pressure integral they averaged is not
+   grid-converged on this hull (rsi.gates, version 17).
 2. Seakeeping gates (``run_stage2``), 18 to 40 minutes per hull, only for the hulls that cleared
    the bar in stage 1, in stage-1 ranking order. Beside the gate verdict each hull gets its change
    against the comparison baseline in every gated seakeeping measure. That change is reported and
@@ -53,42 +61,32 @@ SPEEDS_KN: tuple[float, ...] = (5.0, 5.5, 6.2)
 IDX_NO_LOSS = SPEEDS_KN.index(5.0)
 IDX_GAIN = SPEEDS_KN.index(5.5)
 
-# name -> (stations, free-surface rows, end clustering); 8 girth panels, single precision, Dawson.
-GRID_SPECS: dict[str, tuple[int, int, float]] = {
-    "g40": (40, 24, 0.80),
-    "g45": (45, 27, 0.80),
-    "g50": (50, 30, 0.80),
-    "g55": (55, 33, 0.80),
-    "g60": (60, 36, 0.80),
-    "g65": (65, 39, 0.80),
-    "g70": (70, 42, 0.80),
-    "s42": (42, 25, 0.80),
-    "s47": (47, 28, 0.80),
-    "s52": (52, 31, 0.80),
-    "s48_ec70": (48, 29, 0.70),
-    "s53_ec85": (53, 32, 0.85),
+# name -> (stations, free-surface rows, girth panels). Single precision, Dawson, lateral low-pass
+# term on, free surface long enough for the wave-field readings: the Tier 1 wave term
+# (rsi.evaluator.wave_term_config) on its own grid and on a finer one.
+GRID_SPECS: dict[str, tuple[int, int, int]] = {
+    "wf60": (60, 36, 8),
+    "wf80": (80, 48, 8),
 }
-SEARCH_FAMILY = "search_3grid"  # the grids the campaign scored on
-FAMILIES: dict[str, tuple[str, ...]] = {
-    SEARCH_FAMILY: ("g45", "g50", "g55"),
-    "unseen_4grid": ("g40", "g60", "g65", "g70"),
-    "full_7grid": ("g40", "g45", "g50", "g55", "g60", "g65", "g70"),
-    "shifted_5grid": ("s42", "s47", "s52", "s48_ec70", "s53_ec85"),
-    "all_unseen_9grid": ("g40", "g60", "g65", "g70", "s42", "s47", "s52", "s48_ec70", "s53_ec85"),
-}
-POSES: tuple[str, ...] = ("level", "running_common")
-RUNNING_POSE_GRID = "g50"  # the baseline's sinkage and trim are computed once, on this grid
+VALUE_GRID = "wf80"  # the values are those of this grid
+SECOND_GRID = "wf60"  # the change from this grid to VALUE_GRID goes into the error estimate
+# Each hull's own sinkage and trim are computed on this grid, as Tier 1 computes them, and the
+# hull is then solved in that pose on both grids.
+POSE_GRID = "wf60"
+POSES: tuple[str, ...] = ("level", "running")
+BAR_POSE = "running"
+READING_KEYS: tuple[str, ...] = ("pressure_N", "wide_box_N", "close_box_N", "wave_cut_N")
 
-# The bar a finalist must clear to be called faster than the baseline. Net drag is the panel wave
-# resistance plus the Tier 1 friction, finalist minus baseline, averaged over a grid family. The
-# gain at 5.5 kn must exceed DRAG_BAR_N in BOTH poses on every family in BAR_FAMILIES (grids the
-# search never used), and the hull may not lose at 5.0 kn. A smaller gain is reported as
-# "not resolved". Changing the bar changes what the project calls faster: an owner decision.
+# The bar a finalist must clear to be called faster than the baseline. Net drag is the wave drag
+# read from the wave field plus the friction debit, finalist minus baseline, at VALUE_GRID. Its
+# error is what rsi.panel_solver.wave_drag returns for the difference: the root sum of squares of
+# half the range of the three readings and the change between the two grids. In the running pose
+# the gain at 5.5 kn must exceed DRAG_BAR_N at the unfavourable end of the error (value plus
+# error below minus the bar), and at 5.0 kn the value plus its error may not be a loss. The level
+# pose is reported and a loss there is flagged; it does not fail a hull. A smaller gain is
+# reported as "not resolved". Changing the bar changes what the project calls faster: an owner
+# decision.
 DRAG_BAR_N = 0.05
-BAR_FAMILIES: tuple[str, ...] = ("unseen_4grid", "shifted_5grid")
-# "No loss at 5.0 kn": the net difference there may not exceed this many grid standard deviations
-# of the family (a difference inside the grid scatter is not a resolved loss).
-NO_LOSS_SCATTER_FACTOR = 1.0
 
 # GPU memory. The dense work takes about 73 bytes per panel squared in double precision
 # (docs/panel-solver/README.md), half that in single, plus the CUDA context. The card is shared
@@ -278,100 +276,97 @@ def bar_definition() -> dict[str, Any]:
         "drag_bar_N": DRAG_BAR_N,
         "gain_speed_kn": SPEEDS_KN[IDX_GAIN],
         "no_loss_speed_kn": SPEEDS_KN[IDX_NO_LOSS],
-        "no_loss_scatter_factor": NO_LOSS_SCATTER_FACTOR,
-        "poses": list(POSES),
-        "families": list(BAR_FAMILIES),
+        "pose": BAR_POSE,
+        "reading": "wave_field",
+        "value_grid": VALUE_GRID,
+        "second_grid": SECOND_GRID,
+        "applied_to": "value_plus_error",
+        "friction": "debit_only",
     }
 
 
-def family_stats(
-    grid_rw: dict[str, Sequence[float]],
-    base_rw: dict[str, Sequence[float]],
-    grids: Sequence[str],
-    friction_delta_N: Sequence[float],
-) -> dict[str, Any]:
-    """Mean and grid scatter of the wave-drag difference over ``grids``, and the net difference."""
-    n = len(SPEEDS_KN)
-    arr = np.asarray([[grid_rw[g][i] - base_rw[g][i] for i in range(n)] for g in grids], dtype=float)
-    mean_dw = np.mean(arr, axis=0)
-    std_dw = np.std(arr, axis=0, ddof=1) if len(grids) > 1 else np.zeros(n)
-    dnet = mean_dw + np.asarray(friction_delta_N, dtype=float)
-    return {
-        "grids": list(grids),
-        "mean_dw_N": [float(x) for x in mean_dw],
-        "std_dw_N": [float(x) for x in std_dw],
-        "dnet_N": [float(x) for x in dnet],
-    }
+def wave_difference(
+    hull: dict[str, dict[str, Sequence[float]]], base: dict[str, dict[str, Sequence[float]]]
+) -> list[ps.WaveDrag]:
+    """Wave drag of a hull less the baseline's at each of SPEEDS_KN, with the error estimate.
 
+    ``hull`` and ``base`` are ``{grid: {reading: [newtons at each of SPEEDS_KN]}}`` for the grids
+    VALUE_GRID and SECOND_GRID and the readings READING_KEYS, in one pose. Each reading is
+    differenced, then combined (``WaveDrag.minus``): the value is the mean of the three
+    wave-field differences on VALUE_GRID.
+    """
 
-def family_clears(level: dict[str, Any], running: dict[str, Any]) -> dict[str, bool]:
-    """Whether one grid family clears the bar, from its level-pose and running-pose statistics."""
-    gain = {
-        "level": level["dnet_N"][IDX_GAIN] < -DRAG_BAR_N,
-        "running_common": running["dnet_N"][IDX_GAIN] < -DRAG_BAR_N,
-    }
-    no_loss = all(
-        fam["dnet_N"][IDX_NO_LOSS] <= NO_LOSS_SCATTER_FACTOR * fam["std_dw_N"][IDX_NO_LOSS]
-        for fam in (level, running)
-    )
-    return {
-        "gain_level": bool(gain["level"]),
-        "gain_running_common": bool(gain["running_common"]),
-        "no_loss_at_5kn": bool(no_loss),
-        "clears": bool(gain["level"] and gain["running_common"] and no_loss),
-    }
+    def drag(table: dict[str, dict[str, Sequence[float]]], i: int) -> ps.WaveDrag:
+        u = SPEEDS_KN[i] * ps.KN
+        second = ps.WaveDrag.from_readings(u, *(float(table[SECOND_GRID][k][i]) for k in READING_KEYS))
+        return ps.WaveDrag.from_readings(u, *(float(table[VALUE_GRID][k][i]) for k in READING_KEYS), second)
+
+    return [drag(hull, i).minus(drag(base, i)) for i in range(len(SPEEDS_KN))]
 
 
 def judge_hull(
-    hull_rw: dict[str, dict[str, Sequence[float]]],
-    base_rw: dict[str, dict[str, Sequence[float]]],
-    friction_delta_N: Sequence[float],
+    hull_readings: dict[str, dict[str, dict[str, Sequence[float]]]],
+    base_readings: dict[str, dict[str, dict[str, Sequence[float]]]],
+    friction_change_N: Sequence[float],
 ) -> dict[str, Any]:
-    """Family statistics in both poses, shrink from search to unseen grids, and the bar verdict.
+    """Net drag against the baseline in both poses, with its error, and the bar verdict.
 
-    ``hull_rw`` and ``base_rw`` are ``{pose: {grid: [wave drag at each of SPEEDS_KN]}}``.
+    ``hull_readings`` and ``base_readings`` are ``{pose: {grid: {reading: [per speed]}}}``.
+    ``friction_change_N`` is the friction formula's change at each of SPEEDS_KN (negative: the
+    formula says less friction); only an increase is added to the net drag.
     """
+    change = [float(x) for x in friction_change_N]
+    debit = [max(x, 0.0) for x in change]
     poses_out: dict[str, Any] = {}
     for pose in POSES:
-        fams = {
-            name: family_stats(hull_rw[pose], base_rw[pose], grids, friction_delta_N)
-            for name, grids in FAMILIES.items()
+        diff = wave_difference(hull_readings[pose], base_readings[pose])
+        net = [d.value_N + debit[i] for i, d in enumerate(diff)]
+        poses_out[pose] = {
+            "dwave_N": [float(d.value_N) for d in diff],
+            "dwave_second_grid_N": [float(d.second.value_N) for d in diff],  # type: ignore[union-attr]
+            "spread_N": [float(d.spread_N) for d in diff],
+            "grid_N": [float(d.grid_N or 0.0) for d in diff],
+            "error_N": [float(d.error_N) for d in diff],
+            "dpressure_N": [float(d.pressure_N) for d in diff],
+            "dnet_N": [float(x) for x in net],
+            "dnet_plus_error_N": [float(net[i] + d.error_N) for i, d in enumerate(diff)],
         }
-        search = fams[SEARCH_FAMILY]["mean_dw_N"]
-        shrink = {
-            name: [float((fams[name]["mean_dw_N"][i] - search[i]) * 1000.0) for i in range(len(SPEEDS_KN))]
-            for name in FAMILIES
-            if name != SEARCH_FAMILY
-        }
-        poses_out[pose] = {"families": fams, "shrinkage_vs_search_mN": shrink}
-
-    by_family = {
-        name: family_clears(
-            poses_out["level"]["families"][name], poses_out["running_common"]["families"][name]
-        )
-        for name in FAMILIES
-        if name != SEARCH_FAMILY
+    run = poses_out[BAR_POSE]
+    worst = run["dnet_plus_error_N"][IDX_GAIN]
+    checks = {
+        "gain_running": bool(worst < -DRAG_BAR_N),
+        "no_loss_at_5kn_running": bool(run["dnet_plus_error_N"][IDX_NO_LOSS] <= 0.0),
     }
-    clears = all(by_family[name]["clears"] for name in BAR_FAMILIES)
-    # Smallest gain at the gain speed over both poses and the bar families (negative is a gain).
-    worst = max(
-        poses_out[pose]["families"][name]["dnet_N"][IDX_GAIN] for pose in POSES for name in BAR_FAMILIES
-    )
+    checks["clears"] = bool(checks["gain_running"] and checks["no_loss_at_5kn_running"])
     failed: list[str] = []
-    for name in BAR_FAMILIES:
-        chk = by_family[name]
-        if not chk["gain_level"]:
-            failed.append(f"{name}: gain at {SPEEDS_KN[IDX_GAIN]:g} kn not above the bar in the level pose")
-        if not chk["gain_running_common"]:
-            failed.append(f"{name}: gain at {SPEEDS_KN[IDX_GAIN]:g} kn not above the bar in the running pose")
-        if not chk["no_loss_at_5kn"]:
-            failed.append(f"{name}: loses at {SPEEDS_KN[IDX_NO_LOSS]:g} kn")
+    if not checks["gain_running"]:
+        failed.append(
+            f"gain at {SPEEDS_KN[IDX_GAIN]:g} kn not above the bar in the running pose: net "
+            f"{run['dnet_N'][IDX_GAIN]:+.3f} N with error {run['error_N'][IDX_GAIN]:.3f} N"
+        )
+    if not checks["no_loss_at_5kn_running"]:
+        failed.append(
+            f"loses at {SPEEDS_KN[IDX_NO_LOSS]:g} kn in the running pose: net "
+            f"{run['dnet_N'][IDX_NO_LOSS]:+.3f} N with error {run['error_N'][IDX_NO_LOSS]:.3f} N"
+        )
+    # Reported, never a failure: a loss at level pose at either speed of the bar.
+    lvl = poses_out["level"]
+    level_flags = [
+        f"loses at {SPEEDS_KN[i]:g} kn at level pose: net {lvl['dnet_N'][i]:+.3f} N with error {lvl['error_N'][i]:.3f} N"
+        for i in (IDX_NO_LOSS, IDX_GAIN)
+        if lvl["dnet_N"][i] > 0.0
+    ]
     return {
         "poses": poses_out,
-        "clears_by_family": by_family,
-        "clears_bar": bool(clears),
+        "friction_change_N": change,
+        "friction_debit_N": debit,
+        "bar_checks": checks,
+        "clears_bar": bool(checks["clears"]),
+        # Net drag at the gain speed in the running pose at the unfavourable end of its error
+        # (negative is a gain). The bar asks for less than -DRAG_BAR_N.
         "worst_dnet_at_gain_speed_N": float(worst),
         "bar_failures": failed,
+        "level_pose_flags": level_flags,
     }
 
 
@@ -381,10 +376,9 @@ def judge_hull(
 
 
 def grid_config(grid: str) -> ps.PanelConfig:
-    nx, ny, ec = GRID_SPECS[grid]
-    return ps.PanelConfig(
-        nx_hull=nx, ny_fs=ny, nz_hull=8, end_cluster=ec, precision="single", linearisation="dawson"
-    )
+    from rsi.evaluator import wave_term_config
+
+    return wave_term_config(GRID_SPECS[grid])
 
 
 def gpu_bytes_needed(grid: str) -> int:
@@ -458,39 +452,72 @@ def _init_cpu_worker(threads: int) -> None:
 
 
 def solve_task(task: dict[str, Any], backend: str = "numpy") -> dict[str, Any]:
-    """Wave drag of one hull on one grid in one pose, at each of SPEEDS_KN.
+    """One hull on one grid: its running pose (``kind`` "pose") or its wave-field readings.
 
-    ``task["poses"]`` is one ``(sinkage_m, trim_rad)`` per speed; the level pose is all zeros and
-    shares one assembly across the speeds.
+    "pose": the hull is set free to sink and trim at each of SPEEDS_KN; the result has ``poses``,
+    one ``{speed_kn, sinkage_m, trim_rad, iterations}`` per speed. "readings": the hull is held
+    at ``task["poses"]``, one ``(sinkage_m, trim_rad)`` per speed (the level pose is all zeros and
+    shares one assembly across the speeds), and the result has ``readings``, the lists
+    READING_KEYS at each speed.
     """
-    from rsi.evaluator import RHO_SEAWATER
+    from rsi.evaluator import KG_M, PANEL_WAVE_POSE_MAX_ITERATIONS, RHO_SEAWATER
 
     t0 = time.monotonic()
     V, F = _mesh(task["hull_path"])
     cfg = grid_config(task["grid"])
     h0 = float(task["h0"])
     u_arr = np.asarray(SPEEDS_KN, dtype=float) * ps.KN
-    poses = [(float(s), float(t)) for s, t in task["poses"]]
-    if all(p == poses[0] for p in poses):
-        sink, trim = poses[0]
-        tris = ps.pose_triangles(V, F, h0 + sink, trim)
-        res = ps.solve_fixed(tris, u_arr, cfg, rho=RHO_SEAWATER, backend=backend, h=h0 + sink, trim=trim)
-        rw = [float(r.rw_N) for r in res]
+    out: dict[str, Any] = {"key": task["key"], "label": task.get("label", ""), "backend": backend}
+    if task["kind"] == "pose":
+        poses_out: list[dict[str, float]] = []
+        for kn, u in zip(SPEEDS_KN, u_arr):
+            res = ps.solve_free(
+                V,
+                F,
+                float(u),
+                cfg,
+                volume_m3=float(task["volume_m3"]),
+                vcg_m=float(V[:, 2].min()) + KG_M,
+                rho=RHO_SEAWATER,
+                backend=backend,
+                max_iterations=PANEL_WAVE_POSE_MAX_ITERATIONS,
+            )
+            if not res.pose_converged:
+                raise ValueError(f"the running pose of {task.get('label', '')} did not settle at {kn:g} kn")
+            poses_out.append(
+                {
+                    "speed_kn": float(kn),
+                    "sinkage_m": float(res.sinkage_m),
+                    "trim_rad": float(res.trim_rad),
+                    "iterations": int(res.pose_iterations or 0),
+                }
+            )
+        out["poses"] = poses_out
     else:
-        rw = []
-        for u, (sink, trim) in zip(u_arr, poses):
-            tris = ps.pose_triangles(V, F, h0 + sink, trim)
-            res = ps.solve_fixed(tris, [float(u)], cfg, rho=RHO_SEAWATER, backend=backend, h=h0 + sink, trim=trim)
-            rw.append(float(res[0].rw_N))
-    if not all(math.isfinite(v) for v in rw):
-        raise ValueError(f"non-finite wave drag for {task['key']}")
-    return {
-        "key": task["key"],
-        "label": task.get("label", ""),
-        "rw_N": rw,
-        "backend": backend,
-        "elapsed_s": round(time.monotonic() - t0, 2),
-    }
+        poses = [(float(s), float(t)) for s, t in task["poses"]]
+        if all(p == poses[0] for p in poses):
+            groups = [(list(u_arr), poses[0])]
+        else:
+            groups = [([float(u)], pose) for u, pose in zip(u_arr, poses)]
+        drags: list[ps.WaveDrag] = []
+        for speeds, (sink, trim) in groups:
+            case = ps.solve_wave_field(
+                ps.pose_triangles(V, F, h0 + sink, trim),
+                speeds,
+                cfg,
+                rho=RHO_SEAWATER,
+                backend=backend,
+                h=h0 + sink,
+                trim=trim,
+            )
+            drags += ps.wave_drag(case)
+            del case
+        readings = {k: [float(getattr(d, k)) for d in drags] for k in READING_KEYS}
+        if not all(math.isfinite(v) for vals in readings.values() for v in vals):
+            raise ValueError(f"non-finite wave drag for {task['key']}")
+        out["readings"] = readings
+    out["elapsed_s"] = round(time.monotonic() - t0, 2)
+    return out
 
 
 @contextmanager
@@ -620,67 +647,6 @@ def run_solves(
     return done
 
 
-def _running_pose_job(
-    hull_path: str, volume_m3: float, vcg_m: float, device: str, allow_host_fallback: bool
-) -> tuple[list[dict[str, float]], list[str]]:
-    """The baseline's own sinkage and trim at each speed, free to sink and trim, with its log lines."""
-    from rsi.evaluator import RHO_SEAWATER
-
-    V, F = _mesh(hull_path)
-    cfg = grid_config(RUNNING_POSE_GRID)
-    out: list[dict[str, float]] = []
-    notes: list[str] = []
-    for kn in SPEEDS_KN:
-        order = [device] + (["numpy"] if device == "cupy" and allow_host_fallback else [])
-        res = None
-        for i, bk in enumerate(order):
-            if bk == "cupy":
-                _free_gpu_pool()
-            try:
-                res = ps.solve_free(
-                    V, F, kn * ps.KN, cfg, volume_m3=volume_m3, vcg_m=vcg_m, rho=RHO_SEAWATER, backend=bk
-                )
-                break
-            except ValueError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - out of memory or a CUDA runtime error
-                if i == len(order) - 1:
-                    raise RuntimeError(f"free-pose solve at {kn:g} kn failed: {type(exc).__name__}: {exc}") from None
-                notes.append(f"  GPU free-pose solve at {kn:g} kn failed ({type(exc).__name__}); solved on the host")
-            finally:
-                if bk == "cupy":
-                    _free_gpu_pool()
-        assert res is not None
-        if not res.pose_converged:
-            raise RuntimeError(f"The baseline's running pose did not converge at {kn:g} kn")
-        out.append({"speed_kn": float(kn), "sinkage_m": float(res.sinkage_m), "trim_rad": float(res.trim_rad)})
-        notes.append(
-            f"  baseline running pose at {kn:g} kn: sinkage {res.sinkage_m * 1000:+.2f} mm, trim {res.trim_rad:+.5f} rad"
-        )
-    return out, notes
-
-
-def baseline_running_pose(
-    hull_path: Path,
-    volume_m3: float,
-    vcg_m: float,
-    device: str,
-    *,
-    allow_host_fallback: bool,
-    log: Log = _print,
-) -> list[dict[str, float]]:
-    """Running pose of the baseline; a GPU solve runs in its own process (see ``_gpu_pool``)."""
-    args = (str(hull_path), volume_m3, vcg_m, device, allow_host_fallback)
-    if device == "cupy":
-        with _gpu_pool() as pool:
-            poses, notes = pool.submit(_running_pose_job, *args).result()
-    else:
-        poses, notes = _running_pose_job(*args)
-    for line in notes:
-        log(line)
-    return poses
-
-
 def _versions() -> dict[str, Any]:
     from rsi.baseline import panel_solver_sha256
     from rsi.gates import GATES_VERSION
@@ -723,14 +689,14 @@ def run_stage1(
     candidates: Sequence[Path] = (),
     log: Log = _print,
 ) -> dict[str, Any]:
-    """Rank the finalists on unseen grids and write ``panel_finalist_ranking.json``.
+    """Rank the finalists by wave-field net drag and write ``panel_finalist_ranking.json``.
 
     The finalists are the ``top`` of the campaign ledger, or the hull files in ``candidates``
     when any are given. They are compared with the repository baseline, or with ``baseline_hull``
-    when it is given; the running pose is then that hull's.
+    when it is given. Every hull, the baseline included, is solved at its own running pose.
     """
     from rsi.baseline import DEFAULT_REPO_ROOT
-    from rsi.evaluator import KG_M, LB_TO_KG, RHO_SEAWATER
+    from rsi.evaluator import LB_TO_KG, RHO_SEAWATER
     from rsi.panel_hull import tier1_parts
 
     campaign_dir = Path(campaign_dir) if campaign_dir is not None else None
@@ -793,29 +759,6 @@ def run_stage1(
     base_h0 = float(ps.static_pose(*base_mesh, volume, 0.0))
     solver_sha = _versions()["panel_solver_sha256"]
 
-    pose_cache = out_dir / "baseline_running_pose.json"
-    pose_key = f"{base_hash}|{solver_sha}|{RUNNING_POSE_GRID}|{SPEEDS_KN}"
-    running: list[dict[str, float]] | None = None
-    if pose_cache.is_file():
-        cached = json.loads(pose_cache.read_text())
-        if cached.get("key") == pose_key:
-            running = cached["poses"]
-            log(f"stage 1: baseline running pose reused from {pose_cache}")
-    if running is None:
-        running = baseline_running_pose(
-            base_path,
-            volume,
-            float(base_mesh[0][:, 2].min()) + KG_M,
-            devices[RUNNING_POSE_GRID],
-            allow_host_fallback=allow_fallback,
-            log=log,
-        )
-        _write_json(pose_cache, {"key": pose_key, "poses": running})
-    pose_values = {
-        "level": [(0.0, 0.0)] * len(SPEEDS_KN),
-        "running_common": [(p["sinkage_m"], p["trim_rad"]) for p in running],
-    }
-
     t1_base = tier1_parts(*base_mesh, LOAD_LB, u_arr, baseline=base_mesh)
     hulls: list[dict[str, Any]] = [
         {"candidate_id": "baseline", "design_hash": base_hash, "hull_path": str(base_path), "h0": base_h0}
@@ -843,72 +786,121 @@ def run_stage1(
                 "ledger_gain_is_against_comparison_baseline": (
                     None if ledger_base is None else ledger_base == base_hash
                 ),
-                "friction_delta_N": [
+                # The friction formula's change against the comparison baseline. judge_hull adds
+                # an increase to the net drag and gives no credit for a decrease.
+                "friction_change_N": [
                     float(a - b) for a, b in zip(t1["friction_by_position_N"], t1_base["friction_by_position_N"])
                 ],
                 "michell_delta_N": [float(a - b) for a, b in zip(t1["michell_N"], t1_base["michell_N"])],
             }
         )
 
-    def key_of(h: dict[str, Any], grid: str, pose: str) -> str:
-        sig = json.dumps([GRID_SPECS[grid], pose_values[pose], SPEEDS_KN, LOAD_LB])
-        return f"{solver_sha[:16]}|{h['design_hash']}|{grid}|{pose}|{sig}"
-
-    tasks = [
-        {
-            "key": key_of(h, g, pose),
-            "label": f"{h['candidate_id']} {g} {pose}",
-            "hull_path": h["hull_path"],
-            "grid": g,
-            "h0": h["h0"],
-            "poses": pose_values[pose],
-        }
-        for h in hulls
-        for g in GRID_SPECS
-        for pose in POSES
-    ]
-    solved = run_solves(
-        tasks,
-        devices,
-        cache_path=out_dir / SOLVE_CACHE_FILE,
+    cache_path = out_dir / SOLVE_CACHE_FILE
+    common = dict(
+        devices=devices,
+        cache_path=cache_path,
         allow_host_fallback=allow_fallback,
         cpu_workers=cpu_workers,
         cpu_threads=cpu_threads,
         log=log,
     )
 
-    def table(h: dict[str, Any]) -> dict[str, dict[str, list[float]]]:
-        return {pose: {g: list(solved[key_of(h, g, pose)]["rw_N"]) for g in GRID_SPECS} for pose in POSES}
+    # Each hull's own running pose, on the grid Tier 1 computes it on.
+    def pose_key(h: dict[str, Any]) -> str:
+        sig = json.dumps([GRID_SPECS[POSE_GRID], SPEEDS_KN, LOAD_LB])
+        return f"{solver_sha[:16]}|{h['design_hash']}|{POSE_GRID}|own_pose|{sig}"
 
-    base_rw = table(hulls[0])
-    raw = {"baseline": base_rw}
+    pose_tasks = [
+        {
+            "key": pose_key(h),
+            "kind": "pose",
+            "label": f"{h['candidate_id']} running pose",
+            "hull_path": h["hull_path"],
+            "grid": POSE_GRID,
+            "h0": h["h0"],
+            "volume_m3": volume,
+        }
+        for h in hulls
+    ]
+    solved = run_solves(pose_tasks, **common)
+    pose_values: dict[str, dict[str, list[tuple[float, float]]]] = {}
+    for h in hulls:
+        own = solved[pose_key(h)]["poses"]
+        h["running_pose"] = own
+        pose_values[h["candidate_id"]] = {
+            "level": [(0.0, 0.0)] * len(SPEEDS_KN),
+            "running": [(float(q["sinkage_m"]), float(q["trim_rad"])) for q in own],
+        }
+        log(
+            f"  {h['candidate_id']} running pose: "
+            + ", ".join(
+                f"{q['speed_kn']:g} kn sinkage {q['sinkage_m'] * 1000:+.2f} mm trim {q['trim_rad']:+.5f} rad"
+                for q in own
+            )
+        )
+
+    def key_of(h: dict[str, Any], grid: str, pose: str) -> str:
+        sig = json.dumps([GRID_SPECS[grid], pose_values[h["candidate_id"]][pose], SPEEDS_KN, LOAD_LB])
+        return f"{solver_sha[:16]}|{h['design_hash']}|{grid}|{pose}|wave_field|{sig}"
+
+    tasks = [
+        {
+            "key": key_of(h, g, pose),
+            "kind": "readings",
+            "label": f"{h['candidate_id']} {g} {pose}",
+            "hull_path": h["hull_path"],
+            "grid": g,
+            "h0": h["h0"],
+            "poses": pose_values[h["candidate_id"]][pose],
+        }
+        for h in hulls
+        for g in GRID_SPECS
+        for pose in POSES
+    ]
+    solved = run_solves(tasks, **common)
+
+    def table(h: dict[str, Any]) -> dict[str, dict[str, dict[str, list[float]]]]:
+        return {
+            pose: {g: {k: list(v) for k, v in solved[key_of(h, g, pose)]["readings"].items()} for g in GRID_SPECS}
+            for pose in POSES
+        }
+
+    base_readings = table(hulls[0])
+    raw = {"baseline": base_readings}
     ranked: list[dict[str, Any]] = []
     for h in hulls[1:]:
-        rw = table(h)
-        raw[h["candidate_id"]] = rw
-        verdict = judge_hull(rw, base_rw, h["friction_delta_N"])
+        readings = table(h)
+        raw[h["candidate_id"]] = readings
+        verdict = judge_hull(readings, base_readings, h["friction_change_N"])
+        text = "clears the drag bar" if verdict["clears_bar"] else "not resolved"
+        if verdict["level_pose_flags"]:
+            text += " (flag: " + "; ".join(verdict["level_pose_flags"]) + ")"
         ranked.append(
             {
-                **{k: v for k, v in h.items() if k != "h0"},
+                **{k: v for k, v in h.items() if k not in ("h0", "friction_change_N")},
                 "is_repository_baseline": h["design_hash"] == repo_hash,
                 "is_comparison_baseline": h["design_hash"] == base_hash,
                 **verdict,
-                "stage1_verdict": "clears the drag bar" if verdict["clears_bar"] else "not resolved",
+                "stage1_verdict": text,
             }
         )
     ranked.sort(key=lambda r: (not r["clears_bar"], r["worst_dnet_at_gain_speed_N"], r["search_rank"]))
     for i, r in enumerate(ranked, start=1):
-        r["unseen_rank"] = i
+        r["unseen_rank"] = i  # rank after this stage; the name is from the unseen-grid check it replaced
 
     backends_used: dict[str, list[str]] = {}
-    for t in tasks:
+    for t in pose_tasks + tasks:
         backends_used.setdefault(t["grid"], [])
-        bk = solved[t["key"]]["backend"]
-        if bk not in backends_used[t["grid"]]:
+        bk = solved[t["key"]]["backend"] if t["key"] in solved else None
+        if bk is not None and bk not in backends_used[t["grid"]]:
             backends_used[t["grid"]].append(bk)
     payload = {
         "stage": 1,
-        "what": "net drag (panel wave + Tier 1 friction), finalist minus baseline, on grids the search never used",
+        "what": (
+            "net drag (wave drag read from the wave field + friction debit), finalist minus baseline, at "
+            f"{GRID_SPECS[VALUE_GRID][0]} stations with the change from {GRID_SPECS[SECOND_GRID][0]} stations in "
+            "its error; bar applied in the running pose to the value plus its error"
+        ),
         "campaign_dir": str(campaign_dir) if campaign_dir is not None else None,
         "top": None if candidates else top,
         "selection": {
@@ -919,8 +911,9 @@ def run_stage1(
         "load_lb": LOAD_LB,
         "speeds_kn": list(SPEEDS_KN),
         "bar": bar_definition(),
-        "grids": {g: {"nx_hull": s[0], "ny_fs": s[1], "end_cluster": s[2]} for g, s in GRID_SPECS.items()},
-        "families": {k: list(v) for k, v in FAMILIES.items()},
+        "grids": {g: {"nx_hull": sp[0], "ny_fs": sp[1], "nz_hull": sp[2]} for g, sp in GRID_SPECS.items()},
+        "poses": list(POSES),
+        "pose_grid": POSE_GRID,
         "baseline": {
             # The hull every drag difference (and stage-2 seakeeping change) is taken against.
             "design_hash": base_hash,
@@ -935,14 +928,14 @@ def run_stage1(
             # files carry their own ledger's answer in ledger_gain_is_against_comparison_baseline.
             "is_campaign_baseline": same_baseline,
         },
-        "baseline_running_pose": running,
+        "baseline_running_pose": hulls[0]["running_pose"],
         "backend_requested": backend,
         "backends_used_by_grid": backends_used,
         "versions": _versions(),
         "cleared_bar": [r["candidate_id"] for r in ranked if r["clears_bar"]],
         "not_cleared": [r["candidate_id"] for r in ranked if not r["clears_bar"]],
         "finalists": ranked,
-        "raw_panel_rw_N": raw,
+        "raw_wave_readings_N": raw,
     }
     _write_json(out_dir / STAGE1_FILE, payload)
     for r in ranked:
@@ -951,17 +944,22 @@ def run_stage1(
 
 
 def stage1_line(row: dict[str, Any]) -> str:
-    parts = []
-    for name in BAR_FAMILIES:
-        lv = row["poses"]["level"]["families"][name]
-        rn = row["poses"]["running_common"]["families"][name]
-        parts.append(
-            f"{name} net@{SPEEDS_KN[IDX_GAIN]:g}kn level {lv['dnet_N'][IDX_GAIN] * 1000:+.1f}"
-            f"±{lv['std_dw_N'][IDX_GAIN] * 1000:.1f} mN, running {rn['dnet_N'][IDX_GAIN] * 1000:+.1f}"
-            f"±{rn['std_dw_N'][IDX_GAIN] * 1000:.1f} mN, @{SPEEDS_KN[IDX_NO_LOSS]:g}kn level "
-            f"{lv['dnet_N'][IDX_NO_LOSS] * 1000:+.1f} mN, running {rn['dnet_N'][IDX_NO_LOSS] * 1000:+.1f} mN"
+    def part(pose: str) -> str:
+        v = row["poses"][pose]
+        return (
+            f"{pose} net@{SPEEDS_KN[IDX_GAIN]:g}kn {v['dnet_N'][IDX_GAIN] * 1000:+.1f}"
+            f"±{v['error_N'][IDX_GAIN] * 1000:.1f} mN, @{SPEEDS_KN[IDX_NO_LOSS]:g}kn "
+            f"{v['dnet_N'][IDX_NO_LOSS] * 1000:+.1f}±{v['error_N'][IDX_NO_LOSS] * 1000:.1f} mN"
         )
-    return f"{row['candidate_id']}: {row['stage1_verdict']} | " + " | ".join(parts)
+
+    debit = row.get("friction_debit_N") or [0.0] * len(SPEEDS_KN)
+    change = row.get("friction_change_N") or [0.0] * len(SPEEDS_KN)
+    return (
+        f"{row['candidate_id']}: {row['stage1_verdict']} | "
+        + " | ".join(part(pose) for pose in (BAR_POSE, *(q for q in POSES if q != BAR_POSE)))
+        + f" | friction formula {change[IDX_GAIN] * 1000:+.1f} mN at {SPEEDS_KN[IDX_GAIN]:g} kn, charged "
+        f"{debit[IDX_GAIN] * 1000:+.1f} mN"
+    )
 
 
 # --------------------------------------------------------------------------------------------
@@ -1361,10 +1359,16 @@ REPORT_ONLY_NOTE = "report only (--seakeeping-for-uncleared): the hull did not c
 
 
 def not_cleared_reason(row: dict[str, Any]) -> str:
-    """Why a stage-1 row is not eligible for stage 2: the bar checks it failed (grid family, speed
+    """Why a stage-1 row is not eligible for stage 2: the bar checks it failed (speed, net drag
     and pose of each)."""
     failures = [str(f) for f in (row.get("bar_failures") or [])]
     return NOT_CLEARED_REASON + (f": {'; '.join(failures)}" if failures else "")
+
+
+def cleared_text(row: dict[str, Any]) -> str:
+    """Verdict text of a hull that cleared the bar, with its level-pose flags (which fail nothing)."""
+    flags = [str(f) for f in (row.get("level_pose_flags") or [])]
+    return "clears the drag bar in the running pose" + (f" (flag: {'; '.join(flags)})" if flags else "")
 
 
 def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None, *, stage: str = "all") -> dict[str, Any]:
@@ -1388,7 +1392,8 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None, *, stag
             "unseen_rank": row.get("unseen_rank"),
             "search_rank": row.get("search_rank"),
             "clears_bar": bool(row["clears_bar"]),
-            "clears_by_family": row.get("clears_by_family"),
+            "bar_checks": row.get("bar_checks"),
+            "level_pose_flags": row.get("level_pose_flags", []),
             "worst_dnet_at_gain_speed_N": row.get("worst_dnet_at_gain_speed_N"),
             "bar_failures": row.get("bar_failures", []),
             # "run": the seakeeping gates were run to verify this hull. "report_only": they were run
@@ -1415,13 +1420,13 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None, *, stag
             item["seakeeping_worst_vs_baseline"] = (c.get("seakeeping_vs_baseline") or {}).get("worst")
             why = c["seakeeping_error"] or ", ".join(item["seakeeping_violations"]) or "invalid"
             item["verdict"] = (
-                f"not resolved on unseen grids ({not_cleared_reason(row)}); NOT VERIFIED. Seakeeping gates, "
+                f"not resolved by the wave field ({not_cleared_reason(row)}); NOT VERIFIED. Seakeeping gates, "
                 f"{REPORT_ONLY_NOTE}: " + ("passed" if c["passed"] else f"FAILED ({why})")
             )
         elif not row["clears_bar"]:
             item["seakeeping_not_run_reason"] = NOT_CLEARED_REASON
             item["stage2_not_run_reason"] = not_cleared_reason(row)
-            item["verdict"] = f"not resolved on unseen grids ({not_cleared_reason(row)}); seakeeping not run"
+            item["verdict"] = f"not resolved by the wave field ({not_cleared_reason(row)}); seakeeping not run"
         elif cid in checked:
             c = checked[cid]
             item["stage2"] = "run"
@@ -1432,7 +1437,7 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None, *, stag
             item["irregular_points_repaired"] = c["irregular_points_repaired"]
             item["seakeeping_worst_vs_baseline"] = (c.get("seakeeping_vs_baseline") or {}).get("worst")
             if c["passed"]:
-                item["verdict"] = "clears the drag bar in both poses; seakeeping gates passed"
+                item["verdict"] = f"{cleared_text(row)}; seakeeping gates passed"
                 if not_deciding:
                     item["verdict"] += (
                         f"; other repository gates not met ({', '.join(not_deciding)}): they read the "
@@ -1440,12 +1445,12 @@ def build_summary(stage1: dict[str, Any], stage2: dict[str, Any] | None, *, stag
                     )
             else:
                 why = c["seakeeping_error"] or ", ".join(item["seakeeping_violations"]) or "invalid"
-                item["verdict"] = f"clears the drag bar in both poses; REJECTED by the seakeeping gates ({why})"
+                item["verdict"] = f"{cleared_text(row)}; REJECTED by the seakeeping gates ({why})"
         else:
             reason = skipped.get(cid, STAGE1_ONLY_REASON)
             item["seakeeping_not_run_reason"] = reason
             item["stage2_not_run_reason"] = reason
-            item["verdict"] = f"clears the drag bar in both poses; seakeeping NOT RUN ({reason}); not verified"
+            item["verdict"] = f"{cleared_text(row)}; seakeeping NOT RUN ({reason}); not verified"
         hulls.append(item)
     ran = [h["candidate_id"] for h in hulls if h["stage2"] == "run"]
     report_only = [h["candidate_id"] for h in hulls if h["stage2"] == "report_only"]
@@ -1681,15 +1686,12 @@ __all__ = [
     "gated_seakeeping_fields",
     "hull_design_hash",
     "seakeeping_changes",
-    "BAR_FAMILIES",
     "DRAG_BAR_N",
-    "FAMILIES",
     "GRID_SPECS",
     "SPEEDS_KN",
     "build_summary",
-    "family_clears",
-    "family_stats",
     "judge_hull",
+    "wave_difference",
     "plan_devices",
     "run_stage1",
     "run_stage2",
