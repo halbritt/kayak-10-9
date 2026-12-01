@@ -29,7 +29,17 @@ from kayakgen.services.evaluation import solve_target_draft
 
 from rsi import panel_solver as ps
 from rsi.banded_solve import install_kayakgen_band_solve
-from rsi.baseline import BaselineReference
+from rsi.baseline import (
+    PANEL_WAVE_EXPECTED_GRID_FAMILY,
+    PANEL_WAVE_EXPECTED_LINEARISATION,
+    PANEL_WAVE_EXPECTED_LOWPASS,
+    PANEL_WAVE_EXPECTED_POSE,
+    PANEL_WAVE_EXPECTED_POSE_MAX_ITERATIONS,
+    PANEL_WAVE_EXPECTED_PRECISION,
+    PANEL_WAVE_EXPECTED_READING,
+    BaselineReference,
+    PanelWaveReference,
+)
 from rsi.blas_threads import host_solve_threads
 
 # Every faired section kayakgen builds solves one banded system; see rsi.banded_solve.
@@ -73,21 +83,34 @@ FOREBODY_STATIONS_M = (-2.10, -1.65, -1.35, -0.95)
 BUTTOCK_0075_WINDOW_AFT_M = (0.651, 5.075)
 BUTTOCK_0075_STEP_M = 0.002
 BUTTOCK_0075_SPAN_SAMPLES = 25  # turn change over 50 mm
-# Waterlines, in metres above the keel, on which the entry is judged (rsi.gates
-# entry_hollow_depth_mm and entry_pinch_deg), each from the bow to mid-length less the stem
-# (cad/inspect_fairness.py entry_readings). They are the six waterlines of the forward-waterline
-# gate of gates versions up to 15.
+# Waterlines, in metres above the keel, on which the entry pinch is judged (rsi.gates
+# entry_pinch_deg), each from the bow to mid-length less the stem (cad/inspect_fairness.py
+# entry_readings). They are the six waterlines of the forward-waterline gate of gates versions up
+# to 15, and gates version 16 read the hollow depth on them too.
 ENTRY_HEIGHTS_M = (0.050, 0.060, 0.070, 0.080, 0.090, 0.1016)
-# Fixed level-pose Dawson panel solver family used for Tier-1 wave drag when panel_wave is active.
-PANEL_WAVE_GRID_FAMILY: tuple[tuple[int, int, int], ...] = (
-    (45, 27, 8),
-    (50, 30, 8),
-    (55, 33, 8),
-)
-PANEL_WAVE_PRECISION = "single"
-PANEL_WAVE_LINEARISATION = "dawson"
-PANEL_WAVE_MAX_GRID_REL_SPREAD = 0.50
-PANEL_WAVE_MAX_GRID_ABS_FLOOR_N = 0.25
+# Since gates version 17 the hollow depth (rsi.gates entry_hollow_depth_mm) is read where it is
+# deepest between the lowest and the highest of those waterlines: every 2 mm, and 1 mm either
+# side of the deepest (cad/inspect_fairness.py deepest_entry_hollow). The six waterlines missed
+# the deepest hollow, which lies 54 to 56 mm above the keel (rsi.baseline FAIRNESS_ENTRY_*).
+ENTRY_HOLLOW_BAND_M = (ENTRY_HEIGHTS_M[0], ENTRY_HEIGHTS_M[-1])
+# The Tier 1 wave term when panel_wave is active: the settings of rsi.baseline PANEL_WAVE_*, which
+# says what each is and why. One grid (60 stations), Dawson, single precision, lateral low-pass
+# term on, wave resistance read from the wave field, hull at its own running pose at each speed.
+PANEL_WAVE_GRID_FAMILY: tuple[tuple[int, int, int], ...] = PANEL_WAVE_EXPECTED_GRID_FAMILY
+PANEL_WAVE_PRECISION = PANEL_WAVE_EXPECTED_PRECISION
+PANEL_WAVE_LINEARISATION = PANEL_WAVE_EXPECTED_LINEARISATION
+PANEL_WAVE_LOWPASS = PANEL_WAVE_EXPECTED_LOWPASS
+PANEL_WAVE_READING = PANEL_WAVE_EXPECTED_READING
+PANEL_WAVE_POSE = PANEL_WAVE_EXPECTED_POSE
+PANEL_WAVE_POSE_MAX_ITERATIONS = PANEL_WAVE_EXPECTED_POSE_MAX_ITERATIONS
+# The three wave-field readings of one solution may not differ by more than this (range of the
+# three against their mean, with a floor in newtons). They differ by about 3 % on the baseline; a
+# solution on which they differ by half is not a measurement. The same bound applied to the
+# spread of the three grids of gates versions 10 to 16.
+PANEL_WAVE_MAX_READING_REL_SPREAD = 0.50
+PANEL_WAVE_MAX_READING_ABS_FLOOR_N = 0.25
+# Seven station counts of the pressure-route grid studies (docs/panel-solver/README.md). Nothing
+# in the evaluator, the gates or the verification reads this family.
 PANEL_WAVE_7GRID_FAMILY: tuple[tuple[int, int, int], ...] = (
     (40, 24, 8),
     (45, 27, 8),
@@ -97,6 +120,8 @@ PANEL_WAVE_7GRID_FAMILY: tuple[tuple[int, int, int], ...] = (
     (65, 39, 8),
     (70, 42, 8),
 )
+# Names of the per-speed lists of one pose in a wave-term record (solve_panel_wave_curve).
+WAVE_READING_KEYS = ("value_N", "wide_box_N", "close_box_N", "wave_cut_N", "spread_N", "pressure_N")
 
 
 def _ensure_cad_on_path() -> None:
@@ -202,9 +227,13 @@ class CandidateMetrics:
     entry_zone_max_turn_deg: float | None = None
     # Gated since version 16: the deepest hollow under a string pulled taut along a forward
     # waterline, and the largest change of waterline turn within 50 mm (rsi.baseline
-    # FAIRNESS_ENTRY_*).
+    # FAIRNESS_ENTRY_*). Since version 17 the hollow is read on waterlines 2 mm apart and 1 mm
+    # either side of the deepest (ENTRY_HOLLOW_BAND_M); its height above the keel and its distance
+    # aft of the bow are reported beside it.
     entry_hollow_depth_mm: float | None = None
     entry_pinch_max_deg: float | None = None
+    entry_hollow_height_m: float | None = None
+    entry_hollow_aft_m: float | None = None
     buttock_0075_peak_deg: float | None = None
     forebody_max_keel_groove_mm: float | None = None
     forebody_min_k: float | None = None
@@ -218,11 +247,29 @@ class CandidateMetrics:
     kn_230: dict[int, float] | None = None
     kn_230_exact: dict[int, float] | None = None
     # Per load: this hull's local-friction ratio at each speed of RESISTANCE_SPEEDS_KN (see
-    # local_friction_ratio). Diagnostic; the speed tables already include it.
+    # local_friction_ratio). Diagnostic.
     friction_ratio: dict[int, tuple[float, ...]] | None = None
+    # Per load, at each speed of RESISTANCE_SPEEDS_KN, in newtons (gates version 17):
+    # friction_formula_N is this hull's friction by the formula, friction_change_N the formula's
+    # change against the baseline (negative: the formula says less friction) and friction_debit_N
+    # what the speed tables charge on top of the baseline's friction: the change where it is an
+    # increase, zero where it is a decrease (charged_friction). The last two are None when the
+    # baseline carries no friction reference.
+    friction_formula_N: dict[int, tuple[float, ...]] | None = None
+    friction_change_N: dict[int, tuple[float, ...]] | None = None
+    friction_debit_N: dict[int, tuple[float, ...]] | None = None
     wave_model: str | None = None
     wave_backend: str | None = None
-    panel_rw_225_N: tuple[float, ...] | None = None
+    # The wave resistance the 225 lb speed table uses, at each speed of RESISTANCE_SPEEDS_KN:
+    # read from the wave field, hull in its running pose (solve_panel_wave_curve). None at a
+    # speed that was not measured because its running pose did not settle.
+    panel_rw_225_N: tuple[float | None, ...] | None = None
+    # Per solved load: everything solve_panel_wave_curve read (its ``detail``): the three
+    # wave-field readings, their mean and spread and the hull-pressure value, in the running pose
+    # (with, per speed, whether the pose settled, the count of pose iterations, sinkage and trim)
+    # and at level pose. Only the running ``value_N`` enters the speed tables; the level-pose and
+    # hull-pressure values are reported.
+    panel_wave_readings: dict[int, dict[str, Any]] | None = None
     michell_rw_225_N: tuple[float, ...] | None = None
     michell_kn_225: dict[int, float] | None = None
     michell_kn_225_exact: dict[int, float] | None = None
@@ -246,6 +293,10 @@ class CandidateMetrics:
             d["panel_loads_skipped"] = [int(lb) for lb in self.panel_loads_skipped]
         if self.loads is not None:
             d["loads"] = {str(k): v.to_dict() for k, v in self.loads.items()}
+        for by_load in ("friction_formula_N", "friction_change_N", "friction_debit_N", "panel_wave_readings"):
+            val = getattr(self, by_load)
+            if val is not None:
+                d[by_load] = {str(k): (list(v) if isinstance(v, tuple) else v) for k, v in val.items()}
         for kfield in ("kn_225", "kn_225_exact", "kn_265", "kn_265_exact", "kn_230", "kn_230_exact", "michell_kn_225", "michell_kn_225_exact"):
             val = getattr(self, kfield)
             if val is not None:
@@ -289,6 +340,31 @@ def local_friction_ratio(
     cf_local = np.where(re_x < FRICTION_RE_MIN, cf_line, cf_line * (1.0 - (2.0 / math.log(10.0)) / lg))
     cf_mean = 0.075 / (math.log10(u_mps * length_m / nu) - 2.0) ** 2
     return float((area * cf_local).sum() / (area.sum() * cf_mean))
+
+
+def charged_friction(formula_N: np.ndarray, baseline_N: np.ndarray) -> np.ndarray:
+    """Friction a hull is charged in the speed tables: no credit, full debit (gates version 17).
+
+    ``formula_N`` is the hull's friction by the formula (ITTC-57 on its wetted area, weighted by
+    where the area is: ``local_friction_ratio``), ``baseline_N`` the baseline's by the same
+    formula, both at the same load and speeds. The charge is the baseline's friction, plus the
+    hull's increase over it where the formula says friction rose. Where the formula says friction
+    fell the hull is charged the baseline's friction: a decrease earns nothing.
+
+    Why. The formula overstates what removing wetted area gains. Converged double-body RANS of
+    the hulls of campaign k109_rsi_v16_deep (2026-11-30,
+    ~/.cache/kayak-10-9/campaigns/k109_rsi_v16_deep/double_body/) confirms 16 to 95 % of the
+    formula's friction gain, depending on where on the hull the skin was removed; for one hull
+    the sign of the RANS difference changes with the grid density; and two turbulence models
+    differ by a factor of two on the same pair. A gain that the check confirms between a sixth
+    and nearly all of, and whose sign it cannot fix, cannot be credited. It had been paying for
+    wave penalties: the winner of that campaign was scored faster for 115 cm2 less wetted
+    surface while its wave drag rose. An increase is still charged in full, so that a search
+    cannot add skin for free; that side errs against the candidate.
+    """
+    formula = np.asarray(formula_N, dtype=float)
+    base = np.asarray(baseline_N, dtype=float)
+    return base + np.maximum(formula - base, 0.0)
 
 
 def _michell_fast_curve(
@@ -420,7 +496,15 @@ def _evaluate_mesh_fairness(
     turns_fn: Any,
     section_curve_fn: Any,
     entry_readings_fn: Any,
-) -> tuple[float, float, float, float, float, float, float, float]:
+) -> tuple[float, float, float, float, float, float, float, float, float, float]:
+    """Fairness readings of the closed shell.
+
+    The last four values are the entry hollow depth in mm where it is deepest, the entry pinch in
+    degrees, and the height above the keel and distance aft of the bow of that hollow, in metres.
+    """
+    _ensure_cad_on_path()
+    from inspect_fairness import deepest_entry_hollow, entry_band_mesh, entry_hollow_heights
+
     x_span = np.arange(0.645, 1.075, 0.002) - hull_length_m / 2.0
     fwd_wl_turns: list[float] = []
     for z in (0.050, 0.060, 0.070, 0.080, 0.090, 0.1016):
@@ -440,15 +524,15 @@ def _evaluate_mesh_fairness(
     entry_zone = (aft_full >= 0.40) & (aft_full <= 0.70)
     forebody = aft_full <= 0.5 * (stern_x - bow_x)
     entry_turns: list[float] = []
-    hollow_depths: list[float] = []
+    hollow_at: dict[float, tuple[float, float]] = {}
     pinches: list[float] = []
     for z in ENTRY_HEIGHTS_M:
         y = cut_line_fn(closed, x_full, [0, 1], z + z_min_m)
         try:
-            depth_mm, _, pinch_deg, _ = entry_readings_fn(aft_full[forebody], y[forebody], 0.002)
+            depth_mm, depth_aft, pinch_deg, _ = entry_readings_fn(aft_full[forebody], y[forebody], 0.002)
         except ValueError as exc:
             raise ValueError(f"Forward waterline at z={z}: {exc}") from exc
-        hollow_depths.append(depth_mm)
+        hollow_at[round(z, 9)] = (depth_mm, depth_aft)
         pinches.append(pinch_deg)
         if z == ENTRY_HEIGHTS_M[0]:
             # The entry-zone turn of gates versions up to 15 did not read the 50 mm waterline.
@@ -458,8 +542,31 @@ def _evaluate_mesh_fairness(
             raise ValueError(f"Empty entry zone waterline cut at z={z}")
         entry_turns.append(float(np.nanmax(ang[entry_zone])))
     entry_zone_max_turn_deg = max(entry_turns)
-    entry_hollow_depth_mm = max(hollow_depths)
     entry_pinch_max_deg = max(pinches)
+
+    # Hollow depth where it is deepest. The waterlines between the six above are cut from the
+    # band of the forebody they can reach, which gives the same line as the whole shell.
+    x_fwd = x_full[forebody]
+    aft_fwd = aft_full[forebody]
+    z_lo, z_hi = ENTRY_HOLLOW_BAND_M
+    band = entry_band_mesh(closed, float(x_fwd[-1]) + 0.002, z_lo + z_min_m - 1e-6, z_hi + z_min_m + 1e-6)
+
+    def _hollow_at(z: float) -> tuple[float, float]:
+        key = round(float(z), 9)
+        hit = hollow_at.get(key)
+        if hit is None:
+            try:
+                depth_mm, depth_aft, _, _ = entry_readings_fn(
+                    aft_fwd, cut_line_fn(band, x_fwd, [0, 1], key + z_min_m), 0.002
+                )
+            except ValueError as exc:
+                raise ValueError(f"Forward waterline at z={key}: {exc}") from exc
+            hit = hollow_at[key] = (depth_mm, depth_aft)
+        return hit
+
+    entry_hollow_depth_mm, entry_hollow_height_m, entry_hollow_aft_m = deepest_entry_hollow(
+        _hollow_at, entry_hollow_heights(z_lo, z_hi)
+    )
 
     ang_b75 = turns_fn(cut_line_fn(closed, x_full, [1, 0], 0.075), BUTTOCK_0075_STEP_M)
     buttock_0075_peak_deg = _buttock_peak_turn_change(ang_b75, x_full - bow_x)
@@ -486,6 +593,8 @@ def _evaluate_mesh_fairness(
         max(dk_maxes),
         entry_hollow_depth_mm,
         entry_pinch_max_deg,
+        entry_hollow_height_m,
+        entry_hollow_aft_m,
     )
 
 
@@ -534,6 +643,176 @@ def _free_cupy_pool(gpu_device: int | None = None) -> None:
         pass
 
 
+def wave_term_config(
+    grid: tuple[int, int, int],
+    *,
+    precision: str = PANEL_WAVE_PRECISION,
+    linearisation: str = PANEL_WAVE_LINEARISATION,
+    lowpass: float = PANEL_WAVE_LOWPASS,
+    quadrature: dict[str, int] | None = None,
+) -> ps.PanelConfig:
+    """Solver configuration of the wave term on one grid (stations, free-surface rows, girth panels).
+
+    The lateral low-pass term is on and the free surface reaches far enough behind the stern for
+    the wave-field readings. ``quadrature`` may set ``ff_ny``, ``ff_nz`` and ``pair_budget`` (the
+    close box's ``close_ny`` and ``close_nz`` go to ``wave_drag``); None leaves the solver's own.
+    """
+    nx, ny, nz = (int(v) for v in grid)
+    extra = {k: int(v) for k, v in (quadrature or {}).items() if k in ("ff_ny", "ff_nz", "pair_budget")}
+    return ps.PanelConfig(
+        nx_hull=nx,
+        ny_fs=ny,
+        nz_hull=nz,
+        precision=precision,
+        linearisation=linearisation,
+        lowpass=float(lowpass),
+        wave_field=True,
+        **extra,
+    )
+
+
+@dataclass(frozen=True)
+class RunningWave:
+    """One speed of ``running_wave_drag``: the hull's free pose and its wave drag there.
+
+    ``drag`` is None when the pose did not settle (``pose_converged`` False): that speed is not
+    measured, and nothing stands in for it.
+    """
+
+    speed_mps: float
+    pose_converged: bool
+    pose_iterations: int
+    h_m: float
+    trim_rad: float
+    sinkage_m: float
+    drag: ps.WaveDrag | None
+
+
+def running_wave_drag(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    speeds_mps: Sequence[float],
+    cfg: ps.PanelConfig,
+    *,
+    volume_m3: float,
+    vcg_m: float,
+    rho: float = RHO_SEAWATER,
+    backend: str = "numpy",
+    max_iterations: int = PANEL_WAVE_POSE_MAX_ITERATIONS,
+    close_ny: int = ps.CLOSE_BOX_NY,
+    close_nz: int = ps.CLOSE_BOX_NZ,
+) -> list[RunningWave]:
+    """Wave drag of a hull at its own running pose at each speed, read from the wave field.
+
+    This is the whole running-pose wave term of one hull at one load: speeds in, per speed the
+    pose (converged or not, iteration count, waterplane height, trim, sinkage) and the wave-field
+    reading out. Everything the evaluator needs of the solver for the running pose goes through
+    this one function.
+
+    It is written with one call after another: at each speed ``ps.solve_free`` sets the hull free
+    to sink and trim on ``cfg``, then ``ps.solve_wave_field`` solves the flow at the settled pose
+    once more with the solution kept, and ``ps.wave_drag`` reads it. Most of its time is host
+    work inside the pose iteration (measured 2026-11-30: 80 % of 90 s a hull, in
+    ``ps.hydrostatics``). It is not optimised here: a batched implementation that iterates all
+    speeds together on the GPU and reuses the last iterate's solution, with the same results, is
+    being built beside the solver, and its call replaces this body.
+    """
+    out: list[RunningWave] = []
+    for u in (float(v) for v in speeds_mps):
+        free = ps.solve_free(
+            vertices,
+            faces,
+            u,
+            cfg,
+            volume_m3=volume_m3,
+            vcg_m=vcg_m,
+            rho=rho,
+            backend=backend,
+            max_iterations=max_iterations,
+        )
+        drag: ps.WaveDrag | None = None
+        if free.pose_converged:
+            case = ps.solve_wave_field(
+                ps.pose_triangles(vertices, faces, free.h_m, free.trim_rad),
+                [u],
+                cfg,
+                rho=rho,
+                backend=backend,
+                h=free.h_m,
+                trim=free.trim_rad,
+            )
+            drag = ps.wave_drag(case, close_ny=close_ny, close_nz=close_nz)[0]
+            del case
+        out.append(
+            RunningWave(
+                speed_mps=u,
+                pose_converged=bool(free.pose_converged),
+                pose_iterations=int(free.pose_iterations or 0),
+                h_m=float(free.h_m),
+                trim_rad=float(free.trim_rad),
+                sinkage_m=float(free.sinkage_m if free.sinkage_m is not None else math.nan),
+                drag=drag,
+            )
+        )
+    return out
+
+
+def _wave_term_on_backend(
+    V: np.ndarray,
+    F: np.ndarray,
+    volume: float,
+    u_arr: np.ndarray,
+    cfg: ps.PanelConfig,
+    backend: str,
+    *,
+    pose_max_iterations: int,
+    close: dict[str, int],
+) -> dict[str, Any]:
+    """Wave-field readings of one hull at one load on one backend: level pose and running pose.
+
+    Level pose: the hull at its static waterplane, every speed from one assembly. Running pose:
+    ``running_wave_drag``. A speed whose running pose did not settle is not measured: its
+    readings are None, ``pose_converged`` says so, and no other value is put in its place.
+    """
+    speeds = [float(u) for u in u_arr]
+    h0 = ps.static_pose(V, F, volume, 0.0)
+    level_case = ps.solve_wave_field(
+        ps.pose_triangles(V, F, h0, 0.0), speeds, cfg, rho=RHO_SEAWATER, backend=backend, h=h0, trim=0.0
+    )
+    level = ps.wave_drag(level_case, **close)
+    del level_case
+    running = running_wave_drag(
+        V,
+        F,
+        speeds,
+        cfg,
+        volume_m3=volume,
+        vcg_m=float(np.asarray(V)[:, 2].min()) + KG_M,
+        rho=RHO_SEAWATER,
+        backend=backend,
+        max_iterations=pose_max_iterations,
+        **close,
+    )
+
+    def lists(readings: Sequence[ps.WaveDrag | None]) -> dict[str, list[float | None]]:
+        return {
+            key: [None if d is None else float(getattr(d, key)) for d in readings] for key in WAVE_READING_KEYS
+        }
+
+    return {
+        "speeds_kn": [u / ps.KN for u in speeds],
+        "backend": backend,
+        "running": {
+            **lists([r.drag for r in running]),
+            "pose_converged": [bool(r.pose_converged) for r in running],
+            "pose_iterations": [int(r.pose_iterations) for r in running],
+            "sinkage_mm": [1000.0 * r.sinkage_m for r in running],
+            "trim_deg": [math.degrees(r.trim_rad) for r in running],
+        },
+        "level": lists(level),
+    }
+
+
 def solve_panel_wave_curve(
     V: np.ndarray,
     F: np.ndarray,
@@ -543,17 +822,41 @@ def solve_panel_wave_curve(
     grid_family: tuple[tuple[int, int, int], ...] = PANEL_WAVE_GRID_FAMILY,
     precision: str = PANEL_WAVE_PRECISION,
     linearisation: str = PANEL_WAVE_LINEARISATION,
+    lowpass: float = PANEL_WAVE_LOWPASS,
+    pose_max_iterations: int = PANEL_WAVE_POSE_MAX_ITERATIONS,
+    quadrature: dict[str, int] | None = None,
     backend: str = "auto",
     gpu_device: int | None = None,
+    detail: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, set[str]]:
-    """Level static-pose Dawson panel wave resistance averaged over ``grid_family``."""
-    volume = load_lb * LB_TO_KG / RHO_SEAWATER
-    try:
-        h0 = ps.static_pose(V, F, volume, 0.0)
-        tris = ps.pose_triangles(V, F, h0, 0.0)
-    except (ValueError, RuntimeError) as exc:
-        raise ValueError(f"panel_wave_refused (lb={int(load_lb)}): {exc}") from exc
+    """Wave resistance of the Tier 1 wave term at each speed, and the backends that solved it.
 
+    The value is read from the wave field (mean of the wide momentum box, the close momentum box
+    and the wave cuts, ``ps.wave_drag``) of one Dawson solve with the lateral low-pass term on,
+    on the single grid of ``grid_family``, with the hull at its own free sinkage and trim at each
+    speed (running pose, ``running_wave_drag``). ``detail``, when given, is filled with
+    everything that was read: ``speeds_kn``, ``backend``, and for the poses ``running`` and
+    ``level`` the lists ``WAVE_READING_KEYS`` (the three readings, their mean ``value_N``, half
+    their range ``spread_N``, and the hull-pressure value ``pressure_N`` of the same solution),
+    with ``pose_converged``, ``pose_iterations``, ``sinkage_mm`` and ``trim_deg`` for the running
+    pose. Only the running ``value_N`` is returned and used; the rest is for the record.
+
+    A speed whose running pose did not settle in ``pose_max_iterations`` flow solves is not
+    measured: its value is NaN in the returned array (None in ``detail``), and no level-pose or
+    unsettled value stands in for it. Whether the hull can still be scored is decided where the
+    values are read (``_speed_tables_from_waves``).
+
+    A hull the solver refuses, a measured reading that is not finite and positive and measured
+    readings that disagree (PANEL_WAVE_MAX_READING_*) raise ValueError ``panel_wave_refused``.
+    With ``backend="auto"`` a GPU failure that is not a refusal (no room on the card, a CUDA
+    error) sends the whole load to the host, where it takes hours.
+    """
+    if len(grid_family) != 1:
+        raise ValueError(
+            f"the wave term is read on one grid; got {len(grid_family)} ({grid_family!r}). "
+            "Gates versions 10 to 16 averaged three."
+        )
+    volume = load_lb * LB_TO_KG / RHO_SEAWATER
     if backend not in ("auto", "cupy", "numpy"):
         raise ValueError(f"Unknown panel wave backend: {backend!r}")
     dev_idx = 0 if gpu_device is None else int(gpu_device)
@@ -562,78 +865,107 @@ def solve_panel_wave_curve(
     else:
         order = (backend,)
 
+    nx = int(grid_family[0][0])
+    cfg = wave_term_config(
+        grid_family[0], precision=precision, linearisation=linearisation, lowpass=lowpass, quadrature=quadrature
+    )
+    close = {k: int(v) for k, v in (quadrature or {}).items() if k in ("close_ny", "close_nz")}
     used_backends: set[str] = set()
-    rows: list[list[float]] = []
-    for nx, ny, nz in grid_family:
-        cfg = ps.PanelConfig(
-            nx_hull=int(nx),
-            ny_fs=int(ny),
-            nz_hull=int(nz),
-            precision=precision,
-            linearisation=linearisation,
-        )
-        res = None
-        last_gpu_exc: Exception | None = None
-        for bk in order:
+    record: dict[str, Any] | None = None
+    last_gpu_exc: Exception | None = None
+    for bk in order:
+        if bk == "cupy":
+            _free_cupy_pool(gpu_device)
+        try:
+            if bk == "cupy":
+                with _cupy_device_scope(gpu_device):
+                    record = _wave_term_on_backend(
+                        V, F, volume, u_arr, cfg, bk, pose_max_iterations=pose_max_iterations, close=close
+                    )
+            else:
+                with host_solve_threads(bk):
+                    record = _wave_term_on_backend(
+                        V, F, volume, u_arr, cfg, bk, pose_max_iterations=pose_max_iterations, close=close
+                    )
+            used_backends.add(bk)
+            break
+        except ValueError as exc:
+            raise ValueError(f"panel_wave_refused (lb={int(load_lb)}, nx={nx}): {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - OOM/CUDA runtime falls back to numpy in auto mode
+            if bk == "cupy":
+                last_gpu_exc = exc
+                if "numpy" in order:
+                    continue
+            raise ValueError(f"panel_wave_refused (lb={int(load_lb)}, nx={nx}): {exc}") from exc
+        finally:
             if bk == "cupy":
                 _free_cupy_pool(gpu_device)
-            try:
-                if bk == "cupy":
-                    with _cupy_device_scope(gpu_device):
-                        res = ps.solve_fixed(
-                            tris, u_arr, cfg, rho=RHO_SEAWATER, backend=bk, h=h0, trim=0.0
-                        )
-                else:
-                    with host_solve_threads(bk):
-                        res = ps.solve_fixed(
-                            tris, u_arr, cfg, rho=RHO_SEAWATER, backend=bk, h=h0, trim=0.0
-                        )
-                used_backends.add(bk)
-                break
-            except ValueError as exc:
-                if bk == "cupy":
-                    _free_cupy_pool(gpu_device)
-                raise ValueError(f"panel_wave_refused (lb={int(load_lb)}, nx={nx}): {exc}") from exc
-            except Exception as exc:  # noqa: BLE001 - OOM/CUDA runtime falls back to numpy in auto mode
-                if bk == "cupy":
-                    _free_cupy_pool(gpu_device)
-                    last_gpu_exc = exc
-                    if "numpy" in order:
-                        continue
-                raise ValueError(f"panel_wave_refused (lb={int(load_lb)}, nx={nx}): {exc}") from exc
-            finally:
-                if bk == "cupy":
-                    _free_cupy_pool(gpu_device)
-        if res is None:
-            raise ValueError(f"panel_wave_failed (lb={int(load_lb)}, nx={nx}): {last_gpu_exc}")
-        vals = [float(r.rw_N) for r in res]
-        if not all(math.isfinite(v) for v in vals) or any(v <= 0.0 for v in vals):
-            raise ValueError(f"panel_wave_refused (lb={int(load_lb)}, nx={nx}): non-finite or non-positive rw_N")
-        rows.append(vals)
+    if record is None:
+        raise ValueError(f"panel_wave_failed (lb={int(load_lb)}, nx={nx}): {last_gpu_exc}")
 
-    arr = np.asarray(rows, dtype=float)
-    if len(arr) >= 2:
-        mean_vals = np.mean(arr, axis=0)
-        spread = np.ptp(arr, axis=0)
-        bound = np.maximum(PANEL_WAVE_MAX_GRID_ABS_FLOOR_N, PANEL_WAVE_MAX_GRID_REL_SPREAD * mean_vals)
-        bad_idx = np.where(spread > bound)[0]
-        if len(bad_idx):
-            idx = int(bad_idx[0])
-            raise ValueError(
-                f"panel_wave_refused (lb={int(load_lb)}): grid family disagreement "
-                f"{spread[idx]:.4f} N > {bound[idx]:.4f} N at {u_arr[idx] / ps.KN:.2f} kn"
-            )
-    return np.mean(arr, axis=0), used_backends
+    run = record["running"]
+    measured = np.asarray(run["pose_converged"], dtype=bool)
+
+    def _arr(key: str) -> np.ndarray:
+        return np.asarray([math.nan if v is None else float(v) for v in run[key]], dtype=float)
+
+    vals = _arr("value_N")
+    if not np.all(np.isfinite(vals[measured])) or np.any(vals[measured] <= 0.0):
+        raise ValueError(f"panel_wave_refused (lb={int(load_lb)}, nx={nx}): non-finite or non-positive rw_N")
+    vals[~measured] = math.nan
+    three = np.asarray([_arr("wide_box_N"), _arr("close_box_N"), _arr("wave_cut_N")], dtype=float)
+    spread = np.ptp(three, axis=0)
+    bound = np.maximum(PANEL_WAVE_MAX_READING_ABS_FLOOR_N, PANEL_WAVE_MAX_READING_REL_SPREAD * vals)
+    bad_idx = np.where(measured & ~(spread <= bound))[0]
+    if len(bad_idx):
+        idx = int(bad_idx[0])
+        raise ValueError(
+            f"panel_wave_refused (lb={int(load_lb)}): wave-field readings disagree "
+            f"{spread[idx]:.4f} N > {bound[idx]:.4f} N at {u_arr[idx] / ps.KN:.2f} kn"
+        )
+    if detail is not None:
+        detail.update(record)
+    return vals, used_backends
+
+
+def wave_model_name(pw: PanelWaveReference) -> str:
+    """Name of the wave term in a hull's metrics, for example ``panel_dawson_wave_field_running_wf60``."""
+    return f"panel_{pw.linearisation}_{pw.reading}_{pw.pose}_{pw.grid_name}"
 
 
 def _speed_tables_from_waves(
     rf_arr: np.ndarray, rw_arr: np.ndarray, u_arr: np.ndarray, lb: int
 ) -> tuple[dict[int, float], dict[int, float]]:
-    pwr_w = (rf_arr + rw_arr) * u_arr
-    if not np.all(np.diff(pwr_w) > 0.0):
+    """Speed at each power of POWER_LEVELS_W from friction and wave drag at RESISTANCE_SPEEDS_KN.
+
+    A NaN in ``rw_arr`` is a speed that was not measured (its running pose did not settle). The
+    speed at a power is interpolated between the two speeds whose power brackets it. If a speed
+    that this interpolation reads is not measured, the hull cannot be scored: ValueError naming
+    the speed and the power. A speed that no power level reads may be missing; the curve must
+    still rise through every measured speed.
+    """
+    rw = np.asarray(rw_arr, dtype=float)
+    ok = np.isfinite(rw)
+    idx = np.flatnonzero(ok)
+    if len(idx) < 2:
+        raise ValueError(f"wave drag was measured at fewer than two speeds at {lb} lb")
+    pwr_w = (np.asarray(rf_arr, dtype=float) + rw) * u_arr
+    if not np.all(np.diff(pwr_w[idx]) > 0.0):
         raise ValueError(f"Total resistance power curve is not strictly increasing at {lb} lb")
+    for p in POWER_LEVELS_W:
+        j = int(np.searchsorted(pwr_w[idx], p))
+        # Every speed between the measured speed below this power and the one above it would
+        # be read first if it had been measured.
+        lo = int(idx[j - 1]) + 1 if j > 0 else 0
+        hi = int(idx[j]) if j < len(idx) else len(rw)
+        missing = [k for k in range(lo, hi) if not ok[k]]
+        if missing:
+            raise ValueError(
+                f"wave drag not measured at {RESISTANCE_SPEEDS_KN[missing[0]]:.2f} kn at {lb} lb (the running "
+                f"pose did not settle), and the speed at {int(p)} W is read from it"
+            )
     exact_tbl = {
-        int(p): float(np.interp(p, pwr_w, RESISTANCE_SPEEDS_KN))
+        int(p): float(np.interp(p, pwr_w[idx], RESISTANCE_SPEEDS_KN[idx]))
         for p in POWER_LEVELS_W
     }
     return {int(p): round(val, 2) for p, val in exact_tbl.items()}, exact_tbl
@@ -889,6 +1221,8 @@ def prepare_tier0_tier1_cpu(
             forebody_max_abs_dk_ds,
             entry_hollow_depth_mm,
             entry_pinch_max_deg,
+            entry_hollow_height_m,
+            entry_hollow_aft_m,
         ) = _evaluate_mesh_fairness(
             closed, surf.L, z_min_m, cut_line, turns, section_curve, entry_readings
         )
@@ -909,6 +1243,9 @@ def prepare_tier0_tier1_cpu(
     kn_230: dict[int, float] | None = None
     kn_230_exact: dict[int, float] | None = None
     friction_ratio: dict[int, tuple[float, ...]] = {}
+    friction_formula: dict[int, tuple[float, ...]] = {}
+    friction_change: dict[int, tuple[float, ...]] = {}
+    friction_debit: dict[int, tuple[float, ...]] = {}
     rf_by_load: dict[int, np.ndarray] = {}
     michell_rw_225_N: tuple[float, ...] | None = None
     michell_kn_225: dict[int, float] | None = None
@@ -951,6 +1288,8 @@ def prepare_tier0_tier1_cpu(
             entry_zone_max_turn_deg=entry_zone_max_turn_deg,
             entry_hollow_depth_mm=entry_hollow_depth_mm,
             entry_pinch_max_deg=entry_pinch_max_deg,
+            entry_hollow_height_m=entry_hollow_height_m,
+            entry_hollow_aft_m=entry_hollow_aft_m,
             buttock_0075_peak_deg=buttock_0075_peak_deg,
             forebody_max_keel_groove_mm=forebody_max_keel_groove_mm,
             forebody_min_k=forebody_min_k,
@@ -963,6 +1302,9 @@ def prepare_tier0_tier1_cpu(
             kn_230=kn_230,
             kn_230_exact=kn_230_exact,
             friction_ratio=dict(friction_ratio) or None,
+            friction_formula_N=dict(friction_formula) or None,
+            friction_change_N=dict(friction_change) or None,
+            friction_debit_N=dict(friction_debit) or None,
             wave_model=wave_model,
             wave_backend=wave_backend,
             panel_rw_225_N=panel_rw_225_N,
@@ -1032,6 +1374,19 @@ def prepare_tier0_tier1_cpu(
             if speeds is None or not np.array_equal(np.asarray(speeds), RESISTANCE_SPEEDS_KN):
                 raise ValueError("baseline friction reference is not on RESISTANCE_SPEEDS_KN")
             rf_arr = rf_arr * ratio / np.asarray(base_ratio, dtype=float)
+            friction_formula[lb] = tuple(float(x) for x in rf_arr)
+            # No credit, full debit: see charged_friction for the rule and its reason. From here
+            # on rf_arr is what every speed table of this hull is charged.
+            base_friction = (baseline.friction_N or {}).get(lb)
+            if base_friction is None:
+                raise ValueError(f"baseline friction reference has no friction in newtons at {lb} lb")
+            base_n = np.asarray(base_friction, dtype=float)
+            charged = charged_friction(rf_arr, base_n)
+            friction_change[lb] = tuple(float(x) for x in rf_arr - base_n)
+            friction_debit[lb] = tuple(float(x) for x in charged - base_n)
+            rf_arr = charged
+        else:
+            friction_formula[lb] = tuple(float(x) for x in rf_arr)
         if not compute_michell:
             return rf_arr, None
         xs, zs, Y = half_breadth_grid(r_up["tris"], 401, 81)
@@ -1156,7 +1511,7 @@ def prepare_tier0_tier1_cpu(
         wave_model = "michell"
         wave_backend = "michell_analytical"
     elif not skip_resistance:
-        wave_model = "panel_dawson_3grid"
+        wave_model = wave_model_name(baseline.panel_wave)
 
     partial = _build_metrics(rejected_stage=None)
     if skip_resistance or baseline.panel_wave is None:
@@ -1225,6 +1580,7 @@ def complete_deferred_panel_wave(
     used_backends: set[str] = set()
     tables: dict[int, tuple[dict[int, float], dict[int, float]]] = {}
     panel_rw_225: tuple[float, ...] | None = None
+    readings: dict[int, dict[str, Any]] = {}
 
     def _solve_loads(loads: Sequence[int]) -> CandidateMetrics | None:
         """Solve ``loads`` in order. Returns the invalid metrics when one of them fails."""
@@ -1238,6 +1594,12 @@ def complete_deferred_panel_wave(
                 rf_arr = rf_by_load.get(lb)
                 if rf_arr is None:
                     raise ValueError(f"missing local-friction curve for {lb} lb")
+                if (pw_ref.reading, pw_ref.pose) != (PANEL_WAVE_READING, PANEL_WAVE_POSE):
+                    raise ValueError(
+                        f"baseline panel wave reference asks for reading {pw_ref.reading!r} in pose "
+                        f"{pw_ref.pose!r}; this evaluator reads {PANEL_WAVE_READING!r} in pose {PANEL_WAVE_POSE!r}"
+                    )
+                detail: dict[str, Any] = {}
                 rw_panel, bk = solve_panel_wave_curve(
                     V,
                     F,
@@ -1246,13 +1608,19 @@ def complete_deferred_panel_wave(
                     grid_family=pw_ref.grid_family,
                     precision=pw_ref.precision,
                     linearisation=pw_ref.linearisation,
+                    lowpass=pw_ref.lowpass,
+                    pose_max_iterations=pw_ref.pose_max_iterations,
+                    quadrature=pw_ref.quadrature,
                     backend=panel_backend,
                     gpu_device=gpu_device,
+                    detail=detail,
                 )
                 used_backends.update(bk)
+                if detail:
+                    readings[lb] = detail
                 tables[lb] = _speed_tables_from_waves(rf_arr, rw_panel, u_arr, lb)
                 if lb == 225:
-                    panel_rw_225 = tuple(float(x) for x in rw_panel)
+                    panel_rw_225 = tuple(float(x) if math.isfinite(x) else None for x in rw_panel)
         except Exception as exc:  # noqa: BLE001
             solve_s += time.monotonic() - t_s0
             new_total = metrics.elapsed_s + (time.monotonic() - t0)
@@ -1267,6 +1635,7 @@ def complete_deferred_panel_wave(
                 kn_230=None,
                 kn_230_exact=None,
                 panel_rw_225_N=None,
+                panel_wave_readings=None,
                 elapsed_s=round(new_total, 3),
                 rejected_stage="panel_solve",
                 stage_seconds=_updated_stages(new_total),
@@ -1284,7 +1653,8 @@ def complete_deferred_panel_wave(
             metrics,
             **kn_fields,
             panel_rw_225_N=panel_rw_225,
-            wave_model=f"panel_{pw_ref.linearisation}_{len(pw_ref.grid_family)}grid",
+            panel_wave_readings=dict(readings) or None,
+            wave_model=wave_model_name(pw_ref),
             wave_backend="+".join(sorted(used_backends)) if used_backends else None,
             elapsed_s=round(new_total, 3),
             stage_seconds=_updated_stages(new_total),
@@ -1508,7 +1878,7 @@ def check_geometric_proposal_gates(
                 failures.append("usca_4in_pct")
 
     try:
-        _, _, b75_peak, groove_mm, k_min, dk_max, hollow_mm, pinch_deg = _evaluate_mesh_fairness(
+        _, _, b75_peak, groove_mm, k_min, dk_max, hollow_mm, pinch_deg, _, _ = _evaluate_mesh_fairness(
             closed, surf.L, z_min_m, cut_line, turns, section_curve, entry_readings
         )
         fair = baseline.fairness

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from kayakgen.model.hull import Hull
-from rsi.panel_solver import PanelConfig
+from rsi.panel_solver import LOWPASS_RATE, PanelConfig
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -20,19 +20,35 @@ FAIRNESS_FWD_WL_TURN_MAX_DEG = 0.0
 FAIRNESS_ENTRY_ZONE_TURN_MAX_DEG = 0.03
 # Entry gates since gates version 16 (owner, 2026-11-30: "The issue wasn't so much fairness as
 # there was a weird pinch in the boat"). A smooth, gently hollow entry is allowed; a pinch is not.
-# Both are read on the waterlines 50 to 101.6 mm above the keel, from the bow to mid-length less
-# the stem (cad/inspect_fairness.py entry_readings):
+# Both are read on waterlines 50 to 101.6 mm above the keel, from the bow to mid-length less the
+# stem (cad/inspect_fairness.py entry_readings):
 #   * pinch: the largest change, either way, of the waterline's turn between places 50 mm apart
 #     (the turn is the change of tangent angle across adjoining 50 mm spans). A knuckle of a given
-#     angle changes the turn by about that angle within one span; a smooth hollow changes it slowly;
+#     angle changes the turn by about that angle within one span; a smooth hollow changes it slowly.
+#     Read on the six waterlines 50, 60, 70, 80, 90 and 101.6 mm (rsi.evaluator.ENTRY_HEIGHTS_M);
 #   * hollow depth: the largest gap under a string pulled taut along the outside of the waterline,
-#     which is what shows under a batten laid along the hull.
-# Measured with cad/inspect_entry.py on the release outer shells (sha256 in
+#     which is what shows under a batten laid along the hull. Since gates version 17 it is read
+#     where it is deepest: on waterlines every 2 mm from 50 to 101.6 mm and 1 mm either side of the
+#     deepest of those (cad/inspect_fairness.py deepest_entry_hollow). Version 16 read the six
+#     waterlines of the pinch only and missed the deepest hollow, which lies 54 to 56 mm above the
+#     keel on every hull measured:
+#
+#                                              six waterlines (v16)   deepest (v17)
+#       v0.2.3                                 0.16 mm                0.40 mm at 54 mm
+#       v0.2.4                                 0.15 mm                0.41 mm at 54 mm
+#       v0.2.5                                 0.13 mm                0.35 mm at 55 mm
+#       0.20 mm control of k109_rsi_v14_cloud  0.20 mm                0.54 mm at 55 mm
+#       winner of k109_rsi_v16_deep            0.74 mm                1.11 mm at 56 mm
+#       (r0_s5_iter007_cand015)
+#     (cad/inspect_entry.py, columns "depth_mm" and "deepest", 2026-11-30.)
+#
+# Pinch, measured with cad/inspect_entry.py on the release outer shells (sha256 in
 # docs/surface-fairing/fairness.json; v0.2.0 9b534e7f...) and on hulls of campaign
 # k109_rsi_v14_cloud, 2026-11-30. Its arms relaxed the version-15 turn limits (arms.json), the
-# arms entry_x2, entry_x4 and entry_x8 to 0.12, 0.24 and 0.48 deg of outward entry turn:
+# arms entry_x2, entry_x4 and entry_x8 to 0.12, 0.24 and 0.48 deg of outward entry turn. The
+# hollow depths of this table are the six-waterline readings of version 16:
 #
-#                                                   pinch            hollow depth
+#                                                   pinch            hollow depth (six waterlines)
 #   v0.2.1 (knuckle 0.87 m aft of the bow, 70 mm)   0.88 deg         0.26 mm
 #   v0.2.0 (knuckle 2.4 m aft, 101.6 mm)            0.70 deg         0.20 mm
 #   v0.2.3, v0.2.4, v0.2.5                          0.15 to 0.18     0.13 to 0.16
@@ -49,34 +65,47 @@ FAIRNESS_ENTRY_ZONE_TURN_MAX_DEG = 0.03
 # spans. The fitted surface has 12 longitudinal spline spans over 5.47 m and none of the searched
 # hulls shows a knuckle, so this gate is a guard on the surface fit: it has not rejected a
 # searched hull.
+#
 # Hollow depth does not tell a knuckle from a smooth hollow (v0.2.1 is shallower than the hulls of
 # the relaxed arms), so its limit only bounds how hollow the entry may become, and it is the
-# limit the search presses on. The deepest hollow is on the 50 and 60 mm waterlines 0.30 to
-# 0.40 m aft of the bow, behind the forefoot, 0.2 to 0.6 m long. Computed mean speed gain rises
-# with it (correlation 0.84 to 0.97 among the passing hulls of each entry_x arm): best passing
-# hull +0.0032 kn at 0.20 mm (strict arm), +0.0050 kn at 0.32 mm (entry), +0.0069 kn at 0.53 mm
-# (entry_x4), +0.0087 kn at 0.67 mm (entry_x2), the last two after one stage.
-# The limit is 0.75 mm (agent-3454, 2026-11-30, under the owner's instruction to set it "where
-# you find the best value for entry"). It is where more hollow stops buying speed. Best passing
-# hull by depth over all entry arms of k109_rsi_v14_cloud after two to three stages (about 9,000
-# hulls searched with relaxed entry turn; mean gain at 40/60/90 W over v0.2.5, search model):
+# limit the searches pressed on.
+#
+# What the 0.75 mm limit rests on (gates version 17, agent-3454, 2026-11-30):
+#   * The three releases read 0.40, 0.41 and 0.35 mm at their deepest (table above). The limit
+#     allows about twice the hollow of the hulls the owner has accepted.
+#   * The hollow has no measured effect on drag. A twin of the k109_rsi_v16_deep winner with only
+#     its hollow filled changes the computed net drag by 0.0004 N (panel sweep of 2026-11-30,
+#     ~/.cache/kayak-10-9/campaigns/k109_rsi_v16_deep/panel_sweep/).
+#   * 0.75 mm is therefore a fairness bound, chosen by the campaign lead. It is not derived from
+#     speed, and it is the owner's to change.
+#
+# What was believed when the limit was first set (gates version 16, same day), and what was found.
+# The version-16 text here said the limit "is where more hollow stops buying speed" and gave the
+# best passing hull by hollow depth over the entry arms of k109_rsi_v14_cloud (about 9,000 hulls,
+# mean gain at 40/60/90 W over v0.2.5, search model of gates version 16, six-waterline depths):
 #
 #   hollow depth   0.20   0.26   0.31   0.37   0.64   0.67   0.71   0.83   0.87   1.01   1.05 mm
 #   gain          +3.2   +4.3   +5.0   +5.6   +8.8   +9.0   +9.2   +9.5   +9.3   +9.5   +9.6 x 0.001 kn
 #   pinch          0.14   0.14   0.14   0.13   0.14   0.14   0.13   0.17   0.17   0.19   0.19 deg
 #
-# From 0.20 to 0.71 mm the gain rises by 0.0060 kn; from 0.71 to 1.05 mm by 0.0004 kn, while the
-# pinch reading leaves the 0.13 to 0.14 deg of the faired hulls. What the hollow costs was
-# measured on two hulls on the rented verification node (verify_c4d/first_entry_x2 and
-# first_entry_x8, 0.70 and 0.76 mm): both clear the unseen-grid drag bar in both poses, by 0.004 N
-# (worst pose and grid family -0.054 N at 5.5 kn against the 0.05 N bar; the 0.32 mm hull of
-# arm entry reached -0.037 N and did not clear it); bow dips rise 13 to 14 % against v0.2.5
-# (6 % at 0.32 mm) and the seakeeping gates against the Epic 18X still pass with no margin left
-# on one of 49; the paired CFD screen of the 0.76 mm hull reads +0.21 N at 5.5 kn against its
-# +0.25 N limit (+0.00 to +0.10 N on seven hulls of 0.19 to 0.33 mm). A deeper hollow would
-# therefore add almost no computed speed and move against three independent checks.
+# That table is a correct record of what the search model returned, and the framing was wrong:
+#   * The gain did not come from the hollow. It was wetted area: the winner has 115 cm2 less
+#     wetted surface than v0.2.5, the friction formula (rsi.evaluator.local_friction_ratio)
+#     credited that, and the credit outweighed a wave penalty. Hollow depth rose with the gain
+#     because the same shape changes that removed area also hollowed the entry.
+#   * Converged double-body RANS does not confirm the formula's credit (rsi.gates, version 17),
+#     so since version 17 a friction decrease earns nothing, and under that rule these hulls are
+#     slower than v0.2.5, not faster.
+#   * The depths in the table were read on six waterlines and are 0.2 to 0.4 mm below the
+#     deepest hollow of the same hulls.
+# The version-16 text also cited three checks as moving against a deeper hollow (verification
+# drag bar on unseen grids, bow dips against the Epic 18X, the paired CFD screen at +0.21 N
+# against +0.25 N). Bow dips did rise 13 to 14 % on the 0.70 and 0.76 mm hulls. The drag bar of
+# that day read hull pressure on grids that are not converged for this hull, and the paired CFD
+# screen cannot measure a difference of this size (rsi.gates, version 17); neither supports a
+# statement about the hollow.
 # Arms that also freed kayak-gen's waterline-hollow rule (entry_x4_wl, entry_x8_wl) reached the
-# same gain without using that freedom.
+# same computed gain without using that freedom.
 FAIRNESS_ENTRY_PINCH_MAX_DEG = 0.35
 FAIRNESS_ENTRY_HOLLOW_DEPTH_MAX_MM = 0.75
 FAIRNESS_BUTTOCK_0075_PEAK_MAX_DEG = 3.50
@@ -90,20 +119,50 @@ V023_FLOORS_FILE = "rsi-v023-floors.json"
 # Seakeeping rows the Tier 2 gates compare against, for the active hull and for the Epic 18X: the
 # output of cad/run_capytaine_seakeeping.py with irregular-frequency removal.
 SEAKEEPING_REFERENCE_FILE = "rsi-seakeeping-reference.json"
-# The baseline's own local-friction ratios (rsi.evaluator.local_friction_ratio) per load and speed.
-# Candidates are charged friction relative to these, so the baseline keeps its published speeds.
+# The baseline's own friction by the formula (rsi.evaluator.local_friction_ratio) per load and
+# speed: its local-friction ratios, and its friction in newtons. A candidate's formula friction is
+# taken relative to the ratios, and the newtons are the friction every hull is charged before the
+# no-credit rule adds a candidate's increase (rsi.evaluator.charged_friction).
 FRICTION_REFERENCE_FILE = "rsi-friction-reference.json"
-# Baseline v0.2.3 panel-solver and Michell wave reference (versioned under rsi/, leaving data/ untouched).
+# Baseline panel-solver wave reference and Michell comparison (versioned under rsi/, leaving data/
+# untouched).
 PANEL_WAVE_REFERENCE_FILE = "panel_wave_reference.json"
-PANEL_WAVE_EXPECTED_GRID_FAMILY: tuple[tuple[int, int, int], ...] = (
-    (45, 27, 8),
-    (50, 30, 8),
-    (55, 33, 8),
-)
+PANEL_WAVE_REFERENCE_VERSION = 2
+# The wave term of Tier 1 since gates version 17 (rsi.gates). These are this boat's choices; the
+# solver (rsi.panel_solver) knows none of them. The stored reference file must carry the same
+# values, and a campaign records them in its provenance.
+#   * One grid, named here so that results can say which grid they are from: 60 stations along the
+#     waterline, 36 free-surface rows a side, 8 panels down each half section. With the lateral
+#     low-pass term on, one 60-station solve replaces the three-grid average of versions 10 to 16
+#     (differences scatter under 1 mN from grid to grid; docs/panel-solver/README.md).
+#   * The lateral low-pass term at the solver's tested strength.
+#   * The reading: wave resistance from the wave field (mean of the wide momentum box, the close
+#     momentum box and the wave cuts; rsi.panel_solver.wave_drag), not the hull pressure integral.
+#   * The pose: running. Each hull is solved at its own free sinkage and trim at each speed.
+PANEL_WAVE_GRID_NAME = "wf60"
+PANEL_WAVE_EXPECTED_GRID_FAMILY: tuple[tuple[int, int, int], ...] = ((60, 36, 8),)
 PANEL_WAVE_EXPECTED_PRECISION = "single"
 PANEL_WAVE_EXPECTED_LINEARISATION = "dawson"
+PANEL_WAVE_EXPECTED_LOWPASS = LOWPASS_RATE
+PANEL_WAVE_EXPECTED_READING = "wave_field"
+PANEL_WAVE_EXPECTED_POSE = "running"
+# Most flow solves the free sinkage and trim of one speed may take; a speed that has not settled
+# by this count is not measured (rsi.evaluator.running_wave_drag). The baseline needs 4 at 3.5 kn
+# and, at its slowest speed to settle, 12 at 225 lb, 13 at 230 lb and 14 at 265 lb (2026-11-30;
+# the reference file records them as baseline_pose_iterations_max). The solver's own default of
+# 12 would leave the baseline itself unmeasured at 7.0 to 7.75 kn at the two heavier loads.
+PANEL_WAVE_EXPECTED_POSE_MAX_ITERATIONS = 30
 PANEL_WAVE_EXPECTED_MESH_RESOLUTION = (441, 129)
-_PANEL_CONFIG_VARIED_KEYS = ("nx_hull", "ny_fs", "nz_hull", "precision", "linearisation")
+# PanelConfig fields the wave term sets itself; the reference file records them one by one.
+_PANEL_CONFIG_VARIED_KEYS = (
+    "nx_hull",
+    "ny_fs",
+    "nz_hull",
+    "precision",
+    "linearisation",
+    "lowpass",
+    "wave_field",
+)
 
 
 def panel_solver_sha256() -> str:
@@ -297,7 +356,15 @@ class OpenFoamBaseline:
 
 @dataclass(frozen=True)
 class PanelWaveReference:
-    """Versioned fixed level-pose panel-solver reference for Tier-1 wave resistance."""
+    """Settings of the Tier 1 wave term and the baseline's own values under them.
+
+    ``grid_family`` holds the one grid of the wave term, (stations, free-surface rows, girth
+    panels); it stays a tuple of grids because campaign provenance and older tools read it so.
+    ``baseline_panel_rw_N`` is what the objective uses: per load, the baseline's wave resistance
+    at each speed from the wave field, in the running pose. ``baseline_level_rw_N`` is the same
+    reading at level pose and ``baseline_readings`` every reading of every load
+    (rsi.evaluator.solve_panel_wave_curve); both are reported, not judged.
+    """
 
     version: int
     grid_family: tuple[tuple[int, int, int], ...]
@@ -311,6 +378,19 @@ class PanelWaveReference:
     panel_solver_sha256: str = ""
     panel_config_defaults: dict[str, Any] | None = None
     mesh_resolution: tuple[int, int] = PANEL_WAVE_EXPECTED_MESH_RESOLUTION
+    grid_name: str = PANEL_WAVE_GRID_NAME
+    lowpass: float = PANEL_WAVE_EXPECTED_LOWPASS
+    reading: str = PANEL_WAVE_EXPECTED_READING
+    pose: str = PANEL_WAVE_EXPECTED_POSE
+    pose_max_iterations: int = PANEL_WAVE_EXPECTED_POSE_MAX_ITERATIONS
+    # Quadrature of the wave-field readings: None is the solver's own (PanelConfig.ff_ny, ff_nz
+    # and panel_solver.CLOSE_BOX_NY, CLOSE_BOX_NZ), which the stored reference uses. A mapping
+    # with any of ff_ny, ff_nz, close_ny, close_nz, pair_budget is for small grids in tests.
+    quadrature: dict[str, int] | None = None
+    baseline_level_rw_N: dict[int, tuple[float, ...]] | None = None
+    baseline_readings: dict[int, dict[str, Any]] | None = None
+    # Per load: the most flow solves the baseline's running pose needed at any speed.
+    baseline_pose_iterations_max: dict[int, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -318,11 +398,27 @@ class PanelWaveReference:
             "panel_solver_sha256": self.panel_solver_sha256,
             "panel_config_defaults": None if self.panel_config_defaults is None else dict(self.panel_config_defaults),
             "mesh_resolution": list(self.mesh_resolution),
+            "grid_name": self.grid_name,
             "grid_family": [list(g) for g in self.grid_family],
             "precision": self.precision,
             "linearisation": self.linearisation,
+            "lowpass": self.lowpass,
+            "reading": self.reading,
+            "pose": self.pose,
+            "pose_max_iterations": self.pose_max_iterations,
+            "baseline_pose_iterations_max": (
+                None
+                if self.baseline_pose_iterations_max is None
+                else {str(k): int(v) for k, v in self.baseline_pose_iterations_max.items()}
+            ),
+            "quadrature": None if self.quadrature is None else dict(self.quadrature),
             "speeds_kn": list(self.speeds_kn),
             "baseline_panel_rw_N": {str(k): list(v) for k, v in self.baseline_panel_rw_N.items()},
+            "baseline_level_rw_N": (
+                None
+                if self.baseline_level_rw_N is None
+                else {str(k): list(v) for k, v in self.baseline_level_rw_N.items()}
+            ),
             "baseline_michell_rw_N": {str(k): list(v) for k, v in self.baseline_michell_rw_N.items()},
             "michell_kn_225": {str(k): v for k, v in self.michell_kn_225.items()},
             "michell_kn_225_exact": {str(k): v for k, v in self.michell_kn_225_exact.items()},
@@ -379,10 +475,12 @@ class BaselineReference:
     kn_225_exact: dict[int, float] | None = None
     kn_265: dict[int, float] | None = None
     kn_265_exact: dict[int, float] | None = None
-    # Per load (lb): local-friction ratio of the baseline at each resistance speed. None switches
-    # the local-friction charge off, which is how the reference file itself is produced.
+    # Per load (lb): local-friction ratio of the baseline at each resistance speed, and its
+    # friction in newtons there. None switches the comparison with the baseline off (a hull is
+    # then charged its own plain ITTC-57 friction), which is how the reference file is produced.
     friction_ratio: dict[int, tuple[float, ...]] | None = None
     friction_speeds_kn: tuple[float, ...] | None = None
+    friction_N: dict[int, tuple[float, ...]] | None = None
     panel_wave: PanelWaveReference | None = None
     floors: V023Floors | None = None
     shell_area_m2: float = 5.791515
@@ -529,6 +627,7 @@ def load_baseline_reference(
     capytaine_raw = json.loads((root / "data" / SEAKEEPING_REFERENCE_FILE).read_text())
     friction_ratio: dict[int, tuple[float, ...]] | None = None
     friction_speeds_kn: tuple[float, ...] | None = None
+    friction_newtons: dict[int, tuple[float, ...]] | None = None
     if with_friction_reference:
         friction_raw = json.loads((root / "data" / FRICTION_REFERENCE_FILE).read_text())
         if friction_raw.get("design_hash") != hull.design_hash():
@@ -542,6 +641,18 @@ def load_baseline_reference(
         }
         if any(len(vals) != len(friction_speeds_kn) for vals in friction_ratio.values()):
             raise ValueError(f"data/{FRICTION_REFERENCE_FILE} has a ratio list that does not match its speeds")
+        if not isinstance(friction_raw.get("friction_N"), dict):
+            raise ValueError(
+                f"data/{FRICTION_REFERENCE_FILE} has no baseline friction in newtons (gates version 17); "
+                "regenerate it with scripts/build_rsi_friction_reference.py"
+            )
+        friction_newtons = {
+            int(lb): tuple(float(x) for x in vals) for lb, vals in friction_raw["friction_N"].items()
+        }
+        if sorted(friction_newtons) != sorted(friction_ratio) or any(
+            len(vals) != len(friction_speeds_kn) for vals in friction_newtons.values()
+        ):
+            raise ValueError(f"data/{FRICTION_REFERENCE_FILE} has a friction list that does not match its ratios")
     openfoam_raw = json.loads((root / "data" / "openfoam-cfd-metrics.json").read_text())
     panel_wave: PanelWaveReference | None = None
     panel_raw: dict[str, Any] | None = None
@@ -552,10 +663,24 @@ def load_baseline_reference(
                 f"rsi/{PANEL_WAVE_REFERENCE_FILE} was made for another hull; regenerate it with "
                 "scripts/build_rsi_panel_wave_reference.py"
             )
+        if int(panel_raw.get("version", 0)) != PANEL_WAVE_REFERENCE_VERSION:
+            raise ValueError(
+                f"rsi/{PANEL_WAVE_REFERENCE_FILE} is version {panel_raw.get('version')!r}, not "
+                f"{PANEL_WAVE_REFERENCE_VERSION} (wave-field reading in the running pose); regenerate it "
+                "with scripts/build_rsi_panel_wave_reference.py"
+            )
         p_speeds = tuple(float(v) for v in panel_raw["speeds_kn"])
         p_grids = tuple((int(g[0]), int(g[1]), int(g[2])) for g in panel_raw["grid_family"])
         p_prec = str(panel_raw["precision"])
         p_lin = str(panel_raw["linearisation"])
+        p_settings = (
+            panel_raw.get("grid_name"),
+            panel_raw.get("lowpass"),
+            panel_raw.get("reading"),
+            panel_raw.get("pose"),
+            panel_raw.get("pose_max_iterations"),
+            panel_raw.get("quadrature"),
+        )
         raw_mesh = panel_raw.get("mesh_resolution")
         p_mesh = (int(raw_mesh[0]), int(raw_mesh[1])) if isinstance(raw_mesh, list) and len(raw_mesh) == 2 else None
         p_sha256 = str(panel_raw.get("panel_solver_sha256") or "")
@@ -582,9 +707,27 @@ def load_baseline_reference(
             raise ValueError(
                 f"rsi/{PANEL_WAVE_REFERENCE_FILE} solver grid/precision/linearisation mismatch"
             )
+        if p_settings != (
+            PANEL_WAVE_GRID_NAME,
+            PANEL_WAVE_EXPECTED_LOWPASS,
+            PANEL_WAVE_EXPECTED_READING,
+            PANEL_WAVE_EXPECTED_POSE,
+            PANEL_WAVE_EXPECTED_POSE_MAX_ITERATIONS,
+            None,
+        ):
+            raise ValueError(
+                f"rsi/{PANEL_WAVE_REFERENCE_FILE} grid name/low-pass/reading/pose mismatch: {p_settings!r}"
+            )
         p_rw = {int(lb): tuple(float(x) for x in vals) for lb, vals in panel_raw["baseline_panel_rw_N"].items()}
+        p_level = {int(lb): tuple(float(x) for x in vals) for lb, vals in panel_raw["baseline_level_rw_N"].items()}
+        p_readings = {int(lb): dict(vals) for lb, vals in panel_raw["baseline_readings"].items()}
+        p_iterations = {int(lb): int(v) for lb, v in panel_raw["baseline_pose_iterations_max"].items()}
+        if p_iterations != {lb: max(rec["running"]["pose_iterations"]) for lb, rec in p_readings.items()}:
+            raise ValueError(
+                f"rsi/{PANEL_WAVE_REFERENCE_FILE} baseline_pose_iterations_max does not match its readings"
+            )
         m_rw = {int(lb): tuple(float(x) for x in vals) for lb, vals in panel_raw["baseline_michell_rw_N"].items()}
-        if any(len(vals) != len(p_speeds) for vals in p_rw.values()) or any(len(vals) != len(p_speeds) for vals in m_rw.values()):
+        if any(len(vals) != len(p_speeds) for group in (p_rw, m_rw, p_level) for vals in group.values()):
             raise ValueError(f"rsi/{PANEL_WAVE_REFERENCE_FILE} wave lists do not match its speeds")
         panel_wave = PanelWaveReference(
             version=int(panel_raw["version"]),
@@ -599,6 +742,9 @@ def load_baseline_reference(
             panel_solver_sha256=p_sha256,
             panel_config_defaults=dict(p_cfg),
             mesh_resolution=p_mesh,
+            baseline_level_rw_N=p_level,
+            baseline_readings=p_readings,
+            baseline_pose_iterations_max=p_iterations,
         )
 
     hydro_3 = specs["hydro_3load"]
@@ -778,6 +924,7 @@ def load_baseline_reference(
         kn_265_exact=kn_265_exact,
         friction_ratio=friction_ratio,
         friction_speeds_kn=friction_speeds_kn,
+        friction_N=friction_newtons,
         panel_wave=panel_wave,
         floors=floors,
         shell_area_m2=float(hydro_3.get("shell_area_m2", 5.791515)),

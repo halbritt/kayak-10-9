@@ -25,6 +25,7 @@ from kayakgen.model.hull import Hull
 
 from rsi.baseline import (
     DEFAULT_REPO_ROOT,
+    PANEL_WAVE_GRID_NAME,
     BaselineReference,
     load_baseline_reference,
     panel_solver_sha256,
@@ -40,7 +41,11 @@ from rsi.diagnose import (
 from rsi.evaluator import (
     PANEL_WAVE_GRID_FAMILY,
     PANEL_WAVE_LINEARISATION,
+    PANEL_WAVE_LOWPASS,
+    PANEL_WAVE_POSE,
     PANEL_WAVE_PRECISION,
+    PANEL_WAVE_READING,
+    RESISTANCE_SPEEDS_KN,
     CandidateMetrics,
     LoadEvalMetrics,
     check_fast_waterline_hollow,
@@ -223,6 +228,11 @@ def _collect_provenance(repo_root: Path, space: DesignSpace, baseline: BaselineR
         "panel_grid_family": [list(g) for g in (pw.grid_family if pw else PANEL_WAVE_GRID_FAMILY)],
         "panel_precision": pw.precision if pw else PANEL_WAVE_PRECISION,
         "panel_linearisation": pw.linearisation if pw else PANEL_WAVE_LINEARISATION,
+        # Gates version 17: the wave term's grid name, low-pass strength, reading and pose.
+        "panel_grid_name": pw.grid_name if pw else PANEL_WAVE_GRID_NAME,
+        "panel_lowpass": pw.lowpass if pw else PANEL_WAVE_LOWPASS,
+        "panel_wave_reading": pw.reading if pw else PANEL_WAVE_READING,
+        "panel_wave_pose": pw.pose if pw else PANEL_WAVE_POSE,
         "cupy_version": cupy_ver,
         "cuda_runtime_version": cuda_ver,
     }
@@ -345,6 +355,17 @@ def _metrics_from_dict(raw: dict[str, Any]) -> CandidateMetrics:
         if isinstance(fr_raw, dict)
         else None
     )
+
+    def _by_load(name: str) -> dict[int, tuple[float, ...]] | None:
+        val = raw.get(name)
+        if not isinstance(val, dict):
+            return None
+        return {int(k): tuple(float(x) for x in v) for k, v in val.items()}
+
+    readings_raw = raw.get("panel_wave_readings")
+    readings_obj = (
+        {int(k): dict(v) for k, v in readings_raw.items()} if isinstance(readings_raw, dict) else None
+    )
     mesh_res = tuple(int(x) for x in raw.get("mesh_resolution", (441, 129)))
     return CandidateMetrics(
         valid=bool(raw.get("valid", False)),
@@ -398,6 +419,8 @@ def _metrics_from_dict(raw: dict[str, Any]) -> CandidateMetrics:
         entry_zone_max_turn_deg=raw.get("entry_zone_max_turn_deg"),
         entry_hollow_depth_mm=raw.get("entry_hollow_depth_mm"),
         entry_pinch_max_deg=raw.get("entry_pinch_max_deg"),
+        entry_hollow_height_m=raw.get("entry_hollow_height_m"),
+        entry_hollow_aft_m=raw.get("entry_hollow_aft_m"),
         buttock_0075_peak_deg=raw.get("buttock_0075_peak_deg"),
         forebody_max_keel_groove_mm=raw.get("forebody_max_keel_groove_mm"),
         forebody_min_k=raw.get("forebody_min_k"),
@@ -410,9 +433,17 @@ def _metrics_from_dict(raw: dict[str, Any]) -> CandidateMetrics:
         kn_230=kn230_obj,
         kn_230_exact=kn230_ex_obj,
         friction_ratio=fr_obj,
+        friction_formula_N=_by_load("friction_formula_N"),
+        friction_change_N=_by_load("friction_change_N"),
+        friction_debit_N=_by_load("friction_debit_N"),
+        panel_wave_readings=readings_obj,
         wave_model=raw.get("wave_model"),
         wave_backend=raw.get("wave_backend"),
-        panel_rw_225_N=tuple(float(x) for x in raw["panel_rw_225_N"]) if raw.get("panel_rw_225_N") is not None else None,
+        panel_rw_225_N=(
+            tuple(None if x is None else float(x) for x in raw["panel_rw_225_N"])
+            if raw.get("panel_rw_225_N") is not None
+            else None
+        ),
         michell_rw_225_N=tuple(float(x) for x in raw["michell_rw_225_N"]) if raw.get("michell_rw_225_N") is not None else None,
         michell_kn_225=mk_obj,
         michell_kn_225_exact=mk_ex_obj,
@@ -1848,6 +1879,10 @@ def run_campaign(
                 "panel_grid_family",
                 "panel_precision",
                 "panel_linearisation",
+                "panel_grid_name",
+                "panel_lowpass",
+                "panel_wave_reading",
+                "panel_wave_pose",
                 "panel_solver_sha256",
             ):
                 if key == "panel_solver_sha256" and key not in state.provenance:
@@ -1925,7 +1960,16 @@ def run_campaign(
             ):
                 raise RuntimeError(f"Fresh baseline panel evaluation failed: {base_metrics.error}")
             ref_rw = np.asarray(baseline.panel_wave.baseline_panel_rw_N[225], dtype=float)
-            got_rw = np.asarray(base_metrics.panel_rw_225_N, dtype=float)
+            # None is a speed whose running pose did not settle; the reference has every speed.
+            got_rw = np.asarray(
+                [math.nan if x is None else float(x) for x in base_metrics.panel_rw_225_N], dtype=float
+            )
+            if not np.all(np.isfinite(got_rw)):
+                raise RuntimeError(
+                    "Fresh baseline panel_rw_225_N drifted from rsi/panel_wave_reference.json: not measured at "
+                    f"{RESISTANCE_SPEEDS_KN[int(np.flatnonzero(~np.isfinite(got_rw))[0])]:.2f} kn "
+                    "(the running pose did not settle)"
+                )
             max_rw_diff = float(np.max(np.abs(got_rw - ref_rw)))
             if max_rw_diff > 1e-3:
                 raise RuntimeError(
