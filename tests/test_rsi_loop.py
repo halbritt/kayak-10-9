@@ -791,7 +791,10 @@ def test_tier2_diagnostic_mode_preserves_pareto_candidates() -> None:
     top_dry = res_dry.pareto_front[0]
     assert top_dry["gate_report"]["passed"] is True
     assert top_dry["tier2_passed"] is False
-    assert top_dry["tier2_gate_report"]["passed"] is False
+    # Gates version 17: the CFD dry run is a reported finding and fails no gate (up to version 16
+    # it failed the Tier 2 gate report). The quick seakeeping run still leaves Tier 2 unpassed.
+    assert top_dry["tier2_gate_report"]["passed"] is True
+    assert [f["gate"] for f in top_dry["tier2_gate_report"]["cfd_findings"]] == ["cfd_dry_run"]
     assert len(res_dry.tier2_verified) == 1
 
     res_quick = run_campaign(

@@ -392,9 +392,9 @@ def baseline_and_metrics(tmp_path_factory: pytest.TempPathFactory) -> tuple:
 
 def _cfd_gates(report) -> dict[str, float]:
     """Margins of the CFD checks. Since gates version 17 they are reported (cfd_margins), not
-    gate margins: no CFD check fails a hull."""
+    gate margins: no CFD check fails a hull, and none is a violation."""
     assert not [g for g in report.margins if g.startswith("cfd_")]
-    assert not list(report.cfd_findings)
+    assert not [v for v in report.violations if v.gate.startswith("cfd_")]
     return dict(report.cfd_margins)
 
 
