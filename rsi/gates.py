@@ -97,7 +97,49 @@ from rsi.fidelity import CfdMetrics, SeakeepingMetrics
 #      reaches +0.0095 kn against +0.0096 kn for entry_x4 without it), and freeing it would also
 #      allow hollows 1 to 2.7 m aft of the bow, which the owner did not ask for.
 #      No other limit changes.
-GATES_VERSION = "16"
+#  17: owner, 2026-11-30: "fix the objective. I'd like to do a deep search on wave drag." Four
+#      changes, each after a measurement of that day. No Tier 0/1 limit and no seakeeping gate
+#      changes; the speed objective, its powers and the no-loss speed gates keep their form and
+#      are computed from a different drag.
+#      (a) Wave term (rsi.baseline PANEL_WAVE_*, rsi.evaluator.solve_panel_wave_curve). It was the
+#      hull pressure integral of a level-pose Dawson solve, averaged over three grids (45, 50, 55
+#      stations). It is now read from the wave field of one solve on the 60-station grid "wf60"
+#      with the lateral low-pass term on (mean of the wide momentum box, the close momentum box
+#      and the wave cuts), with each hull at its own free sinkage and trim at each speed. Why: the
+#      hull pressure integral is not grid-converged on this beamy hull and reads 0.05 to 0.16 N
+#      low on the differences the searches produced, in the direction they moved; the same
+#      solution read from its wave field is converged, and with the low-pass term one grid
+#      scatters under 1 mN. Why the running pose: the sign of a difference can depend on the pose.
+#      v0.2.5 against v0.2.3 gains 0.16 to 0.19 N at 5.5 kn in the running pose and loses 0.05 to
+#      0.08 N at level pose. The level-pose value and the hull-pressure value are recorded for
+#      every hull (CandidateMetrics.panel_wave_readings) and reported here
+#      (wave_level_delta_<speed>_N, wave_pressure_delta_<speed>_N); neither is judged.
+#      (b) Friction: no credit, full debit (rsi.evaluator.charged_friction). The drag of the
+#      speed tables is the baseline's friction, plus the candidate's wave drag, plus the
+#      candidate's friction-formula increase over the baseline where the formula says friction
+#      rose. A decrease earns nothing. Why: converged double-body RANS confirms 16 to 95 % of the
+#      formula's friction gain depending on where skin is removed, changes sign with grid density
+#      for one hull, and differs by a factor of two between turbulence models. The formula's
+#      change and the debit applied are reported (friction_change_<speed>_N,
+#      friction_debit_<speed>_N).
+#      (c) Entry hollow depth is read where it is deepest (waterlines every 2 mm from 50 to
+#      101.6 mm, and 1 mm either side of the deepest), not on six waterlines 10 mm apart, which
+#      missed the hollow at 54 to 56 mm (v0.2.5: 0.13 mm on the six, 0.35 mm at its deepest; the
+#      winner of k109_rsi_v16_deep: 0.74 and 1.11 mm). The limit stays 0.75 mm, now a fairness
+#      bound on the corrected reading (rsi.baseline FAIRNESS_ENTRY_*). The pinch gate is unchanged.
+#      (d) Free-surface CFD is no longer a gate. A CFD result given to evaluate_gates is reported
+#      (GateReport.cfd_findings and cfd_margins, and the cfd_* entries of GateReport.reported
+#      with the solver identity of a paired result) and never fails a hull; promotion no longer
+#      requires it
+#      (rsi.promote). Why: the paired screen cannot measure differences of the size the search
+#      works with (final report ~/.cache/kayak-10-9/reports/paired-cfd-ensemble-2026-11-30.md).
+#      Its checks trip on pairs with zero difference in about half of the later averaging
+#      windows, and its reading is one draw of a flow that never becomes steady, on a mesh with
+#      four cells per wave height. The cold-start screen compares two such runs made apart and
+#      is weaker still. The limits below (CFD_*) now only say when a finding is written.
+#      Finalist verification (rsi.finalists) changes with (a) and (b): wave-field net drag at 60
+#      and 80 stations, bar applied in the running pose to the value plus its error.
+GATES_VERSION = "17"
 
 # Class limits (owner, 2026-11-27): "it's just an 18ft cap. USCA is 18ft and 8.5% beam at 4 in.
 # I can't think of any reason to go stricter". USCA 2026 Sea Kayak: "Maximum overall length of 18'
@@ -343,10 +385,17 @@ class GateReport:
     # Values shown beside the gates that do not decide pass or fail. None means not measured.
     # Numbers, except the solver digests of a paired CFD result, which are text.
     reported: dict[str, float | str | None] = field(default_factory=dict)
+    # What a free-surface CFD result would have failed while CFD was a gate (versions up to 16),
+    # in the form of a violation, and the margin of every CFD check that was made. Reported;
+    # ``passed``, ``violations`` and ``margins`` do not depend on them.
+    cfd_findings: tuple[GateViolation, ...] = ()
+    cfd_margins: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "passed": self.passed,
+            "cfd_findings": [v.to_dict() for v in self.cfd_findings],
+            "cfd_margins": {k: float(v) for k, v in self.cfd_margins.items()},
             "reported": {
                 k: (v if isinstance(v, str) else float(v) if v is not None and math.isfinite(float(v)) else None)
                 for k, v in self.reported.items()
@@ -1020,6 +1069,8 @@ def evaluate_gates(
         speed_gain_kn = float(sum(speed_gains) / len(speed_gains)) if speed_gains else 0.0
     else:
         speed_gain_kn = -10.0
+    if check_speed and not metrics.skip_resistance:
+        reported.update(drag_parts_report(metrics, baseline))
 
     # 7. Optional Tier 2 Capytaine seakeeping non-regression
     seakeeping_gains: list[float] = []
@@ -1209,7 +1260,35 @@ def evaluate_gates(
         float(sum(seakeeping_gains) / len(seakeeping_gains)) if seakeeping_gains else 0.0
     )
 
-    # 8. Optional Tier 2 OpenFOAM CFD non-regression
+    # 8. Optional Tier 2 OpenFOAM CFD: reported, not gated (gates version 17). Each check that a
+    #    result does not meet is written to cfd_findings; none of them is a violation.
+    cfd_findings: list[GateViolation] = []
+    cfd_margins: dict[str, float] = {}
+
+    def _cfd_finding(
+        gate: str,
+        cond: bool,
+        margin: float,
+        msg: str,
+        actual: float | str | None,
+        limit: float | str | None,
+    ) -> None:
+        safe_margin = float(margin)
+        if not math.isfinite(safe_margin):
+            safe_margin = -1.0
+            cond = False
+        cfd_margins[gate] = safe_margin
+        if not cond:
+            cfd_findings.append(
+                GateViolation(
+                    gate=gate,
+                    message=msg,
+                    actual=_json_safe_scalar(actual),
+                    limit=_json_safe_scalar(limit),
+                    margin=safe_margin,
+                )
+            )
+
     if cfd is not None:
         if not cfd.valid:
             if cfd.mode == CFD_PAIRED_MODE and isinstance(cfd.mesh_info, Mapping) and "solver_identity" in cfd.mesh_info:
@@ -1217,7 +1296,7 @@ def evaluate_gates(
                 ref_sha, cand_sha, _ = _cfd_solver_digests(cfd)
                 reported["cfd_reference_interfoam_sha256"] = ref_sha
                 reported["cfd_candidate_interfoam_sha256"] = cand_sha
-            _require(
+            _cfd_finding(
                 "cfd_valid",
                 False,
                 -1.0,
@@ -1226,17 +1305,17 @@ def evaluate_gates(
                 "valid",
             )
         if cfd.dry_run:
-            _require(
+            _cfd_finding(
                 "cfd_dry_run",
                 False,
                 -1.0,
-                "Tier 2 OpenFOAM CFD dry_run=True cannot satisfy promotion gate",
+                "Tier 2 OpenFOAM CFD dry_run=True: staged, not solved",
                 "dry_run",
                 "executed",
             )
         elif cfd.valid:
             if cfd.speeds is not None and not isinstance(cfd.speeds, Mapping):
-                _require(
+                _cfd_finding(
                     "cfd_speeds_malformed",
                     False,
                     -1.0,
@@ -1251,8 +1330,8 @@ def evaluate_gates(
             }
             paired = cfd.mode == CFD_PAIRED_MODE
             if paired:
-                # Gates version 15: the reference and the candidate's continuation must come from
-                # one solver binary. A result without the record is "unknown" and fails too.
+                # The reference and the candidate's continuation should come from one solver
+                # binary (a gate in versions 15 and 16). A result without the record is "unknown".
                 ref_sha, cand_sha, allowed = _cfd_solver_digests(cfd)
                 reported["cfd_reference_interfoam_sha256"] = ref_sha
                 reported["cfd_candidate_interfoam_sha256"] = cand_sha
@@ -1260,7 +1339,7 @@ def evaluate_gates(
                 reported["cfd_foreign_reference_allowed"] = 1.0 if allowed and not same_binary else 0.0
                 if not same_binary and not allowed:
                     unknown = ref_sha is None or cand_sha is None
-                    _require(
+                    _cfd_finding(
                         "cfd_reference_solver",
                         False,
                         -1.0,
@@ -1296,7 +1375,7 @@ def evaluate_gates(
                         delta = _finite_float(sp_data.get("drag_delta_N"))
                         drift = _finite_float(sp_data.get("drag_delta_drift_N"))
                     if delta is None or drift is None:
-                        _require(
+                        _cfd_finding(
                             f"cfd_missing_{sp_key}",
                             False,
                             -1.0,
@@ -1305,9 +1384,9 @@ def evaluate_gates(
                             sp_key,
                         )
                         continue
-                    # Branch change (gates version 14). A result stored before the indicators
-                    # existed has no "branch_change" and is judged as before; anything but an
-                    # explicit false in a result that has the key fails.
+                    # Branch change (a gate in versions 14 to 16). A result stored before the
+                    # indicators existed has no "branch_change"; anything but an explicit false
+                    # in a result that has the key is a finding.
                     if "branch_change" in sp_data:
                         flagged = sp_data.get("branch_change") is not False
                         attempts = sp_data.get("attempts")
@@ -1329,7 +1408,7 @@ def evaluate_gates(
                             def _shown(val: float | None, unit: str) -> str:
                                 return "not recorded" if val is None else f"{val:+.2f} {unit}"
 
-                            _require(
+                            _cfd_finding(
                                 f"cfd_no_measurement_{sp_key}",
                                 False,
                                 -1.0,
@@ -1344,7 +1423,7 @@ def evaluate_gates(
                                 "same flow state as the baseline",
                             )
                             continue
-                    _require(
+                    _cfd_finding(
                         f"cfd_drag_delta_{sp_key}",
                         delta <= CFD_PAIRED_DRAG_TOL_N,
                         CFD_PAIRED_DRAG_TOL_N - delta,
@@ -1353,7 +1432,7 @@ def evaluate_gates(
                         delta,
                         CFD_PAIRED_DRAG_TOL_N,
                     )
-                    _require(
+                    _cfd_finding(
                         f"cfd_settled_{sp_key}",
                         abs(drift) <= CFD_PAIRED_DRIFT_TOL_N,
                         CFD_PAIRED_DRIFT_TOL_N - abs(drift),
@@ -1365,7 +1444,7 @@ def evaluate_gates(
                     )
                     continue
                 if not isinstance(sp_data, Mapping) or "drag_total_N" not in sp_data:
-                    _require(
+                    _cfd_finding(
                         f"cfd_missing_{sp_key}",
                         False,
                         -1.0,
@@ -1377,7 +1456,7 @@ def evaluate_gates(
                 raw_drag = sp_data["drag_total_N"]
                 drag = _finite_float(raw_drag)
                 lim = base_sp.drag_total_N + CFD_DRAG_TOL_N
-                _require(
+                _cfd_finding(
                     f"cfd_drag_{sp_key}",
                     drag is not None and drag <= lim,
                     (lim - drag) if drag is not None else -1.0,
@@ -1431,7 +1510,82 @@ def evaluate_gates(
         margins=margins,
         objectives=objectives,
         reported=reported,
+        cfd_findings=tuple(cfd_findings),
+        cfd_margins=cfd_margins,
     )
+
+
+# Speeds at which the parts of the objective's drag are shown beside the gates, in knots: the two
+# speeds of the finalist bar (rsi.finalists) and the nearest computed speed to its third.
+DRAG_REPORT_SPEEDS_KN = (5.0, 5.5, 6.25)
+
+
+def drag_parts_report(metrics: CandidateMetrics, baseline: BaselineReference) -> dict[str, float | None]:
+    """The parts of the objective's drag at 225 lb, candidate minus baseline, in newtons.
+
+    For each speed of DRAG_REPORT_SPEEDS_KN (name ``<speed>kn``):
+
+    - ``wave_running_delta``: wave drag from the wave field in the running pose. It is the wave
+      part of the objective.
+    - ``wave_level_delta`` and ``wave_pressure_delta``: the same reading at level pose, and the
+      hull-pressure value in the running pose. Reported only.
+    - ``wave_running_spread``: half the range of the candidate's three wave-field readings.
+    - ``friction_change``: what the friction formula says changed (negative: less friction).
+    - ``friction_debit``: what the speed tables charge of it, never negative.
+    - ``net_drag_delta``: ``wave_running_delta`` plus ``friction_debit``, which is the change of
+      the drag the speed tables are made from.
+
+    A value is None where the hull or the baseline reference does not carry it.
+    """
+    out: dict[str, float | None] = {}
+    pw = baseline.panel_wave
+    speeds = list(pw.speeds_kn) if pw is not None else []
+    cand = (metrics.panel_wave_readings or {}).get(225) or {}
+    base = (pw.baseline_readings or {}).get(225) if pw is not None and pw.baseline_readings else None
+    base = base or {}
+
+    def _at(block: Any, pose: str, key: str, idx: int) -> float | None:
+        try:
+            return _finite_float(block[pose][key][idx])
+        except (KeyError, IndexError, TypeError):
+            return None
+
+    def _seq(by_load: Any, idx: int) -> float | None:
+        try:
+            return _finite_float(by_load[225][idx])
+        except (KeyError, IndexError, TypeError):
+            return None
+
+    for kn in DRAG_REPORT_SPEEDS_KN:
+        tag = f"{kn:g}kn"
+        idx = next((i for i, v in enumerate(speeds) if abs(v - kn) < 1e-9), None)
+        vals: dict[str, float | None] = dict.fromkeys(
+            (
+                "wave_running_delta",
+                "wave_level_delta",
+                "wave_pressure_delta",
+                "wave_running_spread",
+                "friction_change",
+                "friction_debit",
+                "net_drag_delta",
+            )
+        )
+        if idx is not None:
+            for name, pose, key in (
+                ("wave_running_delta", "running", "value_N"),
+                ("wave_level_delta", "level", "value_N"),
+                ("wave_pressure_delta", "running", "pressure_N"),
+            ):
+                a, b = _at(cand, pose, key, idx), _at(base, pose, key, idx)
+                vals[name] = a - b if a is not None and b is not None else None
+            vals["wave_running_spread"] = _at(cand, "running", "spread_N", idx)
+            vals["friction_change"] = _seq(metrics.friction_change_N, idx)
+            vals["friction_debit"] = _seq(metrics.friction_debit_N, idx)
+            if vals["wave_running_delta"] is not None and vals["friction_debit"] is not None:
+                vals["net_drag_delta"] = vals["wave_running_delta"] + vals["friction_debit"]
+        for name, val in vals.items():
+            out[f"{name}_{tag}_N"] = val
+    return out
 
 
 def relaxation_usage(

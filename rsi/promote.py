@@ -729,6 +729,8 @@ class PromotionReport:
         return follow_up_lines(self.follow_up, self.reference_refresh)
 
     def unseen_grid_line(self) -> str:
+        # The name is kept from gates versions up to 16, when the check averaged the hull pressure
+        # over grids the search had not used. It is the finalist drag check of rsi.finalists.
         chk = self.unseen_grid_check
         return f"unseen-grid drag check: {str(chk.get('status', 'unknown')).upper()}: {chk.get('detail', '')}"
 
@@ -980,7 +982,7 @@ def compare_candidate(
     tier2: bool = False,
     quick_seakeeping: bool = False,
     cfd_dry_run: bool = False,
-    cfd_mode: str = "paired",
+    cfd_mode: str | None = None,
     cfd_rerun_flagged: int = DEFAULT_RERUN_FLAGGED,
     skip_resistance: bool = False,
     mesh_resolution: tuple[int, int] = (441, 129),
@@ -992,9 +994,13 @@ def compare_candidate(
 ) -> ComparisonReport:
     """Evaluate (or accept precomputed) Tier 0/1 & optional Tier 2 metrics and compute deltas.
 
-    A paired CFD result passes the gates only if one solver binary built the reference and ran
-    the candidate. ``allow_foreign_cfd_reference`` accepts a result where that is not so or not
-    known; the report records it (``cfd_reference_solver``).
+    Tier 2 is the seakeeping gates. Free-surface CFD is not a gate (rsi.gates, version 17) and
+    is not run unless ``cfd_mode`` asks for it ("paired" or "cold"; None, the default, runs
+    none). A CFD result, computed here or given as ``cfd``, is reported: its drag difference, its
+    findings (``gate_report.cfd_findings``) and, for a paired result, whether one solver binary
+    built the reference and ran the candidate (``cfd_reference_solver``;
+    ``allow_foreign_cfd_reference`` is recorded there). None of it changes ``passed``,
+    ``tier2_passed`` or ``promotion_eligible``.
     """
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
@@ -1027,7 +1033,7 @@ def compare_candidate(
             d_hash,
             require_full_seakeeping=not quick_seakeeping,
             require_executed_cfd=not cfd_dry_run,
-            cfd_result_mode=expected_result_mode(cfd_mode, cfd_dry_run),
+            cfd_result_mode=None if cfd_mode is None else expected_result_mode(cfd_mode, cfd_dry_run),
             paired_reference=current_reference_key(baseline),
             # Tier 2 is being run here, so a paired result that is flagged or unassessed goes back
             # to the evaluation, which repeats flagged speeds up to cfd_rerun_flagged times.
@@ -1048,7 +1054,7 @@ def compare_candidate(
                     n_jobs=tier2_n_jobs,
                 )
             )
-        if eff_cfd is None:
+        if eff_cfd is None and cfd_mode is not None:
             eff_cfd = (
                 cached_cfd
                 if cached_cfd is not None
@@ -1083,19 +1089,11 @@ def compare_candidate(
         space=space,
     )
 
-    tier2_complete = bool(
-        eff_seak is not None
-        and eff_seak.valid
-        and not eff_seak.quick
-        and eff_cfd is not None
-        and eff_cfd.valid
-        and not eff_cfd.dry_run
-        and isinstance(eff_cfd.speeds, dict)
-        and "5.5kn" in eff_cfd.speeds
-        and "6.2kn" in eff_cfd.speeds
-    )
+    # Tier 2 is complete with full seakeeping. CFD is reported when present and required never
+    # (gates version 17): whether it ran, failed or was a dry run changes nothing here.
+    tier2_complete = bool(eff_seak is not None and eff_seak.valid and not eff_seak.quick)
     tier2_passed = bool(tier2_complete and gate_report.passed)
-    promotion_eligible = tier2_passed and eff_cfd is not None and eff_cfd.mode == PAIRED_MODE
+    promotion_eligible = tier2_passed
     deltas = _compute_deltas(eval_metrics, baseline, eff_seak, eff_cfd)
 
     return ComparisonReport(
@@ -1306,25 +1304,27 @@ def unseen_grid_check(
     entry = hits[0]
     out["candidate_id"] = entry.get("candidate_id")
     out["worst_dnet_at_gain_speed_N"] = entry.get("worst_dnet_at_gain_speed_N")
-    by_family = entry.get("clears_by_family")
-    if not isinstance(by_family, dict) or not all(isinstance(by_family.get(f), dict) for f in fin.BAR_FAMILIES):
-        return done("incomplete", f"{path} does not show the result per pose for {entry.get('candidate_id')}")
-    out["clears_by_family"] = {f: by_family[f] for f in fin.BAR_FAMILIES}
-    failed = [
-        f"{fam}: {key}"
-        for fam in fin.BAR_FAMILIES
-        for key in ("gain_level", "gain_running_common", "no_loss_at_5kn", "clears")
-        if by_family[fam].get(key) is not True
-    ]
+    checks = entry.get("bar_checks")
+    if not isinstance(checks, dict):
+        return done("incomplete", f"{path} does not show the bar checks for {entry.get('candidate_id')}")
+    out["bar_checks"] = dict(checks)
+    out["level_pose_flags"] = list(entry.get("level_pose_flags") or [])
+    failed = [key for key in BAR_CHECK_KEYS if checks.get(key) is not True]
     if entry.get("clears_bar") is not True or failed:
         why = "; ".join(entry.get("bar_failures") or failed) or "clears_bar is not true"
         return done("not_cleared", f"{entry.get('candidate_id')} did not clear the drag bar in {path}: {why}")
+    flags = "; ".join(out["level_pose_flags"])
     return done(
         "cleared",
-        f"{entry.get('candidate_id')} cleared the {fin.DRAG_BAR_N} N drag bar in both poses against the "
-        f"current baseline in {path}",
+        f"{entry.get('candidate_id')} cleared the {fin.DRAG_BAR_N} N drag bar in the running pose, at the "
+        f"unfavourable end of its error, against the current baseline in {path}"
+        + (f" (level pose, reported: {flags})" if flags else ""),
         ok=True,
     )
+
+
+# The checks of rsi.finalists.judge_hull that must all be true in a verify-finalists result.
+BAR_CHECK_KEYS = ("gain_running", "no_loss_at_5kn_running", "clears")
 
 
 def promote_candidate(
@@ -1337,7 +1337,7 @@ def promote_candidate(
     tier2: bool = False,
     quick_seakeeping: bool = False,
     cfd_dry_run: bool = False,
-    cfd_mode: str = "paired",
+    cfd_mode: str | None = None,
     cfd_rerun_flagged: int = DEFAULT_RERUN_FLAGGED,
     tier2_n_jobs: int = 6,
     metrics: CandidateMetrics | None = None,
@@ -1355,16 +1355,20 @@ def promote_candidate(
     from the baseline hull and how to regenerate it; ``refresh_reference_files`` also runs the
     friction and panel-wave reference builders after the hull is in place.
 
-    The Tier 0/1/2 gates do not include the drag check on panel grids the search never used, so
-    applying also needs ``finalist_verification``: a verify-finalists result that shows this
-    design hash cleared the drag bar in both poses against the hull now in the repository (see
-    ``unseen_grid_check``). ``skip_unseen_grid_check`` applies without it and is recorded in the
-    report. A dry run reports the state of the check and refuses nothing.
+    The Tier 0/1/2 gates do not include the finalist drag check (wave-field net drag at 60 and
+    80 stations with its error), so applying also needs ``finalist_verification``: a
+    verify-finalists result that shows this design hash cleared the drag bar in the running pose
+    against the hull now in the repository (see ``unseen_grid_check``, named after the check it
+    replaced). ``skip_unseen_grid_check`` applies without it and is recorded in the report. A dry
+    run reports the state of the check and refuses nothing.
 
-    A paired CFD result whose reference was built by another solver binary than the one that ran
-    the candidate, or by an unrecorded one, fails the gates (cfd_reference_solver), so nothing is
-    applied on it. ``allow_foreign_cfd_reference`` accepts it; the report records that
-    (``cfd_reference_solver``, ``foreign_cfd_reference_allowed``) and the follow-up list names it.
+    Free-surface CFD is not part of promotion (rsi.gates, version 17). No CFD is run unless
+    ``cfd_mode`` is "paired" or "cold", and a CFD result, run here, given as ``cfd`` or found
+    beside a stored Tier 2 result when a mode is named, is reported and decides nothing: a
+    paired result that the gates of versions up to 16 would have failed (drag difference,
+    settling, branch change, solver identity) does not stop the hull from being applied. For a
+    paired result the report still carries the solver identity (``cfd_reference_solver``,
+    ``foreign_cfd_reference_allowed``) and the follow-up list names an accepted foreign reference.
     """
     if apply and dry_run:
         raise ValueError("Cannot pass both dry_run=True and apply=True")
@@ -1391,16 +1395,17 @@ def promote_candidate(
             cand_hull.design_hash(),
             require_full_seakeeping=True,
             require_executed_cfd=True,
-            cfd_result_mode=expected_result_mode(cfd_mode, False),
+            cfd_result_mode=None if cfd_mode is None else expected_result_mode(cfd_mode, False),
             paired_reference=current_reference_key(baseline),
-            # No Tier 2 is run here. A result without a branch-change verdict cannot stand for a
-            # verified one; a flagged result is kept so that the gates name it
-            # (cfd_no_measurement_<speed>).
+            # No Tier 2 is run here. A paired result without a branch-change verdict is not
+            # reported as one that has it; a flagged result is kept so that the report names it
+            # (cfd_no_measurement_<speed> in gate_report.cfd_findings).
             paired_branch_check="checked",
         )
         if eff_seak is None:
             eff_seak = cached_seak
-        if eff_cfd is None:
+        # A stored CFD result is reported only when this invocation names a CFD mode.
+        if eff_cfd is None and cfd_mode is not None:
             eff_cfd = cached_cfd
 
     comp = compare_candidate(
@@ -1455,11 +1460,15 @@ def promote_candidate(
     if not comp.passed:
         reason = f"Candidate failed {len(comp.gate_report.violations)} gate(s)."
     elif not comp.tier2_complete:
-        reason = "Promotion requires full seakeeping and executed paired CFD at both speeds."
-    elif not comp.promotion_eligible:
-        reason = "The cold CFD screen passed. Promotion requires a paired CFD comparison."
+        reason = "Promotion requires the full seakeeping gates (Tier 2)."
     else:
         reason = "All promotion gates passed."
+    n_cfd = len(comp.gate_report.cfd_findings)
+    if n_cfd:
+        reason += (
+            f" The CFD result has {n_cfd} finding(s) ({', '.join(v.gate for v in comp.gate_report.cfd_findings)}): "
+            "reported, not a gate."
+        )
 
     if not apply or not comp.promotion_eligible:
         return PromotionReport(
@@ -1533,7 +1542,7 @@ def promote_candidate(
     applied_reason += (
         " The unseen-grid drag check was SKIPPED (--skip-unseen-grid-check)."
         if grid_check["skipped"]
-        else " It cleared the unseen-grid drag bar in both poses against the previous baseline."
+        else " It cleared the unseen-grid drag bar (wave field, running pose) against the previous baseline."
     )
     solver_chk = comp.cfd_reference_solver or {}
     if solver_chk.get("override_used"):
@@ -1547,8 +1556,9 @@ def promote_candidate(
                     f"the hull was applied with {ALLOW_FOREIGN_FLAG}: the paired-CFD reference's solver "
                     f"identity is {solver_chk.get('status')} (reference interFoam sha256 "
                     f"{solver_chk.get('reference_interfoam_sha256') or 'not recorded'}, candidate run "
-                    f"{solver_chk.get('candidate_interfoam_sha256') or 'not recorded'}), so the CFD drag "
-                    "difference may be between two solver binaries. Repeat the paired CFD on one host"
+                    f"{solver_chk.get('candidate_interfoam_sha256') or 'not recorded'}), so the reported CFD "
+                    "drag difference may be between two solver binaries. It decided nothing; to report a "
+                    "like-for-like difference, repeat the paired CFD on one host"
                 ),
                 "commands": [
                     f"python -m rsi compare --candidate {target_hull_path} --tier2 "

@@ -38,12 +38,23 @@ from rsi.promote import (
 ALLOW_FOREIGN_CFD_HELP = (
     "Accept a paired CFD result whose reference was built by another solver binary than the one "
     "that ran the candidate (different interFoam sha256), or by one that is not recorded. Without "
-    "it such a result fails the gate cfd_reference_solver. Recorded in the summary JSON "
+    "it such a result is reported with the finding cfd_reference_solver (no CFD result fails a "
+    "hull since gates version 17). Recorded in the summary JSON "
     "(cfd_reference_solver, foreign_cfd_reference_allowed) and in the follow-up list"
 )
 CFD_MODE_HELP = (
     "Tier 2 CFD: 'paired' compares with the baseline on one mesh from one flow state; "
-    "'cold' meshes the hull alone and runs it from rest. Promotion requires paired CFD."
+    "'cold' meshes the hull alone and runs it from rest. Reported only: since gates version 17 "
+    "no CFD result fails a hull."
+)
+# compare and promote: free-surface CFD is not part of them unless asked for.
+NO_CFD = "none"
+REPORTED_CFD_MODES = (NO_CFD, *CFD_MODES)
+REPORTED_CFD_MODE_HELP = (
+    "Free-surface CFD to run and REPORT beside the gates: 'none' (default), 'paired' (against the "
+    "baseline on one mesh from one flow state, with the solver identity of its reference) or 'cold'. "
+    "Since gates version 17 its result never fails or blocks a hull: the paired screen cannot "
+    "measure differences of the size a search works with"
 )
 
 app = typer.Typer(
@@ -457,7 +468,7 @@ def compare(
     tier2: Annotated[bool, typer.Option("--tier2", help="Include Tier 2 Capytaine & OpenFOAM")] = False,
     quick_tier2: Annotated[bool, typer.Option("--quick-tier2", help="Use quick Capytaine subset")] = False,
     cfd_dry_run: Annotated[bool, typer.Option("--cfd-dry-run", help="Stage OpenFOAM without solving")] = False,
-    cfd_mode: Annotated[str, typer.Option("--cfd-mode", help=CFD_MODE_HELP)] = "paired",
+    cfd_mode: Annotated[str, typer.Option("--cfd-mode", help=REPORTED_CFD_MODE_HELP)] = NO_CFD,
     skip_resistance: Annotated[bool, typer.Option("--skip-resistance", help="Skip resistance curve")] = False,
     tier2_n_jobs: Annotated[int, typer.Option("--tier2-n-jobs", help="Capytaine worker threads")] = 12,
     allow_foreign_cfd_reference: Annotated[
@@ -468,8 +479,8 @@ def compare(
     """Compare a candidate hull against baseline v0.2.3 metrics and gates."""
     if not candidate.is_file():
         _err(f"Candidate file not found: {candidate}", code=2)
-    if cfd_mode not in CFD_MODES:
-        _err(f"--cfd-mode must be one of {', '.join(CFD_MODES)}, got {cfd_mode}", code=2)
+    if cfd_mode not in REPORTED_CFD_MODES:
+        _err(f"--cfd-mode must be one of {', '.join(REPORTED_CFD_MODES)}, got {cfd_mode}", code=2)
 
     work = _resolve_work_dir(work_dir)
     baseline = load_baseline_reference()
@@ -486,7 +497,7 @@ def compare(
         tier2=tier2,
         quick_seakeeping=quick_tier2,
         cfd_dry_run=cfd_dry_run,
-        cfd_mode=cfd_mode,
+        cfd_mode=None if cfd_mode == NO_CFD else cfd_mode,
         skip_resistance=skip_resistance,
         tier2_n_jobs=tier2_n_jobs,
         allow_foreign_cfd_reference=allow_foreign_cfd_reference,
@@ -506,14 +517,11 @@ def compare(
         ),
     )
 
+    # Tier 2 has run when the seakeeping gates have. CFD is reported when asked for and decides
+    # nothing, so a CFD run that failed does not fail the command.
     tier2_exec_ok = True
     if tier2:
-        tier2_exec_ok = bool(
-            report.seakeeping is not None
-            and report.seakeeping.valid
-            and report.cfd is not None
-            and report.cfd.valid
-        )
+        tier2_exec_ok = bool(report.seakeeping is not None and report.seakeeping.valid)
     if not report.metrics.valid or not tier2_exec_ok:
         raise typer.Exit(code=1)
 
@@ -554,7 +562,7 @@ def promote(
     tier2: Annotated[bool, typer.Option("--tier2", help="Run/verify Tier 2 Capytaine & OpenFOAM")] = False,
     quick_tier2: Annotated[bool, typer.Option("--quick-tier2", help="Use quick Capytaine subset (disallowed for --apply)")] = False,
     cfd_dry_run: Annotated[bool, typer.Option("--cfd-dry-run", help="Stage OpenFOAM only (disallowed for --apply)")] = False,
-    cfd_mode: Annotated[str, typer.Option("--cfd-mode", help=CFD_MODE_HELP)] = "paired",
+    cfd_mode: Annotated[str, typer.Option("--cfd-mode", help=REPORTED_CFD_MODE_HELP)] = NO_CFD,
     cfd_rerun_flagged: Annotated[
         int,
         typer.Option(
@@ -584,9 +592,14 @@ def promote(
     --apply replaces the hull file only; the summary then lists everything else that is derived
     from the baseline hull and the commands that regenerate it.
 
-    The gates here do not measure drag on panel grids the search never used. --apply therefore
-    also needs --finalist-verification (from verify-finalists, against the current baseline), or
-    --skip-unseen-grid-check, which is recorded. A dry run reports the state of that check.
+    The gates here do not include the finalist drag check (wave-field net drag at 60 and 80
+    stations with its error; called the unseen-grid drag check since gates versions up to 16).
+    --apply therefore also needs --finalist-verification (from verify-finalists, against the
+    current baseline), or --skip-unseen-grid-check, which is recorded. A dry run reports the
+    state of that check.
+
+    Free-surface CFD is not part of promotion (gates version 17). --cfd-mode paired or cold runs
+    it and reports its result; it never fails or blocks the hull.
     """
     if dry_run and apply:
         _err("Cannot pass both --dry-run and --apply", code=2)
@@ -598,8 +611,8 @@ def promote(
         _err("--refresh-references requires --apply", code=2)
     if not candidate.is_file():
         _err(f"Candidate file not found: {candidate}", code=2)
-    if cfd_mode not in CFD_MODES:
-        _err(f"--cfd-mode must be one of {', '.join(CFD_MODES)}, got {cfd_mode}", code=2)
+    if cfd_mode not in REPORTED_CFD_MODES:
+        _err(f"--cfd-mode must be one of {', '.join(REPORTED_CFD_MODES)}, got {cfd_mode}", code=2)
 
     eff_dry_run = not apply
     work = _resolve_work_dir(work_dir)
@@ -612,7 +625,7 @@ def promote(
             tier2=tier2,
             quick_seakeeping=quick_tier2,
             cfd_dry_run=cfd_dry_run,
-            cfd_mode=cfd_mode,
+            cfd_mode=None if cfd_mode == NO_CFD else cfd_mode,
             cfd_rerun_flagged=cfd_rerun_flagged,
             tier2_n_jobs=tier2_n_jobs,
             refresh_reference_files=refresh_references,
@@ -746,8 +759,8 @@ def verify_finalists_cmd(
         typer.Option(
             "--baseline-hull",
             help="Compare with this *.hull.json instead of the repository baseline, for example the "
-            "previous baseline after a promotion. The running pose is this hull's, and its seakeeping "
-            "is computed (Tier 2 cache) for the stage-2 changes. The summary records its design hash",
+            "previous baseline after a promotion. Its seakeeping is computed (Tier 2 cache) for the "
+            "stage-2 changes. The summary records its design hash",
         ),
     ] = None,
     candidate: Annotated[
@@ -766,7 +779,7 @@ def verify_finalists_cmd(
         str,
         typer.Option(
             "--stage",
-            help="'1': unseen-grid drag ranking only; '2': seakeeping gates from the ranking already "
+            help="'1': wave-field drag ranking only; '2': seakeeping gates from the ranking already "
             "in --out-dir; 'all': stage 1, then stage 2 for the hulls that cleared the drag bar",
         ),
     ] = "all",
@@ -796,10 +809,14 @@ def verify_finalists_cmd(
     tier2_n_jobs: Annotated[int, typer.Option("--tier2-n-jobs", help="Capytaine worker threads")] = 8,
     emit_json: Annotated[bool, typer.Option("--json", help="Emit the summary JSON to stdout")] = False,
 ) -> None:
-    """Re-measure a campaign's best hulls: drag on unseen panel grids first, then seakeeping.
+    """Re-measure a campaign's best hulls: net drag from the wave field first, then seakeeping.
 
     Stage 1 decides whether a hull is faster than the comparison baseline (the repository
-    baseline, or --baseline-hull) and reads no seakeeping result. Stage 2 runs the seakeeping
+    baseline, or --baseline-hull) and reads no seakeeping result: wave drag read from the wave
+    field at 60 and 80 stations plus the friction debit, each hull at its own running pose and
+    at level pose. The bar (0.05 N at 5.5 kn, no loss at 5.0 kn) is applied in the running pose
+    to the value plus its error; a level-pose loss is flagged and fails nothing. It needs a GPU
+    with about 7 GiB free; on the host it takes hours. Stage 2 runs the seakeeping
     gates (Epic 18X floor) only for the hulls that cleared the stage-1 bar, and reports each
     hull's change against the comparison baseline in every gated seakeeping measure. That change
     is reported only: it never fails a hull.
