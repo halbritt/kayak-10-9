@@ -162,6 +162,7 @@ __all__ = [
     "close_box",
     "get_backend",
     "hydrostatics",
+    "immersed_triangles",
     "make_panels",
     "momentum_box",
     "solve_fixed",
@@ -625,6 +626,21 @@ def pose_triangles(vertices: np.ndarray, faces: np.ndarray, h: float, trim: floa
     return w[np.asarray(faces, dtype=int)]
 
 
+def immersed_triangles(vertices: np.ndarray, faces: np.ndarray, h: float, trim: float = 0.0) -> np.ndarray:
+    """``pose_triangles`` without the triangles that lie wholly on or above the waterplane.
+
+    The triangles that are left keep their order and their bits. Clipping at the waterplane
+    drops the others first thing (``_clip``), so ``hydrostatics`` and ``solve_fixed`` return for
+    this array exactly what they return for all of ``pose_triangles``. For a hull with a deck it
+    is a third of the triangles, and a pose iteration asks for them a few thousand times.
+    """
+    w = np.asarray(vertices, dtype=float) @ _rot_trim(trim).T
+    w[:, 2] -= h
+    faces = np.asarray(faces, dtype=int)
+    wet = w[:, 2] < 0.0
+    return w[faces[wet[faces[:, 0]] | wet[faces[:, 1]] | wet[faces[:, 2]]]]
+
+
 def _clip(tris: np.ndarray, axis: int, sign: float) -> np.ndarray:
     """The part of each triangle where ``sign * coordinate < 0``; orientation is kept."""
     val = sign * tris[:, :, axis]
@@ -683,6 +699,28 @@ def hydrostatics(tris: np.ndarray) -> dict[str, Any]:
     out["x_range"] = (float(t[:, :, 0].min()), float(t[:, :, 0].max()))
     out["z_min"] = float(t[:, :, 2].min())
     return out
+
+
+def _volume_and_xb(tris: np.ndarray) -> tuple[float, float | None]:
+    """``hydrostatics(tris)["vol"]`` and ``["xb"]`` alone, with the same bits.
+
+    The hydrostatic balance of a free hull reads only these two, several thousand times a hull.
+    Each triangle's terms and the order of the sums are those of ``hydrostatics``; what is left
+    out is the work for the values the balance does not read (wetted area, vertical centre,
+    extents). ``xb`` is None where ``hydrostatics`` has no ``"xb"`` (nothing immersed).
+    """
+    t = _clip(tris, 2, 1.0)
+    a, b, c = t[:, 0], t[:, 1], t[:, 2]
+    # the z component of np.cross(b - a, c - a), by the same products and difference
+    ab, ac = b - a, c - a
+    az = (ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]) / 2.0
+    x, z = t[:, :, 0], t[:, :, 2]
+    vol = float((az * z.mean(1)).sum())
+    if vol < 0.0:
+        az, vol = -az, -vol
+    if vol <= 0.0:
+        return vol, None
+    return vol, float((az / 12.0 * (x.sum(1) * z.sum(1) + (x * z).sum(1))).sum()) / vol
 
 
 def static_pose(vertices: np.ndarray, faces: np.ndarray, volume_m3: float, trim: float = 0.0) -> float:
