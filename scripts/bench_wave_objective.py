@@ -240,32 +240,45 @@ def _gpu_worker(q_in: Any, q_out: Any, args: argparse.Namespace, opts: dict[str,
 
         pool = cupy.get_default_memory_pool()
     q_out.put(("ready", os.getpid()))
-    while True:
-        item = q_in.get()
-        if item is None:
-            break
-        name, path = item
-        z = np.load(path)
-        v, f = z["v"], z["f"]
-        timers.t.clear()
-        timers.n.clear()
-        t0 = time.perf_counter()
-        try:
-            if args.path == "reference":
-                res = reference_hull(v, f, speeds, cfg, args.backend, args.max_iterations)
-            elif args.path == "level":
-                res = level_hull(v, f, speeds, cfg, args.backend)
-            else:
-                res = batched_hull(v, f, speeds, cfg, args.backend, {"max_iterations": args.max_iterations, **opts})
-            err = None
-        except Exception as exc:  # noqa: BLE001 - a refused hull is a result of the bench
-            res, err = {}, f"{type(exc).__name__}: {exc}"
-        res.update(name=name, wall_s=time.perf_counter() - t0, error=err, host_s=dict(timers.t), host_n=dict(timers.n))
-        if pool is not None:
-            res["pool_peak_GiB"] = pool.total_bytes() / 2**30
-            if args.free_pool:
-                pool.free_all_blocks()
-        q_out.put(("done", res))
+
+    def serve() -> None:
+        while True:
+            item = q_in.get()
+            if item is None:
+                break
+            name, path = item
+            z = np.load(path)
+            v, f = z["v"], z["f"]
+            timers.t.clear()
+            timers.n.clear()
+            t0 = time.perf_counter()
+            c0 = time.process_time()  # the whole process: with several hulls in flight, theirs too
+            try:
+                if args.path == "reference":
+                    res = reference_hull(v, f, speeds, cfg, args.backend, args.max_iterations)
+                elif args.path == "level":
+                    res = level_hull(v, f, speeds, cfg, args.backend)
+                else:
+                    res = batched_hull(v, f, speeds, cfg, args.backend, {"max_iterations": args.max_iterations, **opts})
+                err = None
+            except Exception as exc:  # noqa: BLE001 - a refused hull is a result of the bench
+                res, err = {}, f"{type(exc).__name__}: {exc}"
+            res.update(
+                name=name, wall_s=time.perf_counter() - t0, process_cpu_s=time.process_time() - c0, error=err,
+                host_s=dict(timers.t), host_n=dict(timers.n),
+            )
+            if pool is not None:
+                res["pool_peak_GiB"] = pool.total_bytes() / 2**30
+                if args.free_pool:
+                    pool.free_all_blocks()
+            q_out.put(("done", res))
+
+    # several hulls in flight in this process: they share its device threads (rsi.panel_batch)
+    threads = [threading.Thread(target=serve) for _ in range(args.hulls_per_proc)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
     q_out.put(("bye", os.getpid()))
 
 
@@ -311,7 +324,7 @@ def run_gpu(args: argparse.Namespace) -> None:
     wall = time.perf_counter() - t0
     stop.set()
     th.join()
-    for _ in procs:
+    for _ in range(len(procs) * args.hulls_per_proc):
         q_in.put(None)
     for p in procs:
         p.join()
@@ -319,11 +332,15 @@ def run_gpu(args: argparse.Namespace) -> None:
     util = float(np.mean([s[0] for s in samples])) if samples else float("nan")
     mem = float(np.max([s[1] for s in samples])) / 1024.0 if samples else float("nan")
     print(
-        f"{args.path} path, {args.procs} process(es), {len(rows)} hulls ({len(rows) - len(ok)} refused) in {wall:.1f} s: "
+        f"{args.path} path, {args.procs} process(es) x {args.hulls_per_proc} hull(s), {len(rows)} hulls ({len(rows) - len(ok)} refused) in {wall:.1f} s: "
         f"{wall / len(rows):.2f} s/hull, {3600.0 * len(rows) / wall:.0f} solved hulls/h; GPU busy {util:.0f} %, card memory peak {mem:.1f} GiB"
     )
     if ok:
-        print(f"  median per hull in its process: {np.median([r['wall_s'] for r in ok]):.2f} s; pool peak {max(r.get('pool_peak_GiB', 0.0) for r in ok):.2f} GiB")
+        print(
+            f"  median per hull in its process: {np.median([r['wall_s'] for r in ok]):.2f} s wall, "
+            f"{np.median([r.get('process_cpu_s', float('nan')) for r in ok]):.2f} s process CPU; "
+            f"pool peak {max(r.get('pool_peak_GiB', 0.0) for r in ok):.2f} GiB"
+        )
         keys = sorted({k for r in ok for k in r if k.endswith("_s") and k != "wall_s" and isinstance(r[k], float)})
         if keys:
             print("  " + ", ".join(f"{k} {np.median([r[k] for r in ok]):.2f}" for k in keys))
@@ -346,7 +363,7 @@ def run_gpu(args: argparse.Namespace) -> None:
             print("  refused:", r["name"], r["error"][:160])
     if args.out:
         payload = {
-            "path": args.path, "procs": args.procs, "stations": args.stations, "opts": opts, "wall_s": wall,
+            "path": args.path, "procs": args.procs, "hulls_per_proc": args.hulls_per_proc, "stations": args.stations, "opts": opts, "wall_s": wall,
             "gpu_busy_pct": util, "card_memory_peak_GiB": mem, "rows": rows,
         }
         Path(args.out).write_text(json.dumps(payload, indent=1) + "\n")
@@ -405,6 +422,188 @@ def run_guide(args: argparse.Namespace) -> None:
         print(f"  {g.speed_mps / ps.KN:5.2f} kn  sinkage {1000 * g.sinkage_m:7.3f} mm  trim {g.trim_rad:+.6f} rad  J = [[{j[0][0]:+.3f} {j[0][1]:+.4f}] [{j[1][0]:+.4f} {j[1][1]:+.3f}]]")
 
 
+# ---------------------------------------------------------------------------------------------
+# studies: warm start, speed set, cheap screen (from result files of ``gpu``; no solves)
+# ---------------------------------------------------------------------------------------------
+
+
+POWERS_W = (40.0, 60.0, 90.0, 120.0)
+OBJECTIVE_POWERS_W = (40.0, 60.0, 90.0)
+
+
+def _load(path: str) -> dict[str, dict[str, Any]]:
+    return {r["name"]: r for r in json.loads(Path(path).read_text())["rows"] if not r.get("error")}
+
+
+def _friction(meshes: list[str]) -> dict[str, np.ndarray]:
+    out = {}
+    for d in meshes:
+        for m in sorted(Path(d).glob("*.npz")):
+            out[m.stem] = np.load(m)["rf_225"]
+    return out
+
+
+def speed_at_power(speeds_kn: np.ndarray, total_N: np.ndarray, powers: tuple[float, ...] = POWERS_W) -> np.ndarray:
+    """As rsi.evaluator._speed_tables_from_waves: linear in power, speed in knots."""
+    from rsi.panel_solver import KN
+
+    pwr = total_N * speeds_kn * KN
+    return np.interp(np.asarray(powers), pwr, speeds_kn)
+
+
+def _curve(row: dict[str, Any], rf: np.ndarray, speeds_kn: np.ndarray, pick: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    from rsi.panel_solver import KN
+
+    have = np.array([x["speed_mps"] / KN for x in row["rows"]])
+    wave = np.array([x["value_N"] for x in row["rows"]])
+    idx = [int(np.argmin(np.abs(speeds_kn - u))) for u in have]
+    total = wave + rf[idx]
+    if pick is not None:
+        keep = [k for k, u in enumerate(have) if np.min(np.abs(pick - u)) < 1e-6]
+        return have[keep], total[keep]
+    return have, total
+
+
+def run_studies(args: argparse.Namespace) -> None:
+    from scipy.stats import spearmanr
+
+    from rsi.evaluator import RESISTANCE_SPEEDS_KN
+    from rsi.panel_solver import KN
+
+    grid_kn = np.asarray(RESISTANCE_SPEEDS_KN, dtype=float)
+    rf = _friction(args.meshes)
+    cold = {}
+    for f in args.cold:
+        cold.update(_load(f))
+    base = cold[args.baseline]
+
+    def objective(row: dict[str, Any], pick: np.ndarray | None = None) -> tuple[float, np.ndarray]:
+        su, tu = _curve(row, rf[row["name"]], grid_kn, pick)
+        sb, tb = _curve(base, rf[args.baseline], grid_kn, pick)
+        vh, vb = speed_at_power(su, tu), speed_at_power(sb, tb)
+        return float(np.mean((vh - vb)[: len(OBJECTIVE_POWERS_W)])), vh
+
+    names = sorted(cold)
+    full = {n: objective(cold[n]) for n in names}
+    solves_full = np.mean([sum(x["pose_iterations"] for x in cold[n]["rows"]) for n in names])
+
+    print("== a. warm start (against the cold start of the same files) ==")
+    for spec in args.warm or []:
+        label, path, ref = spec.split("=", 2) if spec.count("=") == 2 else (*spec.split("=", 1), "")
+        warm = {}
+        for f in path.split(","):
+            warm.update(_load(f))
+        refs = cold
+        if ref:
+            refs = {}
+            for f in ref.split(","):
+                refs.update(_load(f))
+        both = sorted(set(warm) & set(refs))
+        its_w = [x["pose_iterations"] for n in both for x in warm[n]["rows"]]
+        its_c = [x["pose_iterations"] for n in both for x in refs[n]["rows"]]
+        unconv = sum(1 for n in both for x in warm[n]["rows"] if not x["pose_converged"])
+        worst: dict[str, float] = {}
+        for n in both:
+            for x, y in zip(warm[n]["rows"], refs[n]["rows"], strict=True):
+                for key in ("h_m", "trim_rad", *READINGS):
+                    worst[key] = max(worst.get(key, 0.0), abs(float(x[key]) - float(y[key])))
+        dobj = max(abs(objective(warm[n])[0] - objective(refs[n])[0]) for n in both if n in rf) if args.baseline in warm else float("nan")
+        print(
+            f"  {label}: {len(both)} hulls; iterations per speed {np.mean(its_w):.2f} (max {max(its_w)}) against {np.mean(its_c):.2f} "
+            f"(max {max(its_c)}); flow solves per hull {len(its_w) / len(both) * np.mean(its_w):.1f} against "
+            f"{len(its_c) / len(both) * np.mean(its_c):.1f}; not converged {unconv}"
+        )
+        print(
+            "    largest difference: h {:.2e} m, trim {:.2e} rad, ".format(worst["h_m"], worst["trim_rad"])
+            + ", ".join(f"{k} {worst[k]:.2e} N" for k in READINGS)
+            + (f"; objective {dobj:.2e} kn" if dobj == dobj else "")
+        )
+
+    print("== b. speed set (linear speed at power, as the objective) ==")
+    sets = {
+        "18: 3.5-7.75 by 0.25": grid_kn,
+        "12: 4.0-6.75 by 0.25": np.arange(4.0, 6.76, 0.25),
+        "10: 4.0-6.25 by 0.25": np.arange(4.0, 6.26, 0.25),
+        "10: 4.0-6.75 wide": np.array([4.0, 4.25, 4.5, 4.75, 5.0, 5.25, 5.5, 5.75, 6.25, 6.75]),
+        "8: 4.0-6.75": np.array([4.0, 4.5, 4.75, 5.0, 5.25, 5.75, 6.25, 6.75]),
+        "7: 4.0-7.0 by 0.5": np.arange(4.0, 7.01, 0.5),
+        "6: 4.25-6.75 by 0.5": np.arange(4.25, 6.76, 0.5),
+    }
+    print(f"  {'speeds':24s} {'solves/hull':>11s} {'max d obj kn':>13s} {'max d v40':>10s} {'max d v60':>10s} {'max d v90':>10s} {'max d v120':>10s} {'rank rho':>9s}")
+    for label, pick in sets.items():
+        dob, dv, sub = [], [], {}
+        for n in names:
+            o, v = objective(cold[n], pick)
+            sub[n] = o
+            dob.append(abs(o - full[n][0]))
+            dv.append(np.abs(v - full[n][1]))
+        solves = np.mean([sum(x["pose_iterations"] for x in cold[n]["rows"] if np.min(np.abs(pick - x["speed_mps"] / KN)) < 1e-6) for n in names])
+        rho = spearmanr([full[n][0] for n in names], [sub[n] for n in names]).statistic
+        dvm = np.max(dv, axis=0)
+        print(f"  {label:24s} {solves:11.1f} {max(dob):13.2e} " + " ".join(f"{x:10.2e}" for x in dvm) + f" {rho:9.4f}")
+    v_base = full[args.baseline][1]
+    print("  baseline speed at 40/60/90/120 W: " + ", ".join(f"{x:.3f}" for x in v_base) + " kn")
+    # Linear interpolation reads only the two speeds of the grid that bracket each power: a curve
+    # of those speeds alone gives the same speeds at power to the last bit.
+    def brackets(row: dict[str, Any]) -> set[float]:
+        su, tu = _curve(row, rf[row["name"]], grid_kn)
+        pwr = tu * su * KN
+        out = set()
+        for p in POWERS_W:
+            k = int(np.clip(np.searchsorted(pwr, p), 1, len(su) - 1))
+            out.update((round(float(su[k - 1]), 4), round(float(su[k]), 4)))
+        return out
+
+    bb = brackets(base)
+    need = {n: brackets(cold[n]) for n in names}
+    union = sorted(set().union(*need.values()))
+    same = sum(need[n] <= bb for n in names)
+    extra = [len(need[n] - bb) for n in names]
+    its = {n: {round(x["speed_mps"] / KN, 4): x["pose_iterations"] for x in cold[n]["rows"]} for n in names}
+    solves_b = np.mean([sum(its[n][u] for u in bb) for n in names])
+    solves_adapt = np.mean([sum(its[n][u] for u in bb | need[n]) for n in names])
+    print(f"  bracketing speeds of the baseline ({len(bb)}): {sorted(bb)}; {same} of {len(names)} hulls need no other")
+    print(f"  union over the sample ({len(union)}): {union}; extra speeds per hull: max {max(extra)}, mean {np.mean(extra):.2f}")
+    print(f"  flow solves per hull: baseline's brackets {solves_b:.1f}, brackets plus each hull's extra {solves_adapt:.1f}, full {solves_full:.1f}")
+    for n in names:
+        o, v = objective(cold[n], np.array(sorted(bb | need[n])))
+        assert o == full[n][0] and np.array_equal(v, full[n][1]), n
+    print("  objective and speeds at power from the bracketing speeds alone: identical to the last bit on every hull")
+
+    print("== c. cheap screens (rank correlation with the full objective) ==")
+    three = np.array(args.screen_kn)
+
+    def resistance_score(row: dict[str, Any], base_row: dict[str, Any]) -> float:
+        su, tu = _curve(row, rf[row["name"]], grid_kn, three)
+        sb, tb = _curve(base_row, rf[base_row["name"]], grid_kn, three)
+        return float(np.mean((tb - tu) / tb))
+
+    screens = {f"running pose, {len(three)} speeds": (cold, base)}
+    if args.level:
+        level = {}
+        for f in args.level:
+            level.update(_load(f))
+        screens[f"level pose, {len(three)} speeds"] = (level, level[args.baseline])
+    groups = {"all": names}
+    for f in args.cold:
+        groups[Path(f).stem] = sorted(_load(f))
+    for label, (rows, brow) in screens.items():
+        for g, members in groups.items():
+            members = [n for n in members if n in rows and n != args.baseline]
+            sc = [resistance_score(rows[n], brow) for n in members]
+            ob = [full[n][0] for n in members]
+            rho = spearmanr(ob, sc).statistic
+            top = set(sorted(members, key=lambda n: -full[n][0])[: max(1, len(members) // 5)])
+            caught = set(sorted(members, key=lambda n: -sc[members.index(n)])[: max(1, 2 * len(members) // 5)])
+            extra = ""
+            if "level" in label:
+                extra = f"; {np.median([rows[n]['wall_s'] for n in members]):.2f} s/hull in its process"
+            else:
+                solves = np.mean([sum(x["pose_iterations"] for x in rows[n]["rows"] if np.min(np.abs(three - x["speed_mps"] / KN)) < 1e-6) for n in members])
+                extra = f"; {solves:.1f} flow solves/hull (full curve {solves_full:.1f})"
+            print(f"  {label} [{g}, {len(members)} hulls]: Spearman {rho:.3f}; top fifth by objective inside the screen's top two fifths: {len(top & caught)}/{len(top)}{extra}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -417,6 +616,7 @@ def main() -> None:
     g.add_argument("--meshes", required=True, help="directory of the *.npz that `cpu` wrote")
     g.add_argument("--path", choices=("reference", "batched", "level"), default="reference")
     g.add_argument("--procs", type=int, default=1)
+    g.add_argument("--hulls-per-proc", type=int, default=1, help="hulls in flight in each process (threads)")
     g.add_argument("--stations", type=int, default=60)
     g.add_argument("--speed-kn", type=float, action="append")
     g.add_argument("--backend", default="cupy")
@@ -436,8 +636,15 @@ def main() -> None:
     q.add_argument("--stations", type=int, default=60)
     q.add_argument("--backend", default="cupy")
     q.add_argument("--max-iterations", type=int, default=40)
+    st = sub.add_parser("studies")
+    st.add_argument("--cold", action="append", required=True, help="gpu result files of the cold start (one or more)")
+    st.add_argument("--meshes", action="append", required=True, help="mesh directories (for the friction curve)")
+    st.add_argument("--baseline", default="baseline")
+    st.add_argument("--warm", action="append", help="LABEL=FILE[,FILE][=REFERENCE[,REFERENCE]]: compared to the cold start or the reference")
+    st.add_argument("--level", action="append", help="gpu result files of the level-pose screen")
+    st.add_argument("--screen-kn", type=float, nargs="+", default=[4.5, 5.25, 5.75])
     args = ap.parse_args()
-    {"cpu": run_cpu, "gpu": run_gpu, "compare": run_compare, "guide": run_guide}[args.cmd](args)
+    {"cpu": run_cpu, "gpu": run_gpu, "compare": run_compare, "guide": run_guide, "studies": run_studies}[args.cmd](args)
 
 
 if __name__ == "__main__":
