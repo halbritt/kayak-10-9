@@ -1841,7 +1841,8 @@ def complete_deferred_panel_wave(
     the full, unguided wave term, which the baseline reference, verification and promotion use.
     The search passes ``wave_speeds_kn=SEARCH_WAVE_SPEEDS_KN`` (a subset of RESISTANCE_SPEEDS_KN;
     the friction curve is read at the same speeds) and ``pose_guides`` (``build_pose_guides``),
-    which start and step each speed's pose iteration from the baseline's; ``reuse_lu`` is the
+    which start and step each speed's pose iteration from the baseline's (a load they do not hold
+    is solved unguided); ``reuse_lu`` is the
     solver's option of that name. The record of each load (``panel_wave_readings``) says which
     was used (``speeds_kn``, ``guided``, ``reuse_lu``), and ``wave_term_not_full`` reads it.
 
@@ -1899,7 +1900,11 @@ def complete_deferred_panel_wave(
                 if rf_full is None:
                     raise ValueError(f"missing local-friction curve for {lb} lb")
                 rf_arr = np.asarray(rf_full, dtype=float)[sel]
-                guide = None if pose_guides is None else pose_guides.for_load(lb, curve_kn)
+                # A load the guides do not hold is solved unguided: a campaign that searches the
+                # gated load alone has guides for it alone, and still solves every load of the seed.
+                guide = (
+                    pose_guides.for_load(lb, curve_kn) if pose_guides is not None and lb in pose_guides.by_load else None
+                )
                 if (pw_ref.reading, pw_ref.pose) != (PANEL_WAVE_READING, PANEL_WAVE_POSE):
                     raise ValueError(
                         f"baseline panel wave reference asks for reading {pw_ref.reading!r} in pose "
