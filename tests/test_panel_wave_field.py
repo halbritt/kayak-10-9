@@ -103,11 +103,17 @@ def test_options_off_reproduce_the_values_of_the_previous_solver(wigley: np.ndar
     ref = C195D9A[name]
     r = ps.solve_fixed(wigley, 0.35 * math.sqrt(ps.G), ps.PanelConfig(**ref["cfg"]), rho=1000.0)[0]
     got = (r.rw_N, r.rw_waterline_N, r.fz_dyn_N, r.my_dyn_Nm, r.rw_farfield_N)
+    # The stored values are from one host. A double-precision solve repeats them to 1e-9 on another
+    # CPU; a single-precision solve only to float32 rounding in the dense solve, which a different
+    # CPU's linear-algebra kernels order differently (8e-8 relative seen on a second host). The
+    # bit-for-bit comparison against the previous solver file is made on one host by the script
+    # that produced these values; this test guards against a real change of the numbers.
+    rel = 1e-5 if ref["cfg"].get("precision") == "single" else 1e-9
     for value, text in zip(got, ref["values"]):
         if text is None:
             assert value is None
         else:
-            assert value == pytest.approx(float.fromhex(text), rel=1e-9)
+            assert value == pytest.approx(float.fromhex(text), rel=rel)
 
 
 def test_the_previous_solver_file_gives_the_same_bits(wigley: np.ndarray, tmp_path: Path) -> None:
