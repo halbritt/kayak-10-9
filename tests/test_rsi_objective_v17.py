@@ -291,9 +291,10 @@ def test_real_hull_on_a_small_grid_scores_zero_against_itself(small_grid_baselin
         assert report.margins[f"kn_225_{int(p)}w"] == pytest.approx(0.005)
     assert not [v for v in report.violations if v.gate.startswith("kn_225")]
     for name, val in drag_parts_report(m, base).items():
-        if name.startswith("friction_"):
+        if name.startswith(("friction_", "net_drag_")):
             # The baseline's friction in newtons comes from the stored reference, computed on
-            # another host: equal to about 1e-11 N.
+            # another host: equal to about 1e-11 N (3e-11 N on peecee-wsl), and the net drag
+            # carries the debit of that difference.
             assert val == pytest.approx(0.0, abs=1e-9), name
         elif "spread" not in name:
             assert val == 0.0, name
