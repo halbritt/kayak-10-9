@@ -207,3 +207,17 @@ def test_a_guide_for_other_speeds_is_refused_and_a_bad_derivative_falls_back() -
     r = ps.solve_free(v, f, u, CFG, volume_m3=volume, vcg_m=0.0, rho=RHO, start=(0.02, 0.0), jacobian=wrong, max_iterations=40)
     assert r.pose_converged
     assert r.h_m == pytest.approx(cold.h_m, abs=5e-6) and r.trim_rad == pytest.approx(cold.trim_rad, abs=5e-6)
+
+
+def test_a_guided_speed_that_reaches_a_refused_pose_starts_again_without_the_guide() -> None:
+    v, f = _decked_wigley()
+    volume = ps.hydrostatics(ps.pose_triangles(v, f, 0.0))["vol"]
+    kw = dict(volume_m3=volume, vcg_m=0.0, rho=RHO, **CLOSE)
+    plain = pb.running_wave_drag(v, f, SPEEDS[:2], CFG, **kw)
+    # a start a metre below the static waterplane: nothing is immersed there, and the grid refuses it
+    lifted = [pb.PoseGuide(float(u), -1.0, 0.0) for u in SPEEDS[:2]]
+    guided = pb.running_wave_drag(v, f, SPEEDS[:2], CFG, guide=lifted, **kw)
+    assert guided.seconds["guide_restarts"] == 2
+    for a, b in zip(plain.rows, guided.rows, strict=True):
+        assert _numbers(b.result) == _numbers(a.result)
+        assert a.drag is not None and b.drag is not None and asdict(b.drag) == asdict(a.drag)

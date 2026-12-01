@@ -206,7 +206,9 @@ def running_wave_drag(
     and, where the guide has a derivative, steps by Newton's method (``ps._PoseIteration``). The
     test for convergence is unchanged, so the result agrees with the unguided one within what
     ``tol_m`` allows, not to the last bit, and takes fewer flow solves. A guided speed also
-    re-balances with the chord form of ``ps._FreeHull.rebalance``.
+    re-balances with the chord form of ``ps._FreeHull.rebalance``. If the guided path reaches a pose
+    the solver refuses, that speed starts again from the static pose without the guide (so it
+    gives the unguided result) and ``seconds["guide_restarts"]`` counts it.
 
     ``device_balance`` (off by default; CuPy only): the hydrostatic balance of every pose step on
     the GPU instead of the host (``ps._FreeHull`` with ``device``). It takes most of the host time
@@ -242,15 +244,47 @@ def running_wave_drag(
         return now
 
     lu_counts = {"lu_fresh": 0, "lu_refined": 0}
+    restarts = [0]
 
     def one_speed(u: float, gd: PoseGuide | None) -> RunningWave:
         lu_store: dict[str, Any] | None = {} if reuse_lu and xp is not np else None
         if gd is None:
             run = ps._PoseIteration(hull, max_iterations, tol_m)
+            res, keep = iterate(u, run, lu_store)
         else:
             run = ps._PoseIteration(
                 hull, max_iterations, tol_m, start=(gd.sinkage_m, gd.trim_rad), jacobian=gd.jacobian, chord=True
             )
+            try:
+                res, keep = iterate(u, run, lu_store)
+            except ValueError:
+                # the guided path reached a pose the solver refuses (a ragged section, say) that
+                # the plain path from the static pose may never visit: take that path instead
+                with clock:
+                    restarts[0] += 1
+                if lu_store is not None:
+                    lu_store.clear()
+                run = ps._PoseIteration(hull, max_iterations, tol_m)
+                res, keep = iterate(u, run, lu_store)
+        if lu_store is not None:
+            with clock:
+                lu_counts["lu_fresh"] += lu_store.get("fresh", 0)
+                lu_counts["lu_refined"] += lu_store.get("refined", 0)
+            lu_store.clear()  # the factors: 150 MiB at 60 stations
+        drag = None
+        if readings:
+            t0 = time.perf_counter()
+            sig, eta = keep["by_speed"][u]
+            case = ps.WaveField(
+                cfg=cfg, rho=rho, g=g, backend=backend, results=[res], grid=keep["grid"], sig_b=keep["sig_b"],
+                sig=[sig], eta=[eta],
+            )
+            drag = _DEVICES.run(xp, lambda: ps.wave_drag(case, close_ny=close_ny, close_nz=close_nz)[0])
+            add("readings", t0)
+        return RunningWave(speed_mps=u, result=res, drag=drag)
+
+    def iterate(u: float, run: ps._PoseIteration, lu_store: dict[str, Any] | None) -> tuple[ps.PanelResult, dict[str, Any]]:
+        """Flow solve and re-balance until the pose iteration ends; its last result and kept solution."""
         while True:
             t0 = time.perf_counter()
             h, trim = float(run.pose[0]), float(run.pose[1])
@@ -270,24 +304,7 @@ def running_wave_drag(
             done = run.step(res)
             add("balance", t0)
             if done:
-                break
-        res = run.finish()
-        if lu_store is not None:
-            with clock:
-                lu_counts["lu_fresh"] += lu_store.get("fresh", 0)
-                lu_counts["lu_refined"] += lu_store.get("refined", 0)
-            lu_store.clear()  # the factors: 150 MiB at 60 stations
-        drag = None
-        if readings:
-            t0 = time.perf_counter()
-            sig, eta = keep["by_speed"][u]
-            case = ps.WaveField(
-                cfg=cfg, rho=rho, g=g, backend=backend, results=[res], grid=keep["grid"], sig_b=keep["sig_b"],
-                sig=[sig], eta=[eta],
-            )
-            drag = _DEVICES.run(xp, lambda: ps.wave_drag(case, close_ny=close_ny, close_nz=close_nz)[0])
-            add("readings", t0)
-        return RunningWave(speed_mps=u, result=res, drag=drag)
+                return run.finish(), keep
 
     with ThreadPoolExecutor(max_workers=max(1, len(speeds)), thread_name_prefix="panel-pose") as pool:
         futures = [pool.submit(one_speed, u, gd) for u, gd in zip(speeds, guides)]
@@ -301,6 +318,8 @@ def running_wave_drag(
     if first is not None:
         raise first
     seconds["wall"] = time.perf_counter() - t_all
+    if guide is not None:
+        seconds["guide_restarts"] = float(restarts[0])
     if reuse_lu and xp is not np:
         seconds.update({k: float(v) for k, v in lu_counts.items()})
     return RunningWaveCurve(rows=rows, flow_solves=solves[0], seconds=seconds)
