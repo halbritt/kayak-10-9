@@ -25,7 +25,7 @@ from rsi.gates import GATES_VERSION, evaluate_gates
 from rsi.loop import CampaignConfig, ResumeStateError, run_campaign, write_json_atomic
 from rsi.panel_hull import hull_mesh
 from rsi.panel_solver import KN
-from wave_gpu import require_wave_gpu
+from wave_gpu import require_wave_gpu, stored_curve_at
 
 
 def test_panel_wave_reference_settings() -> None:
@@ -126,7 +126,7 @@ def test_refused_geometry_raises_panel_wave_refused(tmp_path: Path) -> None:
 
 
 def test_gates_v10_provenance_and_multiworker_panel_campaign(tmp_path: Path) -> None:
-    assert GATES_VERSION == "17"
+    assert GATES_VERSION == "18"
     require_wave_gpu()
     w2 = tmp_path / "w2"
     res = run_campaign(CampaignConfig(iterations=1, population=2, workers=2, seed=17, work_dir=w2, pre_screen=False))
@@ -228,11 +228,14 @@ def test_panel_wave_guards_stale_ref_drift_resume_and_sanity(
     monkeypatch.setattr(ev_mod, "_cupy_usable", lambda _gpu_device=0: False)
     with pytest.raises(RuntimeError, match="drifted"):
         with monkeypatch.context() as mp:
-            # A solver that returns another wave curve than the stored baseline's.
+            # A solver that returns another wave curve than the stored baseline's: 5 % more wave
+            # drag. (Since gates version 18 a curve far below the baseline's, such as 1.0 + 0.3 i N,
+            # is refused before this check: its 120 W speed lies beyond 6.5 kn.)
+            drift_ref = load_baseline_reference()
             mp.setattr(
                 ev_mod,
                 "solve_panel_wave_curve",
-                lambda V, F, lb, u, **kw: (np.array([1.0 + 0.3 * i for i in range(len(u))]), {"numpy"}),
+                lambda V, F, lb, u, **kw: (1.05 * stored_curve_at(drift_ref, lb, u), {"numpy"}),
             )
             run_campaign(CampaignConfig(iterations=1, population=1, workers=1, work_dir=bad_dir, pre_screen=False))
 

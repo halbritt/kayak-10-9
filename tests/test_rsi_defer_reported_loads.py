@@ -29,6 +29,7 @@ from rsi.evaluator import (
 from rsi.gates import GATED_LOADS_LB, L_OA_MAX_M, GateRelaxation, evaluate_gates
 import rsi.loop as loop
 from rsi.loop import CampaignConfig, _metrics_from_dict, run_campaign
+from wave_gpu import fake_pose_guides, stored_curve_at
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OTHER_LOADS = tuple(lb for lb in SPEED_LOADS_LB if lb not in GATED_LOADS_LB)
@@ -512,10 +513,11 @@ def test_campaign_solves_every_load_of_the_baseline_and_the_seed_and_gates_candi
         if lb == 225:
             n_hulls += 1
         assert ref.panel_wave is not None
-        rw = np.asarray(ref.panel_wave.baseline_panel_rw_N[lb], dtype=float)
+        rw = stored_curve_at(ref, lb, u_arr)
         return rw * (3.0 if lb == 225 and (n_hulls - 1) in slow_hulls else 1.0), {"cupy"}
 
     monkeypatch.setattr(ev_mod, "solve_panel_wave_curve", fake_solve)
+    fake_pose_guides(monkeypatch)
 
     work = tmp_path / "camp"
     res = run_campaign(
@@ -600,10 +602,11 @@ def _near_baseline_campaign(
         if lb == 225:
             n_hulls += 1
         assert ref.panel_wave is not None
-        rw = np.asarray(ref.panel_wave.baseline_panel_rw_N[lb], dtype=float)
+        rw = stored_curve_at(ref, lb, u_arr)
         return rw * (3.0 if lb == 225 and (n_hulls - 1) in (1, 3) else 1.0), {"cupy"}
 
     monkeypatch.setattr(ev_mod, "solve_panel_wave_curve", fake_solve)
+    fake_pose_guides(monkeypatch)
 
     def fake_seak(hull: Any, out_dir: Path, base: BaselineReference) -> SeakeepingMetrics:
         rows = tuple(

@@ -47,8 +47,8 @@ SMALL_GRID = ((20, 12, 4),)
 SMALL_QUADRATURE = {"ff_ny": 24, "ff_nz": 10, "close_ny": 24, "close_nz": 10, "pair_budget": 60_000}
 
 
-def test_gates_version_is_17() -> None:
-    assert GATES_VERSION == "17"
+def test_gates_version_is_18() -> None:
+    assert GATES_VERSION == "18"
 
 
 # --------------------------------------------------------------------------------------------
@@ -554,7 +554,7 @@ def test_campaign_provenance_records_the_wave_term(ref: BaselineReference) -> No
     from rsi.loop import _collect_provenance
 
     prov = _collect_provenance(REPO_ROOT, DesignSpace.default(), ref, seed=1)
-    assert prov["gates_version"] == "17"
+    assert prov["gates_version"] == "18"
     assert prov["panel_grid_family"] == [[60, 36, 8]] and prov["panel_grid_name"] == "wf60"
     assert (prov["panel_precision"], prov["panel_linearisation"], prov["panel_lowpass"]) == ("single", "dawson", ps.LOWPASS_RATE)
     assert (prov["panel_wave_reading"], prov["panel_wave_pose"]) == ("wave_field", "running")

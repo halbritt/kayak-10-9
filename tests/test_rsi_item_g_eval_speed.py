@@ -163,15 +163,17 @@ def test_campaign_skips_michell_tier0_hydro_gz_and_records_stage_seconds(
     import rsi.evaluator as ev_mod
 
     ref = load_baseline_reference(REPO_ROOT)
-    assert GATES_VERSION == "17"
+    assert GATES_VERSION == "18"
     assert ref.panel_wave is not None
-    base_rw = np.asarray(ref.panel_wave.baseline_panel_rw_N[225], dtype=float)
+
+    from wave_gpu import fake_pose_guides, stored_curve_at
 
     monkeypatch.setattr(
         ev_mod,
         "solve_panel_wave_curve",
-        lambda *_a, **_kw: (base_rw.copy(), {"cupy"}),
+        lambda _v, _f, load_lb, u_arr, **_kw: (stored_curve_at(ref, load_lb, u_arr), {"cupy"}),
     )
+    fake_pose_guides(monkeypatch)
 
     work = tmp_path / "camp"
     res = run_campaign(

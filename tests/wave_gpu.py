@@ -83,3 +83,41 @@ def baseline_tier01_metrics(ref, work_dir, **kwargs):
         return ev.complete_deferred_panel_wave(
             partial, V, F, rf_by_load, ref, other_loads=panel_kwargs.get("panel_other_loads", "solve")
         )
+
+
+def stored_curve_at(ref, load_lb, u_arr):
+    """The stored reference's running-pose wave drag of the baseline at the speeds ``u_arr`` (m/s).
+
+    For stand-ins of rsi.evaluator.solve_panel_wave_curve in campaign tests: since gates version 18
+    the search asks for SEARCH_WAVE_SPEEDS_KN (ten of the reference's eighteen speeds), and the
+    baseline itself and every verification for all eighteen.
+    """
+    import numpy as np
+
+    import rsi.evaluator as ev
+    from rsi import panel_solver as ps
+
+    idx = ev._speed_indices(np.asarray(u_arr, dtype=float) / ps.KN)
+    return np.asarray(ref.panel_wave.baseline_panel_rw_N[int(load_lb)], dtype=float)[idx]
+
+
+def fake_pose_guides(monkeypatch):
+    """Replace rsi.evaluator.build_pose_guides with guides made without a solve.
+
+    A campaign makes its pose guides from the baseline on the production grid at its first guided
+    evaluation (gates version 18); a test whose wave term is a stand-in has no use for that solve.
+    Returns the list of the load sets the guides were asked for.
+    """
+    import rsi.evaluator as ev
+    from rsi import panel_batch as pb
+    from rsi import panel_solver as ps
+
+    asked = []
+
+    def build(baseline, work_dir, loads, speeds_kn, **_kw):
+        asked.append(tuple(loads))
+        by_load = {int(lb): tuple(pb.PoseGuide(float(kn) * ps.KN, 0.004, 0.001) for kn in speeds_kn) for lb in loads}
+        return ev.PoseGuides(key=ev.pose_guide_key(baseline, loads, speeds_kn), by_load=by_load, backend="fake")
+
+    monkeypatch.setattr(ev, "build_pose_guides", build)
+    return asked
