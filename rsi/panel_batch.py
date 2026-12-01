@@ -190,7 +190,6 @@ def running_wave_drag(
     close_ny: int = ps.CLOSE_BOX_NY,
     close_nz: int = ps.CLOSE_BOX_NZ,
     guide: Any = None,
-    device_balance: bool = False,
     reuse_lu: bool = False,
 ) -> RunningWaveCurve:
     """Each speed free to sink and trim, and the wave drag read from the wave field of its last pose.
@@ -210,11 +209,6 @@ def running_wave_drag(
     the solver refuses, that speed starts again from the static pose without the guide (so it
     gives the unguided result) and ``seconds["guide_restarts"]`` counts it.
 
-    ``device_balance`` (off by default; CuPy only): the hydrostatic balance of every pose step on
-    the GPU instead of the host (``ps._FreeHull`` with ``device``). It takes most of the host time
-    of a pose step. The device sums in another order, so the poses agree with the host balance
-    within ``tol_m``, not to the last bit.
-
     ``reuse_lu`` (off by default; CuPy only): each speed keeps the LU factors of the matrix of an
     earlier pose and solves the next poses by iterative refinement on them
     (``ps._reused_lu_solve``), factorising afresh only when the refinement stalls. The solutions
@@ -231,8 +225,7 @@ def running_wave_drag(
         ):
             raise ValueError("the pose guide is not for these speeds")
     t_all = time.perf_counter()
-    device = xp if device_balance and xp is not np else None
-    hull = ps._FreeHull(vertices, faces, volume_m3=volume_m3, vcg_m=vcg_m, lcg_m=lcg_m, rho=rho, g=g, device=device)
+    hull = ps._FreeHull(vertices, faces, volume_m3=volume_m3, vcg_m=vcg_m, lcg_m=lcg_m, rho=rho, g=g)
     seconds = {"static": time.perf_counter() - t_all, "grid": 0.0, "flow": 0.0, "balance": 0.0, "readings": 0.0}
     clock = threading.Lock()
     solves = [0]

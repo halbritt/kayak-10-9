@@ -74,32 +74,6 @@ def test_batched_speeds_on_the_gpu_give_the_bits_of_the_calls_one_speed_after_an
     assert curve.flow_solves == sum(row.result.pose_iterations for row in curve.rows)
 
 
-def test_the_device_balance_agrees_with_the_host_balance(kayak):
-    v, f, vcg = kayak
-    host = ps._FreeHull(v, f, volume_m3=VOLUME, vcg_m=vcg, rho=RHO)
-    device = ps._FreeHull(v, f, volume_m3=VOLUME, vcg_m=vcg, rho=RHO, device=cupy)
-    rng = np.random.default_rng(5)
-    for _ in range(10):
-        pose = host.pose_static + rng.uniform(-1, 1, 2) * np.array([0.01, 0.01])
-        a = host.balance(pose, -40.0, 3.0, 2.0)
-        b = device.balance(pose, -40.0, 3.0, 2.0)
-        np.testing.assert_allclose(b, a, rtol=0.0, atol=1e-12)
-
-
-def test_running_wave_drag_with_the_device_balance_reaches_the_same_poses(kayak):
-    v, f, vcg = kayak
-    kw = dict(volume_m3=VOLUME, vcg_m=vcg, rho=RHO, backend="cupy", max_iterations=30)
-    host = pb.running_wave_drag(v, f, SPEEDS, CFG, **kw)
-    device = pb.running_wave_drag(v, f, SPEEDS, CFG, device_balance=True, **kw)
-    for a, b in zip(host.rows, device.rows, strict=True):
-        assert a.result.pose_converged and b.result.pose_converged
-        # each pose within tol_m (1e-6 m, and trim times half the waterline length) of the fixed point
-        assert b.result.h_m == pytest.approx(a.result.h_m, abs=4e-6)
-        assert b.result.trim_rad == pytest.approx(a.result.trim_rad, abs=4e-6)
-        assert b.drag is not None and a.drag is not None
-        assert b.drag.value_N == pytest.approx(a.drag.value_N, rel=2e-3)
-
-
 def test_reused_lu_factors_solve_the_matrix_of_each_pose(kayak):
     v, f, vcg = kayak
     kw = dict(volume_m3=VOLUME, vcg_m=vcg, rho=RHO, backend="cupy", max_iterations=30)
