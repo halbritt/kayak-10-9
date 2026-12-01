@@ -59,10 +59,17 @@ def test_immersed_triangles_give_the_bits_of_all_triangles(h: float, trim: float
     assert np.array_equal(lean["tris"], full["tris"])
     assert ps._volume_and_xb(wet) == (full["vol"], full["xb"])
     assert ps._volume_and_xb(every) == (full["vol"], full["xb"])
+    assert ps._posed_volume_and_xb(_posed(v, h, trim), f) == (full["vol"], full["xb"])
     grid_full, grid_lean = ps._build_grid(every, CFG), ps._build_grid(wet, CFG)
     for a, b in ((grid_full.hull, grid_lean.hull), (grid_full.fs, grid_lean.fs)):
         assert np.array_equal(a.corners, b.corners) and np.array_equal(a.centre, b.centre)
     assert np.array_equal(grid_full.fs_pts, grid_lean.fs_pts)
+
+
+def _posed(v: np.ndarray, h: float, trim: float) -> np.ndarray:
+    w = v @ ps._rot_trim(trim).T
+    w[:, 2] -= h
+    return w
 
 
 def test_volume_and_xb_of_an_inward_mesh_and_of_a_dry_hull() -> None:
@@ -70,9 +77,21 @@ def test_volume_and_xb_of_an_inward_mesh_and_of_a_dry_hull() -> None:
     inward = ps.pose_triangles(v, f[:, ::-1], 0.003, 0.01)
     full = ps.hydrostatics(inward)
     assert ps._volume_and_xb(inward) == (full["vol"], full["xb"])
+    assert ps._posed_volume_and_xb(_posed(v, 0.003, 0.01), f[:, ::-1]) == (full["vol"], full["xb"])
     dry = ps.pose_triangles(v, f, -1.0, 0.0)  # the waterplane a hull length below the keel
     assert "xb" not in ps.hydrostatics(dry)
     assert ps._volume_and_xb(dry) == (0.0, None)
+    assert ps._posed_volume_and_xb(_posed(v, -1.0, 0.0), f) == (0.0, None)
+
+
+def test_posed_volume_and_xb_gives_the_bits_of_the_clipped_triangles_on_many_poses() -> None:
+    v, f = _decked_wigley()
+    rng = np.random.default_rng(3)
+    corner = np.ascontiguousarray(f.T)
+    for _ in range(40):
+        h, trim = rng.uniform(-0.02, 0.02), rng.uniform(-0.05, 0.05)
+        expected = ps._volume_and_xb(ps.immersed_triangles(v, f, h, trim))
+        assert ps._posed_volume_and_xb(_posed(v, h, trim), f, corner) == expected, (h, trim)
 
 
 def test_running_wave_drag_gives_the_bits_of_the_calls_one_speed_after_another() -> None:

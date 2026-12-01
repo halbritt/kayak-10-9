@@ -733,8 +733,11 @@ def immersed_triangles(vertices: np.ndarray, faces: np.ndarray, h: float, trim: 
     return w[faces[wet[faces[:, 0]] | wet[faces[:, 1]] | wet[faces[:, 2]]]]
 
 
-def _clip(tris: np.ndarray, axis: int, sign: float) -> np.ndarray:
-    """The part of each triangle where ``sign * coordinate < 0``; orientation is kept."""
+def _clip(tris: np.ndarray, axis: int, sign: float, xp: Any = np) -> np.ndarray:
+    """The part of each triangle where ``sign * coordinate < 0``; orientation is kept.
+
+    ``xp`` is the array module of ``tris`` (numpy, or CuPy for the opt-in device balance).
+    """
     val = sign * tris[:, :, axis]
     below = val < 0.0
     nb = below.sum(1)
@@ -745,9 +748,9 @@ def _clip(tris: np.ndarray, axis: int, sign: float) -> np.ndarray:
             continue
         tk, bk, vk = tris[sel], below[sel], val[sel]
         odd = (bk if k == 1 else ~bk).argmax(1)
-        idx = (odd[:, None] + np.arange(3)[None]) % 3
-        tk = np.take_along_axis(tk, idx[:, :, None], 1)
-        vk = np.take_along_axis(vk, idx, 1)
+        idx = (odd[:, None] + xp.arange(3)[None]) % 3
+        tk = xp.take_along_axis(tk, idx[:, :, None], 1)
+        vk = xp.take_along_axis(vk, idx, 1)
         a, b, c = tk[:, 0], tk[:, 1], tk[:, 2]
         tb = (vk[:, 0] / (vk[:, 0] - vk[:, 1]))[:, None]
         tc = (vk[:, 0] / (vk[:, 0] - vk[:, 2]))[:, None]
@@ -756,11 +759,11 @@ def _clip(tris: np.ndarray, axis: int, sign: float) -> np.ndarray:
         ab[:, axis] = 0.0
         ac[:, axis] = 0.0
         if k == 1:
-            out.append(np.stack([a, ab, ac], 1))
+            out.append(xp.stack([a, ab, ac], 1))
         else:
-            out.append(np.stack([ab, b, c], 1))
-            out.append(np.stack([ab, c, ac], 1))
-    return np.concatenate(out)
+            out.append(xp.stack([ab, b, c], 1))
+            out.append(xp.stack([ab, c, ac], 1))
+    return xp.concatenate(out)
 
 
 def hydrostatics(tris: np.ndarray) -> dict[str, Any]:
@@ -813,6 +816,52 @@ def _volume_and_xb(tris: np.ndarray) -> tuple[float, float | None]:
     if vol <= 0.0:
         return vol, None
     return vol, float((az / 12.0 * (x.sum(1) * z.sum(1) + (x * z).sum(1))).sum()) / vol
+
+
+def _posed_volume_and_xb(
+    w: np.ndarray, faces: np.ndarray, corner: np.ndarray | None = None, xp: Any = np
+) -> tuple[float, float | None]:
+    """``_volume_and_xb(w[faces])`` for vertices ``w`` already in the water frame, with the same bits.
+
+    The faces wholly below the waterplane, nearly all of the immersed ones, are not gathered
+    into an (n, 3, 3) array and clipped: their nine coordinates are gathered as nine contiguous
+    columns and the terms of each triangle are made from those, operation for operation as
+    ``_volume_and_xb`` makes them from the strided views of the clipped array. Only the faces the
+    waterplane cuts go through ``_clip``. The columns are joined in the order ``_clip`` returns
+    the triangles (whole ones first, in face order, then the cut ones), so the two sums run over
+    the same numbers in the same order. ``corner`` is ``faces.T`` made contiguous, which a caller
+    that asks many times keeps. Half the time of ``_volume_and_xb(immersed_triangles(...))`` on
+    a searched hull of 280,000 faces (28 to 14 ms on an i9-12900KS), most of which went to
+    reductions over strided axes of length three and to gathering whole triangles.
+
+    With ``xp`` CuPy and the arrays on the device, the same steps run there (``_FreeHull`` with
+    ``device_balance``); the sums are then CuPy's, in another order, so not the same bits.
+    """
+    if corner is None:
+        corner = xp.ascontiguousarray(faces.T)  # (3, n)
+    wt = xp.ascontiguousarray(w.T)  # (3, vertices): x, y, z rows
+    below = wt[2] < 0.0  # as ``_clip``'s ``sign * z < 0`` with sign 1.0
+    nb = below[corner[0]].view(np.int8) + below[corner[1]].view(np.int8) + below[corner[2]].view(np.int8)
+    whole = xp.flatnonzero(nb == 3)
+    cut = _clip(w[faces[(nb == 1) | (nb == 2)]], 2, 1.0, xp)
+    cols = []
+    for k in range(3):
+        idx = corner[k].take(whole)
+        for axis in range(3):
+            cols.append(xp.concatenate((wt[axis].take(idx), cut[:, k, axis])))
+    x0, y0, z0, x1, y1, z1, x2, y2, z2 = cols
+    # b - a and c - a, x and y components; the z component of their cross product
+    abx, aby, acx, acy = x1 - x0, y1 - y0, x2 - x0, y2 - y0
+    az = (abx * acy - aby * acx) / 2.0
+    zs = (z0 + z1) + z2
+    vol = float((az * (zs / 3.0)).sum())
+    if vol < 0.0:
+        az, vol = -az, -vol
+    if vol <= 0.0:
+        return vol, None
+    xs = (x0 + x1) + x2
+    xz = (x0 * z0 + x1 * z1) + x2 * z2
+    return vol, float((az / 12.0 * (xs * zs + xz)).sum()) / vol
 
 
 def static_pose(vertices: np.ndarray, faces: np.ndarray, volume_m3: float, trim: float = 0.0) -> float:
@@ -1955,6 +2004,12 @@ class _FreeHull:
 
     ``solve_free`` and ``rsi.panel_batch`` both iterate the pose with this and ``_PoseIteration``,
     so the two take the same steps.
+
+    ``device`` (off by default; opt-in through ``rsi.panel_batch.running_wave_drag(...,
+    device_balance=True)``): CuPy, to evaluate the balance on the current GPU, on the calling
+    thread's own stream. The static pose is still found on the host. The device sums the volume
+    and its moment in another order than numpy, so the balance agrees with the host one to about
+    1e-15 relative and the pose to the Newton tolerance, not to the last bit.
     """
 
     def __init__(
@@ -1967,9 +2022,17 @@ class _FreeHull:
         lcg_m: float | None = None,
         rho: float = 1025.0,
         g: float = G,
+        device: Any = None,
     ) -> None:
         self.vertices = np.asarray(vertices, dtype=float)
         self.faces = np.asarray(faces, dtype=int)
+        self._corner = np.ascontiguousarray(self.faces.T)
+        self._xp = device
+        if device is not None:  # pragma: no cover - GPU only
+            self._dev = int(device.cuda.Device().id)
+            with device.cuda.Stream.ptds:
+                self._on_device = tuple(device.asarray(a) for a in (self.vertices, self.faces, self._corner))
+                device.cuda.Stream.ptds.synchronize()
         self.rho, self.g = rho, g
         h0 = static_pose(self.vertices, self.faces, volume_m3, 0.0)
         hs0 = hydrostatics(pose_triangles(self.vertices, self.faces, h0, 0.0))
@@ -1988,7 +2051,19 @@ class _FreeHull:
 
     def balance(self, pose: np.ndarray, fz: float, my_o: float, fx: float) -> np.ndarray:
         h, tr = float(pose[0]), float(pose[1])
-        vol, xb = _volume_and_xb(immersed_triangles(self.vertices, self.faces, h, tr))
+        if self._xp is not None:  # pragma: no cover - GPU only
+            xp = self._xp
+            v, f, corner = self._on_device
+            # this thread's default stream: the legacy one would wait for every flow solve on the card
+            with xp.cuda.Device(self._dev), xp.cuda.Stream.ptds:
+                w = v @ xp.asarray(_rot_trim(tr).T)
+                w[:, 2] -= h
+                vol, xb = _posed_volume_and_xb(w, f, corner, xp)
+        else:
+            # _volume_and_xb(immersed_triangles(...)), the same bits
+            w = self.vertices @ _rot_trim(tr).T
+            w[:, 2] -= h
+            vol, xb = _posed_volume_and_xb(w, self.faces, self._corner)
         if xb is None:
             raise KeyError("xb")  # as hydrostatics(...)["xb"] of a hull lifted clear of the water
         gw = _rot_trim(tr) @ self.cg_body
