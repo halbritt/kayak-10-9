@@ -1283,6 +1283,44 @@ def _free_surface_operator(xp: Any, f3: Any, ca: Any, cb: Any, cc: Any, coef: An
     return lmat
 
 
+def _reused_lu_solve(xp: Any, a: Any, rhs: Any, store: dict[str, Any], max_steps: int = 6) -> Any:
+    """``xp.linalg.solve(a, rhs)``, or iterative refinement on the LU factors of a like matrix.
+
+    ``store`` carries the factors of the last matrix factorised. If it has some, the solution is
+    refined on them, ``x += LU_old^-1 (rhs - a x)``, until the relative residual is down to
+    twice that of a fresh factorisation of the old matrix (``store["tol"]``); a refinement that
+    stalls falls back to a fresh factorisation, which then becomes the stored one. Opt-in through
+    ``rsi.panel_batch.running_wave_drag(..., reuse_lu=True)``: the matrices of the successive
+    poses of one speed differ little, and a refinement step costs two triangular solves and a
+    product with ``a`` instead of a factorisation. The result is the solution of ``a`` to the
+    precision of the arithmetic, not the bits of a fresh solve.
+    """
+    from cupyx.scipy.linalg import lu_factor, lu_solve  # pragma: no cover - GPU only
+
+    nb = float(xp.linalg.norm(rhs))
+    prev = store.get("lu")
+    if prev is not None and nb > 0.0:
+        x = lu_solve(prev, rhs)
+        last = math.inf
+        for _ in range(max_steps):
+            r = rhs - a @ x
+            rel = float(xp.linalg.norm(r)) / nb
+            if rel <= store["tol"]:
+                store["refined"] = store.get("refined", 0) + 1
+                store["steps"] = store.get("steps", 0) + _ + 1
+                return x
+            if rel > 0.5 * last:
+                break
+            last = rel
+            x = x + lu_solve(prev, r)
+    lu = lu_factor(a)
+    x = lu_solve(lu, rhs)
+    rel = float(xp.linalg.norm(rhs - a @ x)) / nb if nb > 0.0 else 0.0
+    store.update(lu=lu, tol=max(2.0 * rel, 4.0 * float(np.finfo(a.dtype).eps)))
+    store["fresh"] = store.get("fresh", 0) + 1
+    return x
+
+
 # --------------------------------------------------------------------------------------------
 # the flow solve at one pose
 # --------------------------------------------------------------------------------------------
@@ -1301,6 +1339,7 @@ def solve_fixed(
     keep_profile: bool = False,
     _keep: dict[str, Any] | None = None,
     _grid: "_Grid | None" = None,
+    _lu: dict[str, Any] | None = None,
 ) -> list[PanelResult]:
     """Flow about a hull held in the pose its triangles already have (water frame, bow at -x).
 
@@ -1309,7 +1348,8 @@ def solve_fixed(
     recorded in the results. ``_keep`` is filled by ``solve_wave_field`` with the grid and the
     source densities; it changes no result. ``_grid`` is ``_build_grid(tris_water, cfg)`` made
     by the caller beforehand (``rsi.panel_batch`` builds the grids of many poses on host threads
-    while the card solves); ``tris_water`` is then not read.
+    while the card solves); ``tris_water`` is then not read. ``_lu`` (CuPy, one speed) solves
+    by ``_reused_lu_solve`` with that store.
     """
     if cfg.linearisation not in ("dawson", "kelvin"):
         raise ValueError("linearisation must be 'dawson' or 'kelvin'")
@@ -1415,7 +1455,10 @@ def solve_fixed(
         t1 = time.perf_counter()
         k0 = g / (u * u)
         a[nh:, :] = lmat + k0 * zmat
-        sig = xp.linalg.solve(a, rhs)
+        if _lu is not None and xp is not np and len(speeds) == 1:  # pragma: no cover - GPU only
+            sig = _reused_lu_solve(xp, a, rhs, _lu)
+        else:
+            sig = xp.linalg.solve(a, rhs)
 
         vel_h = base_h + xp.einsum("mnc,n->mc", v_hh, sig[:nh]) + xp.einsum("mnc,n->mc", v_hf, sig[nh:])
         cp = 1.0 - (vel_h * vel_h).sum(-1)

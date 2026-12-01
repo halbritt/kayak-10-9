@@ -190,6 +190,8 @@ def running_wave_drag(
     close_ny: int = ps.CLOSE_BOX_NY,
     close_nz: int = ps.CLOSE_BOX_NZ,
     guide: Any = None,
+    device_balance: bool = False,
+    reuse_lu: bool = False,
 ) -> RunningWaveCurve:
     """Each speed free to sink and trim, and the wave drag read from the wave field of its last pose.
 
@@ -205,6 +207,17 @@ def running_wave_drag(
     test for convergence is unchanged, so the result agrees with the unguided one within what
     ``tol_m`` allows, not to the last bit, and takes fewer flow solves. A guided speed also
     re-balances with the chord form of ``ps._FreeHull.rebalance``.
+
+    ``device_balance`` (off by default; CuPy only): the hydrostatic balance of every pose step on
+    the GPU instead of the host (``ps._FreeHull`` with ``device``). It takes most of the host time
+    of a pose step. The device sums in another order, so the poses agree with the host balance
+    within ``tol_m``, not to the last bit.
+
+    ``reuse_lu`` (off by default; CuPy only): each speed keeps the LU factors of the matrix of an
+    earlier pose and solves the next poses by iterative refinement on them
+    (``ps._reused_lu_solve``), factorising afresh only when the refinement stalls. The solutions
+    are those of each pose's matrix to single-precision rounding, not the bits of a fresh solve.
+    ``seconds`` then also counts ``lu_fresh`` and ``lu_refined`` solves.
     """
     xp = ps.get_backend(backend)
     speeds = [float(u) for u in np.atleast_1d(np.asarray(speeds_mps, dtype=float))]
@@ -216,7 +229,8 @@ def running_wave_drag(
         ):
             raise ValueError("the pose guide is not for these speeds")
     t_all = time.perf_counter()
-    hull = ps._FreeHull(vertices, faces, volume_m3=volume_m3, vcg_m=vcg_m, lcg_m=lcg_m, rho=rho, g=g)
+    device = xp if device_balance and xp is not np else None
+    hull = ps._FreeHull(vertices, faces, volume_m3=volume_m3, vcg_m=vcg_m, lcg_m=lcg_m, rho=rho, g=g, device=device)
     seconds = {"static": time.perf_counter() - t_all, "grid": 0.0, "flow": 0.0, "balance": 0.0, "readings": 0.0}
     clock = threading.Lock()
     solves = [0]
@@ -227,7 +241,10 @@ def running_wave_drag(
             seconds[name] += now - t0
         return now
 
+    lu_counts = {"lu_fresh": 0, "lu_refined": 0}
+
     def one_speed(u: float, gd: PoseGuide | None) -> RunningWave:
+        lu_store: dict[str, Any] | None = {} if reuse_lu and xp is not np else None
         if gd is None:
             run = ps._PoseIteration(hull, max_iterations, tol_m)
         else:
@@ -243,7 +260,8 @@ def running_wave_drag(
             res = _DEVICES.run(
                 xp,
                 lambda: ps.solve_fixed(
-                    None, u, cfg, rho=rho, g=g, backend=backend, h=h, trim=trim, _keep=keep, _grid=grid  # type: ignore[arg-type]
+                    None, u, cfg, rho=rho, g=g, backend=backend, h=h, trim=trim, _keep=keep, _grid=grid,  # type: ignore[arg-type]
+                    _lu=lu_store,
                 )[0],
             )
             with clock:
@@ -254,6 +272,11 @@ def running_wave_drag(
             if done:
                 break
         res = run.finish()
+        if lu_store is not None:
+            with clock:
+                lu_counts["lu_fresh"] += lu_store.get("fresh", 0)
+                lu_counts["lu_refined"] += lu_store.get("refined", 0)
+            lu_store.clear()  # the factors: 150 MiB at 60 stations
         drag = None
         if readings:
             t0 = time.perf_counter()
@@ -278,6 +301,8 @@ def running_wave_drag(
     if first is not None:
         raise first
     seconds["wall"] = time.perf_counter() - t_all
+    if reuse_lu and xp is not np:
+        seconds.update({k: float(v) for k, v in lu_counts.items()})
     return RunningWaveCurve(rows=rows, flow_solves=solves[0], seconds=seconds)
 
 
