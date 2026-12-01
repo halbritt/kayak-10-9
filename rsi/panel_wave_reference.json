@@ -1,8 +1,8 @@
 {
  "version": 2,
  "design_hash": "distribution_v2_v2:096b37dcb356d66fd0c1577ed0e0d96f001348e7c97456c54ebf1aa35da0794a",
- "panel_solver_git_sha": "d408ceb23cd99db9ef42841c22c5855bcd8d7ea9",
- "panel_solver_sha256": "010478b8d13df001b3c5ad3eb91d6cb336c9d4b51189ae243dc3e317ed536dda",
+ "panel_solver_git_sha": "926db22333b3f34de463dbd209ff8d5cf535a594",
+ "panel_solver_sha256": "4ee68be7e2ecfa60dbafcce92d521713d95983268839e57dc581627ae85caa7e",
  "panel_config_defaults": {
   "end_cluster": 0.8,
   "end_growth": 1.15,
