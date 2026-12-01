@@ -11,10 +11,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = REPO_ROOT / "data"
 HULL_DIR = REPO_ROOT / "hull"
 SITE_DIR = REPO_ROOT / "site"
-PANEL_WAVE_REFERENCE = REPO_ROOT / "rsi" / "panel_wave_reference.json"
 REL_BASE = "https://github.com/halbritt/kayak-10-9/releases/latest/download"
 REPO_URL = "https://github.com/halbritt/kayak-10-9"
 KAYAKGEN_URL = "https://github.com/halbritt/kayak-gen"
+# Headline speeds of the baseline at 40 / 60 / 90 / 120 W and 225 lb, in knots, as the v0.2.5
+# release published them: the release's table from the gates-13 search model (three-grid
+# level-pose panel wave drag plus position-weighted friction). The page no longer reads them from
+# rsi/panel_wave_reference.json, which now holds the gates-17 model's values; they are to be
+# regenerated with every other figure on this page at the next release.
+PUBLISHED_PANEL_KN_225 = {"40": 4.52, "60": 5.15, "90": 5.81, "120": 6.34}
 CFD_DRAG_NOTE = (
     "Drag had not converged when the OpenFOAM runs ended after 500 solver steps. "
     "The percentage differences from the Epic 18X are provisional."
@@ -85,8 +90,8 @@ def make_master_table(specs: dict, cfd: dict, seak: dict, stiff: dict, sr_4in: f
     usca = float(specs["USCA_4in_pct"])
     cb = h3["catch_beams_225_cm"]
     kn = h3["kn_225"]
-    # Panel-solver speeds of the baseline hull, written by scripts/build_rsi_panel_wave_reference.py.
-    pkn = json.loads(PANEL_WAVE_REFERENCE.read_text())["baseline_kn_225"]
+    # Panel-solver speeds of the baseline hull as the v0.2.5 release published them.
+    pkn = PUBLISHED_PANEL_KN_225
     l225, l265, l300 = h3["load_225"], h3["load_265"], h3["load_300"]
     g225 = " / ".join(f"{v:.1f}" for v in l225["gz_10_20_30_40_mm"][:3])
     g265 = " / ".join(f"{v:.1f}" for v in l265["gz_10_20_30_40_mm"][:3])
