@@ -1138,13 +1138,16 @@ def solve_fixed(
     trim: float = 0.0,
     keep_profile: bool = False,
     _keep: dict[str, Any] | None = None,
+    _grid: "_Grid | None" = None,
 ) -> list[PanelResult]:
     """Flow about a hull held in the pose its triangles already have (water frame, bow at -x).
 
     ``tris_water`` are both sides of the hull, (n, 3, 3). The influence matrices do not depend
     on speed, so several speeds at one pose share one assembly. ``h`` and ``trim`` are only
     recorded in the results. ``_keep`` is filled by ``solve_wave_field`` with the grid and the
-    source densities; it changes no result.
+    source densities; it changes no result. ``_grid`` is ``_build_grid(tris_water, cfg)`` made
+    by the caller beforehand (``rsi.panel_batch`` builds the grids of many poses on host threads
+    while the card solves); ``tris_water`` is then not read.
     """
     if cfg.linearisation not in ("dawson", "kelvin"):
         raise ValueError("linearisation must be 'dawson' or 'kelvin'")
@@ -1160,7 +1163,7 @@ def solve_fixed(
     dt = np.float64 if cfg.precision == "double" else np.float32
     speeds = [float(u) for u in np.atleast_1d(np.asarray(speeds_mps, dtype=float))]
     t0 = time.perf_counter()
-    grid = _build_grid(tris_water, cfg)
+    grid = _build_grid(tris_water, cfg) if _grid is None else _grid
     hull, fs = grid.hull, grid.fs
     nh, nf = hull.n, fs.n
     n = nh + nf
