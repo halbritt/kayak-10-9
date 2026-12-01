@@ -144,7 +144,55 @@ from rsi.fidelity import CfdMetrics, SeakeepingMetrics
 #      cold-start screen compares two such runs made apart and is weaker still. The limits below (CFD_*) now only say when a finding is written.
 #      Finalist verification (rsi.finalists) changes with (a) and (b): wave-field net drag at 60
 #      and 80 stations, bar applied in the running pose to the value plus its error.
-GATES_VERSION = "17"
+#  18: the search's Tier 1 wave term is computed faster (owner, 2026-11-30: "prepare for the next
+#      deep search with as much gpu acceleration as possible"). No gate, limit or tolerance
+#      changes, and the wave term of gates version 17 (grid wf60, wave-field reading, running pose,
+#      pose iteration limit 30) is unchanged; verification and promotion compute it as before.
+#      (a) rsi.evaluator.running_wave_drag calls rsi.panel_batch.running_wave_drag: all speeds of a
+#      load iterate together, the static pose is found once and the wave field is read from the
+#      last pose's solution. Without options it gives the bits of the per-speed calls of version
+#      17 (32 of 32 searched hulls on the RTX 3090 Ti, tests/test_panel_batch*.py), so the
+#      references were rebuilt with the same values; the solver file changed (fused GPU kernels,
+#      a faster host balance, all bit-identical).
+#      (b) The search solves the wave curve at 4.25 to 6.5 kn in steps of 0.25 kn
+#      (rsi.evaluator.SEARCH_WAVE_SPEEDS_KN, ten speeds instead of eighteen from 3.5 to 7.75 kn)
+#      at every load it solves. The interpolation of the speed at a power reads only the two
+#      speeds that bracket that power, so on 57 searched hulls the speed tables and the objective
+#      were the same to the last bit (570 of 570 rows). A hull whose speed at 40, 60, 90 or 120 W
+#      at a solved load lies outside the curve is not measured (rsi.evaluator
+#      _speed_tables_from_waves: error naming load, power and the end speed), and nothing is
+#      extrapolated; this now also holds for the eighteen-speed curve, where np.interp used to
+#      return the end speed. The baseline's speeds at those powers lie between 4.40 and 6.18 kn.
+#      (c) In the search each speed's pose iteration starts at the baseline's running pose and
+#      takes Newton steps with the baseline's derivative of the re-balanced pose (pose guides,
+#      rsi.evaluator.build_pose_guides, made once per campaign and kept in
+#      <work_dir>/pose_guides.json under a key of solver files, grid and settings, loads, speeds
+#      and baseline hull; rebuilt when the key differs). The convergence test is unchanged (pose
+#      within 1e-6 m), so a guided result is not the unguided one to the bit: on 57 searched hulls
+#      (scripts/bench_wave_objective.py) the wave drag moved by at most 1.3e-3 N and the objective
+#      by at most 4.5e-6 kn; through the evaluator on 32 searched hulls on the RTX 3090 the
+#      objective moved by at most 5.7e-6 kn and a speed at power by at most 1.5e-5 kn (90 W).
+#      That is about a thousandth of KN_TOL_KN (0.005 kn) and under a tenth of the 0.0002 kn stop
+#      rule of a deep search; every speed converged; flow solves per hull fell from 64 (ten
+#      speeds unguided) to 26. A guided speed that reaches a pose the solver refuses starts again
+#      unguided. A load the guides do not hold is solved unguided. The baseline itself is
+#      evaluated unguided, so it still scores zero against its own reference.
+#      (d) The search reuses LU factors across the poses of one speed (CampaignConfig.reuse_lu, on
+#      by default; --no-reuse-lu): with guides, 32 hulls, the RTX 3090, three paired runs at four
+#      solver processes gave 1,747 hulls/h without and 1,872 with it (+7 %, pairs +2 to +14 %),
+#      and 1,665 against 1,929 at three processes (+16 %). Its solutions are those of each pose's
+#      matrix to single-precision rounding, not the bits of a fresh factorisation: with the guide
+#      the objective stayed within 4.9e-6 kn and each speed at power within 1.4e-5 kn of the
+#      unguided, fresh result on those 32 hulls.
+#      (e) cad/hydro.float_at reads the immersed volume alone in its sinkage search by default
+#      (KAYAK109_HYDRO_FAST_VOLUME=0 turns it off); the same bits.
+#      (f) Verification (rsi.finalists) and promotion (rsi.promote) use only the full, unguided
+#      wave term: evaluate_tier0_tier1 and complete_deferred_panel_wave default to every speed of
+#      RESISTANCE_SPEEDS_KN without a guide, and a hull's record says how its curve was made
+#      (panel_wave_readings: guided, reuse_lu, speeds_kn). Metrics from the search
+#      (rsi.evaluator.wave_term_not_full) are computed again, unguided, before they are judged.
+#      Finalist stage 1 solves its own poses (ps.solve_free) and never had a guide.
+GATES_VERSION = "18"
 
 # Class limits (owner, 2026-11-27): "it's just an 18ft cap. USCA is 18ft and 8.5% beam at 4 in.
 # I can't think of any reason to go stricter". USCA 2026 Sea Kayak: "Maximum overall length of 18'
@@ -1561,9 +1609,14 @@ def drag_parts_report(metrics: CandidateMetrics, baseline: BaselineReference) ->
         except (KeyError, IndexError, TypeError):
             return None
 
+    # The candidate's curve may hold fewer speeds than the reference: the search solves
+    # rsi.evaluator.SEARCH_WAVE_SPEEDS_KN (gates version 18). Its own record says which.
+    cand_speeds = [float(v) for v in cand.get("speeds_kn") or speeds]
+
     for kn in DRAG_REPORT_SPEEDS_KN:
         tag = f"{kn:g}kn"
         idx = next((i for i, v in enumerate(speeds) if abs(v - kn) < 1e-9), None)
+        c_idx = next((i for i, v in enumerate(cand_speeds) if abs(v - kn) < 1e-9), None)
         vals: dict[str, float | None] = dict.fromkeys(
             (
                 "wave_running_delta",
@@ -1581,9 +1634,10 @@ def drag_parts_report(metrics: CandidateMetrics, baseline: BaselineReference) ->
                 ("wave_level_delta", "level", "value_N"),
                 ("wave_pressure_delta", "running", "pressure_N"),
             ):
-                a, b = _at(cand, pose, key, idx), _at(base, pose, key, idx)
+                a = None if c_idx is None else _at(cand, pose, key, c_idx)
+                b = _at(base, pose, key, idx)
                 vals[name] = a - b if a is not None and b is not None else None
-            vals["wave_running_spread"] = _at(cand, "running", "spread_N", idx)
+            vals["wave_running_spread"] = None if c_idx is None else _at(cand, "running", "spread_N", c_idx)
             vals["friction_change"] = _seq(metrics.friction_change_N, idx)
             vals["friction_debit"] = _seq(metrics.friction_debit_N, idx)
             if vals["wave_running_delta"] is not None and vals["friction_debit"] is not None:

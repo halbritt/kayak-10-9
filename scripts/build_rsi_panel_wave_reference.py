@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -100,6 +101,8 @@ def main() -> None:
     for lb, rec in readings.items():
         # The reference carries every speed: a baseline speed that is not measured is an error here.
         assert all(rec["running"]["pose_converged"]), f"{lb} lb: running pose not settled at some speed"
+        # ... and is the full, unguided wave term (gates version 18).
+        assert not rec["guided"] and not rec["reuse_lu"], f"{lb} lb: the reference must be unguided"
     from rsi.loop import _panel_solver_sha  # noqa: E402
 
     payload = {
@@ -107,6 +110,9 @@ def main() -> None:
         "design_hash": uncal.design_hash,
         "panel_solver_git_sha": _panel_solver_sha(ROOT),
         "panel_solver_sha256": panel_solver_sha256(),
+        # Since gates version 18 the running pose goes through rsi/panel_batch.py (recorded, not
+        # checked on load: without options it gives the bits of the solver's per-speed calls).
+        "panel_batch_sha256": hashlib.sha256((ROOT / "rsi" / "panel_batch.py").read_bytes()).hexdigest(),
         "panel_config_defaults": panel_config_defaults(),
         "mesh_resolution": [441, 129],
         "grid_name": settings.grid_name,

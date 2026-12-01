@@ -1,8 +1,9 @@
 {
  "version": 2,
  "design_hash": "distribution_v2_v2:096b37dcb356d66fd0c1577ed0e0d96f001348e7c97456c54ebf1aa35da0794a",
- "panel_solver_git_sha": "926db22333b3f34de463dbd209ff8d5cf535a594",
- "panel_solver_sha256": "4ee68be7e2ecfa60dbafcce92d521713d95983268839e57dc581627ae85caa7e",
+ "panel_solver_git_sha": "0d46be8ed714ddd6db711d3da263bdfa3a3d8e81",
+ "panel_solver_sha256": "2307ad185cec03ba863bbc6a0dc552532788e854f841d8dd98e4003404e0bfbb",
+ "panel_batch_sha256": "10fef42eec21d1f134519d762b65f98382467910303982ea28bb2ee11163b748",
  "panel_config_defaults": {
   "end_cluster": 0.8,
   "end_growth": 1.15,
@@ -217,6 +218,9 @@
     7.75
    ],
    "backend": "cupy",
+   "guided": false,
+   "reuse_lu": false,
+   "flow_solves": 126,
    "running": {
     "value_N": [
      0.2065362035971492,
@@ -564,6 +568,9 @@
     7.75
    ],
    "backend": "cupy",
+   "guided": false,
+   "reuse_lu": false,
+   "flow_solves": 133,
    "running": {
     "value_N": [
      0.22163344034796648,
@@ -911,6 +918,9 @@
     7.75
    ],
    "backend": "cupy",
+   "guided": false,
+   "reuse_lu": false,
+   "flow_solves": 130,
    "running": {
     "value_N": [
      0.3477906335108674,
