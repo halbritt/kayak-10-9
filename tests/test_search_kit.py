@@ -210,3 +210,42 @@ def test_the_kit_names_no_address_and_no_home_directory():
             text = f.read_text()
             assert "/home/" not in text, f
             assert not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", text), f
+
+
+def test_stop_rule_counts_a_chain_that_has_no_finished_stage(tmp_path, capsys):
+    _chain(tmp_path, "node_a", "arm_strict", [0.0030, 0.0030, 0.0030, 0.0030])
+    assert stop_rule.main(str(tmp_path)) == 0
+    (tmp_path / "node_a" / "arm_strict_r1" / "stage01").mkdir(parents=True)  # in its first stage
+    assert stop_rule.main(str(tmp_path)) == 1
+    assert "arm_strict_r1 (node_a): 0 stages" in capsys.readouterr().out
+
+
+def _rehearsal(tmp_path: Path, samples: list[str]) -> str:
+    root = tmp_path / "rehearsal"
+    root.mkdir()
+    (root / "marks.txt").write_text("start 1000 x\nkill 1600 x\nrestart 1610 x\nstop 2200 x\n")
+    (root / "samples.csv").write_text("\n".join(samples) + "\n")
+    (root / "launches.jsonl").write_text(json.dumps({"runs": 2}) + "\n")
+    fake = tmp_path / "nvidia-smi"
+    fake.write_text("#!/bin/sh\necho 97000\n")
+    fake.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    return subprocess.run([sys.executable, str(KIT / "rehearsal_report.py"), str(root)],
+                          capture_output=True, text=True, env=env, check=True).stdout
+
+
+def test_report_reads_the_containers_own_cpu_time_and_leaves_out_the_start_up(tmp_path):
+    # 8 threads busy in both windows by the CPU time used; the load average is the whole machine's (300)
+    samples = [f"{t},300.0;{(t - 1000) * 8_000_000},50,1000" for t in range(1000, 2201, 100)]
+    out = _rehearsal(tmp_path, samples)
+    assert "8.0 threads busy (CPU time used)" in out
+    assert "GPU busy 50 %" in out
+    assert "(7 samples, start-up left out)" in out  # 1200..1600 and 1800..2200; 1000, 1100, 1700 are start-up
+
+
+def test_report_falls_back_to_the_load_average_and_says_so(tmp_path):
+    samples = [f"{t},6.0,40,1000;60,2000" for t in range(1000, 2201, 100)]
+    out = _rehearsal(tmp_path, samples)
+    assert "6.0 threads busy (load average)" in out
+    assert "GPU busy 40 %, 60 %" in out
+    assert "room for chains:" in out

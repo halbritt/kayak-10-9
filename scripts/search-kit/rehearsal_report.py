@@ -66,9 +66,9 @@ if os.path.isfile(gpu):
               f"{len(vals)} samples, memory peak {max(m for _, m in vals):.0f} MiB")
 
 
-def steady_samples(root, warm_up_s=180):
-    """Samples of samples.csv taken while the search was up and past its start-up: from warm_up_s
-    after a `start` or `restart` mark to the next `kill` or `stop` mark. Each: (load, [busy %], [MiB])."""
+def steady_windows(root, warm_up_s=180):
+    """Times the search was up and past its start-up: from warm_up_s after a `start` or `restart`
+    mark of marks.txt to the next `kill` or `stop` mark."""
     marks = [x.split() for x in open(os.path.join(root, "marks.txt"))] if os.path.isfile(os.path.join(root, "marks.txt")) else []
     windows, begin = [], None
     for name, epoch, *_ in marks:
@@ -77,29 +77,53 @@ def steady_samples(root, warm_up_s=180):
         elif name in ("kill", "stop") and begin is not None:
             windows.append((begin, int(epoch)))
             begin = None
+    return windows
+
+
+def steady_samples(root, warm_up_s=180):
+    """Samples of samples.csv inside the steady windows, per window. Each sample:
+    (epoch, load average, CPU microseconds used by this container or None, [busy %], [MiB])."""
     out = []
-    for line in open(os.path.join(root, "samples.csv")):
-        p = line.strip().split(",")
-        if len(p) != 3 or not p[2]:
-            continue
-        try:
-            when, load = int(p[0]), float(p[1])
-            cards = [tuple(float(v) for v in c.split(",")) for c in p[2].split(";")]
-        except ValueError:
-            continue
-        if any(a <= when <= b for a, b in windows):
-            out.append((load, [c[0] for c in cards], [c[1] for c in cards]))
-    return out
+    for a, b in steady_windows(root, warm_up_s):
+        out.append([])
+        for line in open(os.path.join(root, "samples.csv")):
+            # epoch,load[;cpu microseconds],busy,MiB[;busy,MiB ...]   (one busy,MiB pair per card)
+            p = line.strip().split(",", 2)
+            if len(p) != 3 or not p[2]:
+                continue
+            try:
+                when = int(p[0])
+                load, _, used = p[1].partition(";")
+                cards = [tuple(float(v) for v in c.split(",")) for c in p[2].split(";")]
+                sample = (when, float(load), int(used) if used else None, [c[0] for c in cards], [c[1] for c in cards])
+            except ValueError:
+                continue
+            if a <= when <= b:
+                out[-1].append(sample)
+    return [w for w in out if w]
+
+
+def busy_threads(windows):
+    """Threads this host or container kept busy, and how it was measured. From the CPU time the
+    container used when samples carry it (exact, and only ours); else the load average, which in
+    a container is the whole machine's."""
+    used = [(w[0], w[-1]) for w in windows if w[0][2] is not None and w[-1][2] is not None and w[-1][0] > w[0][0]]
+    if used:
+        cpu_s = sum((b[2] - a[2]) / 1e6 for a, b in used)
+        return cpu_s / sum(b[0] - a[0] for a, b in used), "CPU time used"
+    flat = [s for w in windows for s in w]
+    return sum(s[1] for s in flat) / len(flat), "load average"
 
 
 if os.path.isfile(os.path.join(root, "samples.csv")):
-    ss = steady_samples(root)
+    windows = steady_samples(root)
+    ss = [x for w in windows for x in w]
     if ss:
-        load = sum(s[0] for s in ss) / len(ss)
-        n_gpu = len(ss[0][1])
-        busy = [sum(s[1][i] for s in ss) / len(ss) for i in range(n_gpu)]
-        peak = [max(s[2][i] for s in ss) for i in range(n_gpu)]
-        print(f"while searching ({len(ss)} samples, start-up left out): load average {load:.1f} of {os.cpu_count()} threads; "
+        load, how = busy_threads(windows)
+        n_gpu = len(ss[0][3])
+        busy = [sum(s[3][i] for s in ss) / len(ss) for i in range(n_gpu)]
+        peak = [max(s[4][i] for s in ss) for i in range(n_gpu)]
+        print(f"while searching ({len(ss)} samples, start-up left out): {load:.1f} threads busy ({how}); "
               f"GPU busy {', '.join(f'{b:.0f} %' for b in busy)}; GPU memory peak {', '.join(f'{m:.0f} MiB' for m in peak)}")
         runs = launches[-1]["runs"] if launches else None
         if runs:

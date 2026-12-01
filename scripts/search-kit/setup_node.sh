@@ -9,6 +9,8 @@
 # kayak-gen comes from $KAYAKGEN_DIR (default ~/git/kayak-gen), also at its committed HEAD.
 # The node needs an NVIDIA driver (nvidia-smi) and outbound network for the Python packages.
 # Safe to repeat: an environment that already imports is kept, code is brought to the commit.
+# STEPS="2 4" runs only those steps: new code and kit on a node that is already set up (stop the
+# search there first, start it again after; every chain continues).
 # The owner's ~/.ssh/known_hosts is not touched (see lib.sh).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/lib.sh"
@@ -17,7 +19,10 @@ O=$(ssh_opts "$NODE"); mkdir -p "$(dirname "$CLOUD_KNOWN_HOSTS")"
 REMOTE_GIT=${REMOTE_GIT:-git}
 # The script comes on standard input; it sees REMOTE_GIT and REMOTE_KIT (both relative to the node's home).
 on_node() { ssh $O "$NODE" "REMOTE_GIT='$REMOTE_GIT' REMOTE_KIT='$REMOTE_KIT' bash -s"; }
+STEPS=${STEPS:-1 2 3 4 5 6}
+step() { case " $STEPS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
+if step 1; then
 echo "== 1/6 the node"
 on_node <<'N'
 set -e
@@ -30,7 +35,9 @@ if [ -n "$need" ]; then
   $SUDO apt-get update -q >/dev/null && $SUDO apt-get install -y -q $need >/dev/null && echo "installed:$need"
 fi
 N
+fi
 
+if step 2; then
 echo "== 2/6 code at the committed HEAD of each repository"
 EXPORT=$HOME/.cache/kayak-10-9/scratch/node-export
 for pair in "kayak-gen=$GEN" "kayak-10-9=$SRC"; do
@@ -43,7 +50,9 @@ for pair in "kayak-gen=$GEN" "kayak-10-9=$SRC"; do
   rsync -a --delete --exclude .venv --exclude '*.egg-info' --exclude __pycache__ --exclude .pytest_cache -e "ssh $O" "$EXPORT/$name/" "$NODE:$REMOTE_GIT/$name/"
   echo "$name $(cut -c1-60 "$EXPORT/$name/COMMIT")"
 done
+fi
 
+if step 3; then
 echo "== 3/6 Python environment (Python 3.12 through uv; kept when it already imports)"
 on_node <<'N'
 set -e
@@ -56,11 +65,15 @@ if .venv/bin/python -c "import rsi, kayakgen, cupy" 2>/dev/null; then echo "envi
   echo "environment built"
 fi
 N
+fi
 
+if step 4; then
 echo "== 4/6 the kit"
 [ -z "$(git -C "$SRC" status --porcelain -- "$HERE")" ] || echo "note: the kit has uncommitted changes; the node gets the files as they are here"
 "$HERE/deploy.sh" "$NODE"
+fi
 
+if step 5; then
 echo "== 5/6 checks"
 on_node <<'N'
 set -eo pipefail   # a failing test stops the setup: the node is not ready
@@ -89,7 +102,9 @@ for i in range(n):
 P
 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_rsi_baseline_consistency.py tests/test_rsi_genome.py tests/test_panel_solver_gpu.py 2>&1 | tail -n 3
 N
+fi
 
+if step 6; then
 echo "== 6/6 record of the node (pulled back with the results) and the settings it gets"
 on_node <<'N'
 set -e
@@ -100,4 +115,6 @@ export PATH="$HOME/.local/bin:$PATH"; K=$HOME/$REMOTE_KIT; cd "$HOME/$REMOTE_GIT
   uv pip freeze --python .venv/bin/python 2>/dev/null; } > "$K/node_info.txt"
 .venv/bin/python "$K/node_profile.py"
 N
+fi
+
 echo "node ready. Next: push_results.sh (to continue earlier chains), then on the node rehearse.sh or start.sh with profile rented."

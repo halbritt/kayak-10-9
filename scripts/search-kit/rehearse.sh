@@ -3,13 +3,15 @@
 #   rehearse.sh PROFILE REPO [PYTHON]      (as start.sh; RUNS_OVERRIDE=n is passed on)
 # Runs the profile in ROOT=<kit>/rehearsal/ beside the real results, five iterations a stage:
 # FIRST_SECONDS (default 660), then stop.sh in the middle of a stage, start again (the cut-off
-# stage must resume), SECOND_SECONDS (default 600), stop. Every 5 s it writes the load average
-# and each GPU's busy share and memory to samples.csv. Read the result with rehearsal_report.py.
+# stage must resume), SECOND_SECONDS (default 600), stop. Every 5 s it writes to samples.csv the
+# load average, the CPU time this container has used so far (in a container the load average is
+# the whole machine's, other tenants included) and each GPU's busy share and memory.
+# Read the result with rehearsal_report.py.
 set -uo pipefail
 K=$(cd "$(dirname "$0")" && pwd); PROFILE=${1:?profile}; REPO=${2:?repo}; PY=${3:-}; RR=${ROOT:-$K/rehearsal}
 mkdir -p "$RR"
 ( while true; do
-    echo "$(date -u +%s),$(cut -d' ' -f1 /proc/loadavg),$(nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits | tr -d ' ' | paste -sd';' -)"
+    echo "$(date -u +%s),$(cut -d' ' -f1 /proc/loadavg);$(awk '/^usage_usec/{print $2}' /sys/fs/cgroup/cpu.stat 2>/dev/null),$(nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits | tr -d ' ' | paste -sd';' -)"
     sleep 5
   done ) >> "$RR/samples.csv" 2>/dev/null &
 SAMPLER=$!

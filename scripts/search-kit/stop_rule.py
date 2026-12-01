@@ -18,11 +18,14 @@ TOL = 0.0002
 def chains(here: str) -> dict:
     """arm directory name -> (bests per stage, node directory), one entry per seed chain."""
     out = {}
-    for f in sorted(glob.glob(here + "/node_*/arm_*/progress.json")):
-        p = json.load(open(f))
+    for d in sorted(glob.glob(here + "/node_*/arm_*/")):
+        f = d + "progress.json"
+        # A chain in its first stage has no progress.json yet. It is a chain all the same, and it
+        # has not settled: leaving it out would let the others meet the rule without it.
+        p = json.load(open(f)) if os.path.isfile(f) else {"stages": []}
         b = [s["best_gain_kn_so_far"] for s in p["stages"] if s.get("best_gain_kn_so_far") is not None]
-        node, arm = f.split("/")[-3:-1]
-        key = (len(p["stages"]), os.path.getmtime(f))
+        node, arm = d.rstrip("/").split("/")[-2:]
+        key = (len(p["stages"]), os.path.getmtime(f) if os.path.isfile(f) else 0.0)
         if arm not in out or key > out[arm][2]:
             out[arm] = (b, node, key)
     return {arm: (b, node) for arm, (b, node, _) in out.items()}
