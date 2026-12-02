@@ -1072,3 +1072,61 @@ def test_surrogate_lp_skips_near_duplicate_previously_evaluated_lp_steps() -> No
 
     second = _propose_surrogate_lp_vectors(space, ref, entries, anchor)
     assert second == []
+
+
+def _lp_case_with_fixed_l4(tag: str, l4_m: float):
+    """Ledger, anchor and evaluator of a campaign whose 4 in length no parameter can move."""
+
+    def evaluator(hull: Hull, cand_dir: Path, baseline) -> CandidateMetrics:
+        return replace(_surrogate_evaluator(hull, cand_dir, baseline), l4_m=l4_m)
+
+    work = _clean_dir(TEST_WORK_ROOT / tag)
+    run_campaign(
+        CampaignConfig(iterations=4, population=11, seed=101, work_dir=work, pre_screen=False),
+        evaluator_fn=evaluator,
+    )
+    entries = [json.loads(ln) for ln in (work / "ledger.jsonl").read_text().splitlines()]
+    pareto = json.loads((work / "pareto.json").read_text())["frontier"]
+    assert pareto
+    return work, entries, pareto[0], evaluator
+
+
+def test_surrogate_lp_still_steps_from_an_anchor_inside_its_own_margin() -> None:
+    """A hull that passes a gate with less spare than the LP asks for must still get an LP step.
+
+    The LP asks for 0.5 mm of spare 4 in length. An anchor 0.2 mm above the gate, on a quantity
+    that no parameter moves, made the LP infeasible, so it proposed nothing at all.
+    """
+    from rsi.gates import L4_MIN_M, evaluate_gates
+    from rsi.loop import LP_GATE_MARGINS
+
+    l4_m = L4_MIN_M + 0.0002
+    assert 0.0 < l4_m - L4_MIN_M < LP_GATE_MARGINS["l4_m"]
+    work, entries, top, evaluator = _lp_case_with_fixed_l4("surrogate_lp_inside_margin", l4_m)
+    ref = load_baseline_reference()
+    space = DesignSpace.default()
+
+    lp_props = _propose_surrogate_lp_vectors(space, ref, entries, top["vector"])
+    assert lp_props
+    gains = []
+    for vec, tag in lp_props:
+        assert tag == "surrogate_lp"
+        m = evaluator(vector_to_hull(vec, ref.hull, space, clamp=True), work / "lp_eval", ref)
+        rep = evaluate_gates(m, ref)
+        assert rep.passed is True, rep.violations
+        gains.append(rep.objectives["speed_gain_kn"])
+    assert max(gains) > top["gate_report"]["objectives"]["speed_gain_kn"] - 1e-6
+
+
+def test_surrogate_lp_gives_up_its_margin_but_never_the_gate() -> None:
+    """Below the gate itself, on a quantity no parameter moves, the LP still proposes nothing."""
+    from rsi.gates import L4_MIN_M
+
+    _, entries, top, _ = _lp_case_with_fixed_l4("surrogate_lp_below_gate", L4_MIN_M + 0.0002)
+    for ent in entries:
+        if isinstance(ent.get("metrics"), dict) and ent["metrics"].get("l4_m") is not None:
+            ent["metrics"]["l4_m"] = L4_MIN_M - 0.0002
+    props = _propose_surrogate_lp_vectors(
+        DesignSpace.default(), load_baseline_reference(), entries, top["vector"]
+    )
+    assert props == []

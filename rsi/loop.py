@@ -94,6 +94,29 @@ from rsi.genome import DesignSpace, hull_to_vector, vector_to_hull
 SCHEMA_VERSION = "1"
 # Parts of the first surrogate-LP step that are proposed next to the full step.
 LP_STEP_FRACTIONS: tuple[float, ...] = (0.75, 0.5, 0.25)
+
+# How far inside each gate the surrogate LP aims, in the gate's own unit. A proposal comes from a
+# linear model, so it is asked for this much spare. The gate itself stays in rsi.gates.
+LP_GATE_MARGINS: dict[str, float] = {
+    "l_oa_m": 0.0005,
+    "usca_4in": 0.01,
+    "l4_m": 0.0005,
+    "wl_hollow": 0.0015,
+    "entry_hollow": 0.02,
+    "entry_pinch": 0.01,
+    "b75_peak": 0.01,
+    "k_min": 0.02,
+    "dk_ds": 2.0,
+    "foot_h": 0.0005,
+    "foot_w": 0.0005,
+    "lcb_225_mm": 0.5,
+    "catch": 0.12,
+}
+
+
+def _lp_gate_margin(name: str) -> float:
+    """Spare the LP asks for on one constraint; 0.0 where the LP bound is the gate itself."""
+    return LP_GATE_MARGINS.get("catch" if name.startswith("catch_") else name, 0.0)
 PARETO_OBJECTIVES: tuple[str, ...] = (
     "speed_gain_kn",
     "fairness_margin",
@@ -1194,27 +1217,27 @@ def _build_surrogate_dataset(
         _add(f"kn_225_{pw}", float(base_225[pw]) - 0.85 * KN_TOL_KN, None, lambda m, k=str(pw): m["kn_225_exact"][k])
     # Only gated quantities are constrained: speeds and stability at the other loads, and the
     # Sound Rowers ratio, are reported metrics since gates version 9.
-    _add("l_oa_m", None, L_OA_MAX_M + _rdelta("l_oa_m_max") - 0.0005, lambda m: m["l_oa_m"])
-    _add("usca_4in", USCA_4IN_MIN_PCT - _rdelta("usca_4in_pct_min") + 0.01, None, lambda m: m["usca_4in_pct_exact"])
-    _add("l4_m", L4_MIN_M - _rdelta("l4_m_min") + 0.0005, None, lambda m: m["l4_m"])
-    _add("wl_hollow", None, WATERLINE_HOLLOW_MAX_DEG + _rdelta("kayakgen_waterline_hollow") - 0.0015, lambda m: m["waterline_hollow_max_deg"])
-    _add("entry_hollow", None, baseline.fairness.entry_hollow_depth_max_mm + _rdelta("entry_hollow_depth_mm") - 0.02, lambda m: m["entry_hollow_depth_mm"])
-    _add("entry_pinch", None, baseline.fairness.entry_pinch_max_deg + _rdelta("entry_pinch_deg") - 0.01, lambda m: m["entry_pinch_max_deg"])
-    _add("b75_peak", None, baseline.fairness.buttock_0075_peak_max_deg + _rdelta("buttock_0075_peak_deg") - 0.01, lambda m: m["buttock_0075_peak_deg"])
+    _add("l_oa_m", None, L_OA_MAX_M + _rdelta("l_oa_m_max") - _lp_gate_margin("l_oa_m"), lambda m: m["l_oa_m"])
+    _add("usca_4in", USCA_4IN_MIN_PCT - _rdelta("usca_4in_pct_min") + _lp_gate_margin("usca_4in"), None, lambda m: m["usca_4in_pct_exact"])
+    _add("l4_m", L4_MIN_M - _rdelta("l4_m_min") + _lp_gate_margin("l4_m"), None, lambda m: m["l4_m"])
+    _add("wl_hollow", None, WATERLINE_HOLLOW_MAX_DEG + _rdelta("kayakgen_waterline_hollow") - _lp_gate_margin("wl_hollow"), lambda m: m["waterline_hollow_max_deg"])
+    _add("entry_hollow", None, baseline.fairness.entry_hollow_depth_max_mm + _rdelta("entry_hollow_depth_mm") - _lp_gate_margin("entry_hollow"), lambda m: m["entry_hollow_depth_mm"])
+    _add("entry_pinch", None, baseline.fairness.entry_pinch_max_deg + _rdelta("entry_pinch_deg") - _lp_gate_margin("entry_pinch"), lambda m: m["entry_pinch_max_deg"])
+    _add("b75_peak", None, baseline.fairness.buttock_0075_peak_max_deg + _rdelta("buttock_0075_peak_deg") - _lp_gate_margin("b75_peak"), lambda m: m["buttock_0075_peak_deg"])
     _add("keel_groove", None, baseline.fairness.forebody_keel_groove_max_mm + _rdelta("forebody_keel_groove_mm"), lambda m: m["forebody_max_keel_groove_mm"])
-    _add("k_min", baseline.fairness.forebody_k_min_per_m - _rdelta("forebody_k_min") + 0.02, None, lambda m: m["forebody_min_k"])
-    _add("dk_ds", None, baseline.fairness.forebody_dk_ds_max_per_m2 + _rdelta("forebody_dk_ds_max") - 2.0, lambda m: m["forebody_max_abs_dk_ds"])
-    _add("foot_h", FOOT_BOX_MIN_HEIGHT_M + 0.0005, None, lambda m: m["foot_clear_height_m"])
-    _add("foot_w", FOOT_BOX_MIN_WIDTH_M + 0.0005, None, lambda m: m["foot_clear_width_m"])
+    _add("k_min", baseline.fairness.forebody_k_min_per_m - _rdelta("forebody_k_min") + _lp_gate_margin("k_min"), None, lambda m: m["forebody_min_k"])
+    _add("dk_ds", None, baseline.fairness.forebody_dk_ds_max_per_m2 + _rdelta("forebody_dk_ds_max") - _lp_gate_margin("dk_ds"), lambda m: m["forebody_max_abs_dk_ds"])
+    _add("foot_h", FOOT_BOX_MIN_HEIGHT_M + _lp_gate_margin("foot_h"), None, lambda m: m["foot_clear_height_m"])
+    _add("foot_w", FOOT_BOX_MIN_WIDTH_M + _lp_gate_margin("foot_w"), None, lambda m: m["foot_clear_width_m"])
     if base_lcg_225 is not None:
-        lcb_lim = LCB_225_TOL_MM + _rdelta("lcb_225_mm") - 0.5
+        lcb_lim = LCB_225_TOL_MM + _rdelta("lcb_225_mm") - _lp_gate_margin("lcb_225_mm")
         _add("lcb_225_mm", -lcb_lim, lcb_lim, lambda m: (m["loads"]["225"]["lcg_m"] - base_lcg_225) * 1000.0)
     base_floors = getattr(baseline, "floors", None)
     base_catch = (
         base_floors.catch_widths_mm if base_floors is not None else baseline.catch_widths_mm
     )
     for k_idx, base_cw in enumerate(base_catch):
-        _add(f"catch_{k_idx}", None, float(base_cw) + (CATCH_WIDTH_TOL_MM + _rdelta("catch_width_mm") - 0.12), lambda m, i=k_idx: m["catch_widths_mm"][i])
+        _add(f"catch_{k_idx}", None, float(base_cw) + (CATCH_WIDTH_TOL_MM + _rdelta("catch_width_mm") - _lp_gate_margin("catch")), lambda m, i=k_idx: m["catch_widths_mm"][i])
     for lb, b_ld in baseline.loads.items():
         if lb not in GATED_LOADS_LB:
             continue
@@ -1320,14 +1343,22 @@ def _propose_surrogate_lp_vectors(
     ):
         A_ub: list[np.ndarray] = []
         b_ub: list[float] = []
+        # The same rows when the anchor is already inside a margin of LP_GATE_MARGINS: the bound is
+        # then the anchor's own value, and never beyond the gate.
+        b_ub_held: list[float] = []
         for idx, (name, lo_b, hi_b, _) in enumerate(specs):
             eff_lo = gm225_lo if name == "gm_225" else lo_b
+            margin = _lp_gate_margin(name)
             if hi_b is not None:
                 A_ub.append(grads[idx])
-                b_ub.append(float(hi_b - b0[idx]))
+                room = float(hi_b - b0[idx])
+                b_ub.append(room)
+                b_ub_held.append(min(max(room, 0.0), room + margin))
             if eff_lo is not None:
                 A_ub.append(-grads[idx])
-                b_ub.append(float(b0[idx] - eff_lo))
+                room = float(b0[idx] - eff_lo)
+                b_ub.append(room)
+                b_ub_held.append(min(max(room, 0.0), room + margin))
         bounds_pos: list[tuple[float, float]] = []
         bounds_neg: list[tuple[float, float]] = []
         for i in range(d_dim):
@@ -1348,6 +1379,17 @@ def _propose_surrogate_lp_vectors(
             bounds=bounds_pos + bounds_neg,
             method="highs",
         )
+        if not res.success and b_ub_held != b_ub:
+            # An anchor that passes a gate with less spare than the LP asks for gave no step at all
+            # when the step could not win that spare back (v0.2.6: 4 in length 0.47 mm above its
+            # gate, margin 0.5 mm). Such a quantity is then held at the anchor's value instead.
+            res = linprog(
+                c_aug,
+                A_ub=A_aug,
+                b_ub=np.array(b_ub_held, dtype=float),
+                bounds=bounds_pos + bounds_neg,
+                method="highs",
+            )
         if not res.success:
             continue
         dx = res.x[:d_dim] - res.x[d_dim:]
