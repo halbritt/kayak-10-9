@@ -26,6 +26,7 @@ from trimesh.visual.texture import TextureVisuals
 import vtk
 
 from deck_geometry import SculptedKayakSurface
+from hydro import project_version
 
 SCALE_DENOM = 12.0
 SCALE_MM = 1000.0 / SCALE_DENOM        # Exact 1:12 (1" = 1') marine scale: 5.467 m -> 455.6 mm
@@ -386,10 +387,10 @@ def main() -> None:
         assert np.all(b[0] >= -1e-4) and np.all(b[1] <= [340.0, 320.0, 340.0]), f"{nm} out of H2S bounds: {b}"
 
     res_all = write_h2s_supported_3mf(plate_all, OUT / "kayak-10-9-hull-inspection-h2s.3mf",
-                                      title="Kayak 10.9 v0.2.1 — 1:12 Bare Hull @ 45° Diagonal + Supports (Bambu Lab H2S)",
+                                      title=f"Kayak 10.9 v{project_version()} — 1:12 Bare Hull @ 45° Diagonal + Supports (Bambu Lab H2S)",
                                       plate_name="Kayak 10.9 1:12 Bare Hull 45-Deg + Cradles (H2S)")
     res_hull = write_h2s_supported_3mf(plate_hull, OUT / "kayak-10-9-hull-only-h2s.3mf",
-                                       title="Kayak 10.9 v0.2.1 — 1:12 Bare Hull Only @ 45° Diagonal + Supports (Bambu Lab H2S)",
+                                       title=f"Kayak 10.9 v{project_version()} — 1:12 Bare Hull Only @ 45° Diagonal + Supports (Bambu Lab H2S)",
                                        plate_name="Kayak 10.9 1:12 Bare Hull Only 45-Deg (H2S)")
     m_diag.export(OUT / "kayak-10-9-hull-inspection-h2s-45deg.stl")
     m_diag.export(OUT / "kayak-10-9-hull-inspection-h2s-one-shot.stl")

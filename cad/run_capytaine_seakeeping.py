@@ -21,7 +21,7 @@ import trimesh
 import xarray as xr
 
 from deck_geometry import SculptedKayakSurface
-from hydro import G, KN, LB, RHO_SEAWATER, STAGE9_PRE_FINISH_JSON, float_at, half_breadth_grid, load_epic_18x_arrays
+from hydro import G, KN, LB, RHO_SEAWATER, STAGE9_PRE_FINISH_JSON, float_at, half_breadth_grid, load_epic_18x_arrays, project_version
 from kayakgen.eval.closed_volume import generated_hull_plus_deck_body
 from kayakgen.model.hull import Hull
 
@@ -428,12 +428,13 @@ def _find_row(rows: list[dict], spd: float, hdg: str, sea_prefix: str) -> dict:
 def render_plate6(seak: dict, wind: dict, stiff: dict, out_png: Path) -> None:
     fig, axes = plt.subplots(2, 2, figsize=(15.5, 9.8), dpi=190, facecolor="white")
     ax1, ax2, ax3, ax4 = axes.ravel()
+    ver = f"v{project_version()}"
     cases = [
         ("Epic 18X\n(225 lb)", seak["epic18x_225"]["rows"], "#5c6773"),
-        ("10.9 v0.2.2\n(225 lb matched)", seak["k10_9_225"]["rows"], "#1f6fa8"),
+        (f"10.9 {ver}\n(225 lb matched)", seak["k10_9_225"]["rows"], "#1f6fa8"),
         ("10.9 Ultralight\n(213 lb carbon)", seak["k10_9_213_ultralight"]["rows"], "#0b8a6a"),
         ("Epic 18X\n(265 lb Baja)", seak["epic18x_265_baja"]["rows"], "#8d99ae"),
-        ("10.9 v0.2.2\n(265 lb Baja)", seak["k10_9_265_baja"]["rows"], "#2b4c7e"),
+        (f"10.9 {ver}\n(265 lb Baja)", seak["k10_9_265_baja"]["rows"], "#2b4c7e"),
     ]
     x_idx, w = np.arange(len(cases)), 0.36
     b1 = ax1.bar(x_idx - w / 2, [_find_row(r, 4.5, "head", "Bay chop")["bow_dips_per_min"] for _, r, _ in cases], width=w, color=[c for _, _, c in cases], alpha=0.88, label="Bay chop (Hs 0.35m, Tp 2.5s)")
@@ -449,10 +450,10 @@ def render_plate6(seak: dict, wind: dict, stiff: dict, out_png: Path) -> None:
     hx = np.arange(len(hdgs))
     for lbl, key, col, mk in [
         ("Epic 18X (225 lb)", "epic18x_225", "#5c6773", "o--"),
-        ("10.9 v0.2.2 (225 lb)", "k10_9_225", "#1f6fa8", "s-"),
+        (f"10.9 {ver} (225 lb)", "k10_9_225", "#1f6fa8", "s-"),
         ("10.9 Ultralight (213 lb)", "k10_9_213_ultralight", "#0b8a6a", "^-"),
         ("Epic 18X (265 lb Baja)", "epic18x_265_baja", "#8d99ae", "d:"),
-        ("10.9 v0.2.2 (265 lb Baja)", "k10_9_265_baja", "#2b4c7e", "P-"),
+        (f"10.9 {ver} (265 lb Baja)", "k10_9_265_baja", "#2b4c7e", "P-"),
     ]:
         ax2.plot(hx, [_find_row(seak[key]["rows"], 4.5, h, "Steep whitecaps")["seat_acc_rms_ms2"] for h in hdgs], mk, color=col, lw=2.0, ms=5.8, label=lbl)
     ax2.set_xticks(hx, ["Head\n180°", "Bow Qtr\n135°", "Beam\n90°", "Stern Qtr\n45°", "Following\n0°"], fontsize=8.5)
@@ -466,7 +467,7 @@ def render_plate6(seak: dict, wind: dict, stiff: dict, out_png: Path) -> None:
     bw2 = ax3.bar(wx + 0.18, [wind[k]["wind_cases"]["22kn_beam"]["rudder_trim_deg"] for k in w_names], width=0.34, color="#d97724", label="22 kn strong beam wind")
     ax3.bar_label(bw1, fmt="%.2f°", fontsize=8.3, padding=2); ax3.bar_label(bw2, fmt="%.2f°", fontsize=8.3, padding=2)
     ax3.axhline(12.5, color="#b83227", ls=":", lw=1.2, label="NACA-0012 stall (~12.5°)")
-    ax3.set_xticks(wx, ["Epic 18X", "10.9 Pre-Finish\n(18.5 cm rear slab)", "10.9 v0.2.2\n(14.8 cm rear deck)"], fontsize=8.5)
+    ax3.set_xticks(wx, ["Epic 18X", "10.9 Pre-Finish\n(18.5 cm rear slab)", f"10.9 {ver}\n(14.8 cm rear deck)"], fontsize=8.5)
     ax3.set_ylabel("Required rudder trim angle (deg)", fontsize=8.8); ax3.set_ylim(0, 14.5)
     ax3.set_title("3. Weathercocking Rudder Angle at 5.0 kn (Low Rear Deck Payoff)", fontsize=10.2, fontweight="bold")
     ax3.legend(fontsize=8.0, loc="upper right"); ax3.grid(axis="y", alpha=0.25)

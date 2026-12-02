@@ -22,6 +22,13 @@ EPIC_18X_NPZ = REPO_ROOT / "data" / "benchmarks" / "epic-18x-reference.npz"
 STAGE9_PRE_FINISH_JSON = REPO_ROOT / "data" / "benchmarks" / "stage9-pre-finish.hull.json"
 
 
+def project_version() -> str:
+    """Version of this design from pyproject.toml, for labels on plates and print files."""
+    import tomllib
+
+    return str(tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["version"])
+
+
 def load_epic_18x_arrays(*, bow_at_pos_x: bool) -> tuple[np.ndarray, np.ndarray]:
     """Load Epic 18X benchmark mesh with keel min at z=0 and centered y."""
     d = np.load(EPIC_18X_NPZ)
