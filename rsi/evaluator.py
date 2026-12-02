@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 import contextlib
+import gc
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
@@ -645,6 +646,15 @@ def _cupy_device_scope(gpu_device: int | None) -> Iterator[None]:
 
 
 def _free_cupy_pool(gpu_device: int | None = None) -> None:
+    """Give the GPU memory this process no longer uses back to the card's pool limit.
+
+    Garbage is collected first: arrays of a finished or failed solve that sit in reference cycles
+    (futures, closures, the frames of a caught exception) are still allocated until the collector
+    runs, and CuPy's pool cannot give them back. On 2026-12-01 a run's own process held 5.5 GiB of
+    such arrays through a whole host solve, under a 5 GiB pool limit, and the solve it had just
+    failed needs 2.8 GiB in a fresh process.
+    """
+    gc.collect()
     try:
         import cupy as cp
 
@@ -911,7 +921,10 @@ def solve_panel_wave_curve(
     close = {k: int(v) for k, v in (quadrature or {}).items() if k in ("close_ny", "close_nz")}
     used_backends: set[str] = set()
     record: dict[str, Any] | None = None
-    last_gpu_exc: Exception | None = None
+    # The failure is kept as text. The exception itself holds the frames of the failed solve, and
+    # with them every array it had allocated: kept, the second attempt starts with the card as
+    # full as the first one left it.
+    last_gpu_exc: str | None = None
     gpu_failures: list[str] = []
     for attempt, bk in enumerate(order):
         if bk == "cupy":
@@ -935,8 +948,8 @@ def solve_panel_wave_curve(
             raise ValueError(f"panel_wave_refused (lb={int(load_lb)}, nx={nx}): {exc}") from exc
         except Exception as exc:  # noqa: BLE001 - OOM/CUDA runtime falls back to numpy in auto mode
             if bk == "cupy":
-                last_gpu_exc = exc
-                gpu_failures.append(f"{type(exc).__name__}: {exc}"[:300])
+                last_gpu_exc = f"{type(exc).__name__}: {exc}"
+                gpu_failures.append(last_gpu_exc[:300])
                 if attempt + 1 < len(order):
                     then = "trying the GPU again" if order[attempt + 1] == "cupy" else "solving on the host, which takes much longer"
                     print(
