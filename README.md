@@ -37,6 +37,7 @@ python3 cad/build_specs_and_ga.py                # -> data/kayak-10-9-specs.json
 python3 cad/build_plates.py                      # -> Plates 1, 3, 4 & 8
 python3 cad/render_studio.py                     # -> 4K PBR studio renders
 python3 cad/run_openfoam_cfd.py                  # -> data/openfoam-cfd-metrics.json + Plate 5 (OpenFOAM-v2606)
+python3 cad/run_openfoam_cfd.py --replot         # -> Plate 5 redrawn from the finished cases (no solving)
 python3 cad/run_capytaine_seakeeping.py          # -> data/capytaine-seakeeping.json + data/windage-and-stiffener.json + Plate 6
 python3 cad/build_stepped_cradle_strongback.py   # -> build/mold_stepped_cradle_assy/
 python3 cad/build_model_1to8_h2s.py              # -> build/model_1to8_h2s/ (.3mf + .stl)

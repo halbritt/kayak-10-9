@@ -76,8 +76,8 @@ def test_without_the_setting_commands_run_on_this_host_as_before(tmp_path: Path,
     monkeypatch.delenv(foam_exec.CONTAINER_ENV, raising=False)
     argv = foam_exec.foam_argv(Path("/opt/of/bashrc"), "interFoam", foam_exec.RUN_SCRIPT, tmp_path)
     assert argv == ["bash", "--noprofile", "--norc", "-c", foam_exec.RUN_SCRIPT, "foam", "/opt/of/bashrc", "interFoam"]
-    # run_foam stands in for run_openfoam_cfd._run_foam, whose file the reference key hashes and
-    # which therefore stays unedited: the two must run the same script.
+    # run_foam stands in for run_openfoam_cfd._run_foam, whose file the reference key hashes (an
+    # edit there costs a new reference): the two must run the same script.
     source = (Path(foam_exec.__file__).parent / "run_openfoam_cfd.py").read_text()
     assert f"'{foam_exec.RUN_SCRIPT}'" in source
     assert openfoam_case_runner()._run_foam is foam_exec.run_foam

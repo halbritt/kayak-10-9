@@ -23,7 +23,7 @@ from stl import mesh as stl_mesh
 import trimesh
 
 from deck_geometry import SculptedKayakSurface
-from hydro import G, KN, LB, RHO_SEAWATER, float_at, immersed, load_epic_18x_arrays
+from hydro import G, KN, LB, RHO_SEAWATER, float_at, immersed, load_epic_18x_arrays, project_version
 from openfoam_dicts import write_interfoam_case_files, write_mesh_dicts
 
 MASS_225 = 225.0 * LB
@@ -152,6 +152,19 @@ def run_interfoam_case(hull_name: str, speed_kn: float, posed: dict, out_dir: Pa
     return cdir, {"tag": tag, "hull": hull_name, "speed_kn": speed_kn, "seconds": sec, "using": using_line, "build": build_line}
 
 
+def finished_case(hull_name: str, speed_kn: float, out_dir: Path, end_steps: int = 500) -> tuple[Path, dict]:
+    """The case that run_interfoam_case left in out_dir, checked as finished and not run again (--replot)."""
+    tag = f"run_{hull_name}_{speed_kn:.1f}kn".replace(".", "p")
+    cdir = out_dir / tag
+    log_path = cdir / "logs/interFoam.log"
+    log_txt = log_path.read_text() if log_path.is_file() else ""
+    if not re.search(rf"^Time = {end_steps}\s*$", log_txt, re.M) or not re.search(r"^End\s*$", log_txt, re.M):
+        raise RuntimeError(f"--replot needs a finished {end_steps}-step case in {cdir}")
+    using_line = next((ln.strip() for ln in log_txt.splitlines() if ln.startswith("Using:")), "")
+    build_line = next((ln.strip() for ln in log_txt.splitlines() if ln.startswith("Build")), "")
+    return cdir, {"tag": tag, "hull": hull_name, "speed_kn": speed_kn, "seconds": None, "using": using_line, "build": build_line}
+
+
 def _parse_forces(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     num_re = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
     steps, fp, fv = [], [], []
@@ -244,6 +257,13 @@ def main() -> None:
     ap.add_argument("--plate-out", type=Path, default=REPO_ROOT / "build" / "plates" / "plate5_openfoam_cfd.png")
     ap.add_argument("--steps", type=int, default=500)
     ap.add_argument("--np", type=int, default=6)
+    ap.add_argument(
+        "--replot",
+        action="store_true",
+        help="redraw the plate from the finished cases in --work-dir, with the poses and meshes recorded in "
+        "--metrics-out: no meshing and no solving. Stops unless the cases give exactly the numbers in "
+        "--metrics-out; that file is not written.",
+    )
     args = ap.parse_args()
 
     work: Path = args.work_dir
@@ -251,26 +271,32 @@ def main() -> None:
     args.plate_out.parent.mkdir(parents=True, exist_ok=True)
     args.metrics_out.parent.mkdir(parents=True, exist_ok=True)
 
-    surf = SculptedKayakSurface(REPO_ROOT / "hull" / "kayak-10-9.hull.json")
-    closed = trimesh.util.concatenate((surf.build_hull_shell(), surf.build_deck_shell(cut_openings=False)))
-    closed.merge_vertices(merge_tex=True, merge_norm=True)
     outer_stl = work / "kayak-10-9-outer-shell.stl"
-    closed.export(outer_stl)
+    stored: dict = {}
+    if args.replot:
+        stored = json.loads(args.metrics_out.read_text())
+        poses, meshes = stored["metadata"]["poses"], stored["metadata"]["meshes"]
+    else:
+        surf = SculptedKayakSurface(REPO_ROOT / "hull" / "kayak-10-9.hull.json")
+        closed = trimesh.util.concatenate((surf.build_hull_shell(), surf.build_deck_shell(cut_openings=False)))
+        closed.merge_vertices(merge_tex=True, merge_norm=True)
+        closed.export(outer_stl)
+        Ve, Fe = load_epic_18x_arrays(bow_at_pos_x=False)
+        poses = {
+            "kayak_10_9": pose_for_cfd("kayak_10_9", np.asarray(closed.vertices), np.asarray(closed.faces), work),
+            "epic_18x": pose_for_cfd("epic_18x", Ve, Fe, work),
+        }
+        meshes = {h: build_mesh(h, work, args.openfoam_bashrc, np_ranks=args.np) for h in ("epic_18x", "kayak_10_9")}
     outer_sha = hashlib.sha256(outer_stl.read_bytes()).hexdigest()
 
-    Ve, Fe = load_epic_18x_arrays(bow_at_pos_x=False)
-    poses = {
-        "kayak_10_9": pose_for_cfd("kayak_10_9", np.asarray(closed.vertices), np.asarray(closed.faces), work),
-        "epic_18x": pose_for_cfd("epic_18x", Ve, Fe, work),
-    }
-    meshes = {h: build_mesh(h, work, args.openfoam_bashrc, np_ranks=args.np) for h in ("epic_18x", "kayak_10_9")}
-
+    # The plate is drawn for the hull in this repository, so its labels carry this project's version.
+    k109 = f"Kayak 10.9 (v{project_version()})"
     fig, axs = plt.subplots(3, 1, figsize=(14.5, 12.2), layout="constrained")
     styles = {
         ("epic_18x", 5.5): ("#4b5563", "--", "Epic 18X @ 5.5 kn"),
-        ("kayak_10_9", 5.5): ("#0284c7", "-", "Kayak 10.9 (v0.2.2) @ 5.5 kn"),
+        ("kayak_10_9", 5.5): ("#0284c7", "-", f"{k109} @ 5.5 kn"),
         ("epic_18x", 6.2): ("#111111", "--", "Epic 18X @ 6.2 kn"),
-        ("kayak_10_9", 6.2): ("#dc2626", "-", "Kayak 10.9 (v0.2.2) @ 6.2 kn"),
+        ("kayak_10_9", 6.2): ("#dc2626", "-", f"{k109} @ 6.2 kn"),
     }
     wave62: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     summary: dict = {"metadata": {"claim_state": "raw_unvalidated", "kayak_10_9_outer_stl_sha256": outer_sha, "poses": poses, "meshes": meshes}}
@@ -278,7 +304,10 @@ def main() -> None:
 
     for sp in (5.5, 6.2):
         for h in ("epic_18x", "kayak_10_9"):
-            cdir, run_info = run_interfoam_case(h, sp, poses[h], work, args.openfoam_bashrc, end_steps=args.steps, np_ranks=args.np)
+            if args.replot:
+                cdir, run_info = finished_case(h, sp, work, end_steps=args.steps)
+            else:
+                cdir, run_info = run_interfoam_case(h, sp, poses[h], work, args.openfoam_bashrc, end_steps=args.steps, np_ranks=args.np)
             if run_info["using"] or run_info["build"]:
                 hdr = f"{run_info['using']} {run_info['build']}".strip()
                 m_v = re.search(r"(?:OpenFOAM-|OPENFOAM=)([0-9A-Za-z._-]+)", hdr)
@@ -318,6 +347,13 @@ def main() -> None:
                 "mid_wave_trough_mm": round(float(np.nanmin(zw) * 1000.0), 1),
             }
 
+    if args.replot:
+        # A redrawn plate must show the published numbers: the cases have to be the ones that gave them.
+        fresh = json.loads(json.dumps(summary))
+        differing = sorted(k for k in set(fresh) | set(stored) if fresh.get(k) != stored.get(k))
+        if differing:
+            raise SystemExit(f"--replot: the cases in {work} do not give the numbers in {args.metrics_out}: {differing}")
+
     axs[0].set_ylim(0, 35); axs[0].grid(alpha=0.25); axs[0].legend(loc="upper right", fontsize=8.5)
     axs[0].set_ylabel("Full-Hull Drag Force (N)")
     axs[0].set_title(f"1. {ver_tag} interFoam (LTS + k-omega SST) Drag Convergence (raw_unvalidated)")
@@ -332,10 +368,13 @@ def main() -> None:
     axs[2].axhline(0.0, color="black", lw=1.2)
     axs[2].set_aspect("equal"); axs[2].set_xlim(-3.2, 8.2); axs[2].set_ylim(-1.9, 1.9)
     axs[2].set_xlabel("x (m; flow left-to-right)"); axs[2].set_ylabel("y (m)")
-    axs[2].set_title("3. 6.2 kn Kelvin Free-Surface Wave Elevation (mm): TOP (y>0) = Epic 18X | BOTTOM (y<0) = Kayak 10.9 (v0.2.2)")
+    axs[2].set_title(f"3. 6.2 kn Kelvin Free-Surface Wave Elevation (mm): TOP (y>0) = Epic 18X | BOTTOM (y<0) = {k109}")
     fig.colorbar(cf, ax=axs[2], label="Wave elevation (mm)", shrink=0.85)
     fig.savefig(args.plate_out, dpi=145)
     plt.close(fig)
+    if args.replot:
+        print("REDREW", args.plate_out, "FROM", work, flush=True)
+        return
     args.metrics_out.write_text(json.dumps(summary, indent=2) + "\n")
     print("WROTE", args.metrics_out, "AND", args.plate_out, flush=True)
 
