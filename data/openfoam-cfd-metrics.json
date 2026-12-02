@@ -1,38 +1,38 @@
 {
   "metadata": {
     "claim_state": "raw_unvalidated",
-    "kayak_10_9_outer_stl_sha256": "a28ee6a1dc90fb5aa26346b1b93d5d3efc70c980ba8336e1d722da74c0d9c722",
+    "kayak_10_9_outer_stl_sha256": "32f187f6d6edacafc13c2fd68d3d2848d83e1c104dc07c56d62f66a8b8873548",
     "poses": {
       "kayak_10_9": {
         "name": "kayak_10_9",
-        "stl_sha256": "f846ef7ee81a5eef3c26f9d0492ae56185ebbc4f80ad9f6233c0c617a464432f",
+        "stl_sha256": "4ab495fb898db2b925c27c53e4ee25ea410b695aea5f4e72895eae6e566f51fa",
         "n_faces": 281600,
         "x_range_m": [
           -2.735,
           2.735
         ],
         "y_range_m": [
-          -0.2782,
-          0.2782
+          -0.2783,
+          0.2783
         ],
         "z_range_m": [
-          -0.0906,
+          -0.0907,
           0.2459
         ],
-        "draft_225_m": 0.09064,
-        "lcg_x_m": 0.0202,
-        "gm_l_m": 25.859,
+        "draft_225_m": 0.09066,
+        "lcg_x_m": 0.01021,
+        "gm_l_m": 25.87,
         "cg_cfd_m": [
-          0.0202,
+          0.01021,
           0.0,
-          0.15936
+          0.15934
         ],
-        "wetted_area_m2": 1.9967,
+        "wetted_area_m2": 1.9957,
         "displaced_mass_kg": 102.0583
       },
       "epic_18x": {
         "name": "epic_18x",
-        "stl_sha256": "d2140339266a4dee141365321a9eccd14789d3d571c527c72847fc6da0620932",
+        "stl_sha256": "d0c6119972c3def5ff2528dcc86e270d33f10a3a5ea6a017c61aa2b38eded881",
         "n_faces": 105216,
         "x_range_m": [
           -2.74,
@@ -63,15 +63,15 @@
         "hull": "epic_18x",
         "ok": true,
         "cells_line": "cells:            353915",
-        "nonortho": "Mesh non-orthogonality Max: 41.0946 average: 9.27067",
-        "seconds": 35.3
+        "nonortho": "Mesh non-orthogonality Max: 41.0946 average: 9.27016",
+        "seconds": 29.3
       },
       "kayak_10_9": {
         "hull": "kayak_10_9",
         "ok": true,
-        "cells_line": "cells:            354443",
-        "nonortho": "Mesh non-orthogonality Max: 39.4306 average: 9.27185",
-        "seconds": 44.1
+        "cells_line": "cells:            354484",
+        "nonortho": "Mesh non-orthogonality Max: 40.0046 average: 9.26974",
+        "seconds": 30.2
       }
     },
     "openfoam_version": "OpenFOAM-v2606",
@@ -82,60 +82,60 @@
     "hull": "epic_18x",
     "speed_kn": 5.5,
     "u_mps": 2.8294,
-    "drag_total_N": 21.281,
-    "drag_std_N": 0.272,
-    "drag_pressure_N": 4.907,
-    "drag_viscous_N": 16.374,
-    "effective_power_W": 60.21,
-    "vertical_force_N": 873.04,
-    "pitch_moment_My_Nm": 61.585,
-    "bow_up_running_trim_deg": 0.146,
-    "bow_wave_crest_mm": 34.1,
-    "mid_wave_trough_mm": -15.5
+    "drag_total_N": 21.288,
+    "drag_std_N": 0.233,
+    "drag_pressure_N": 4.94,
+    "drag_viscous_N": 16.347,
+    "effective_power_W": 60.23,
+    "vertical_force_N": 872.63,
+    "pitch_moment_My_Nm": 63.272,
+    "bow_up_running_trim_deg": 0.15,
+    "bow_wave_crest_mm": 33.6,
+    "mid_wave_trough_mm": -15.7
   },
   "kayak_10_9_5.5kn": {
     "hull": "kayak_10_9",
     "speed_kn": 5.5,
     "u_mps": 2.8294,
-    "drag_total_N": 19.933,
-    "drag_std_N": 0.056,
-    "drag_pressure_N": 3.994,
-    "drag_viscous_N": 15.939,
-    "effective_power_W": 56.4,
-    "vertical_force_N": 879.34,
-    "pitch_moment_My_Nm": 82.468,
-    "bow_up_running_trim_deg": 0.183,
-    "bow_wave_crest_mm": 34.7,
-    "mid_wave_trough_mm": -15.4
+    "drag_total_N": 19.71,
+    "drag_std_N": 0.167,
+    "drag_pressure_N": 3.968,
+    "drag_viscous_N": 15.742,
+    "effective_power_W": 55.77,
+    "vertical_force_N": 877.38,
+    "pitch_moment_My_Nm": 79.302,
+    "bow_up_running_trim_deg": 0.175,
+    "bow_wave_crest_mm": 35.5,
+    "mid_wave_trough_mm": -16.3
   },
   "epic_18x_6.2kn": {
     "hull": "epic_18x",
     "speed_kn": 6.2,
     "u_mps": 3.1896,
-    "drag_total_N": 27.173,
-    "drag_std_N": 0.088,
-    "drag_pressure_N": 7.113,
-    "drag_viscous_N": 20.06,
-    "effective_power_W": 86.67,
-    "vertical_force_N": 849.17,
-    "pitch_moment_My_Nm": 96.484,
-    "bow_up_running_trim_deg": 0.229,
-    "bow_wave_crest_mm": 43.6,
-    "mid_wave_trough_mm": -22.0
+    "drag_total_N": 27.122,
+    "drag_std_N": 0.154,
+    "drag_pressure_N": 7.028,
+    "drag_viscous_N": 20.094,
+    "effective_power_W": 86.51,
+    "vertical_force_N": 853.19,
+    "pitch_moment_My_Nm": 95.329,
+    "bow_up_running_trim_deg": 0.227,
+    "bow_wave_crest_mm": 43.7,
+    "mid_wave_trough_mm": -20.6
   },
   "kayak_10_9_6.2kn": {
     "hull": "kayak_10_9",
     "speed_kn": 6.2,
     "u_mps": 3.1896,
-    "drag_total_N": 25.35,
-    "drag_std_N": 0.068,
-    "drag_pressure_N": 5.664,
-    "drag_viscous_N": 19.686,
-    "effective_power_W": 80.85,
-    "vertical_force_N": 868.19,
-    "pitch_moment_My_Nm": 114.306,
-    "bow_up_running_trim_deg": 0.253,
-    "bow_wave_crest_mm": 43.5,
-    "mid_wave_trough_mm": -19.8
+    "drag_total_N": 25.196,
+    "drag_std_N": 0.132,
+    "drag_pressure_N": 5.658,
+    "drag_viscous_N": 19.538,
+    "effective_power_W": 80.36,
+    "vertical_force_N": 860.9,
+    "pitch_moment_My_Nm": 112.353,
+    "bow_up_running_trim_deg": 0.249,
+    "bow_wave_crest_mm": 44.0,
+    "mid_wave_trough_mm": -19.1
   }
 }
