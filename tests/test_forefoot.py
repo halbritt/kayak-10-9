@@ -1,4 +1,5 @@
 """Check the forefoot surface on both sides of the old diagonal crease."""
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -104,7 +105,10 @@ class ForefootTests(unittest.TestCase):
         sr_4in = round(l4 / b4, 2)
         self.assertLessEqual(abs(float(shell.bounds[0, 2])), 1e-5)  # matches rsi.gates.Z_MIN_ABS_TOL_M
         self.assertGreaterEqual(l4, 5.442)
-        self.assertEqual(sr_4in, 10.89)
+        # The ratio is the baseline's own (v0.2.6: 10.88; v0.2.4 and v0.2.5: 10.89), as the specs
+        # publish it, so a promotion does not leave another hull's number here.
+        specs = json.loads((ROOT / "data" / "kayak-10-9-specs.json").read_text())
+        self.assertEqual(sr_4in, specs["SR_4in"])
 
     def test_one_shot_h2s_bare_hull_fits_build_volume(self):
         hull_boat = hull_h2s.build_bare_hull_boat_mm(self.surface)

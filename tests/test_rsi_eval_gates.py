@@ -42,10 +42,12 @@ def test_tier0_tier1_baseline_exact_match(baseline_eval: tuple) -> None:
     assert metrics.is_volume is True
     assert metrics.z_min_m is not None and abs(metrics.z_min_m) <= 1e-5
 
-    assert metrics.sr_4in == 10.89
+    # The class ratio and the USCA beam of the active baseline as published (data/kayak-10-9-specs.json;
+    # v0.2.6: 10.88 and 9.15 %, v0.2.5: 10.89 and 9.14 %).
+    assert metrics.sr_4in == ref.sr_4in
     assert metrics.sr_4in_exact is not None
     assert abs(metrics.sr_4in_exact - ref.sr_4in_exact) < 1e-4
-    assert metrics.usca_4in_pct == 9.14
+    assert metrics.usca_4in_pct == ref.usca_4in_pct
     assert metrics.l4_m is not None and metrics.l4_m >= 5.442
 
     assert metrics.kn_225 == ref.kn_225
@@ -90,7 +92,7 @@ def test_tier0_tier1_baseline_exact_match(baseline_eval: tuple) -> None:
     assert metrics.forebody_max_abs_dk_ds is not None and metrics.forebody_max_abs_dk_ds < 210.0
 
     encoded = json.dumps(metrics.to_dict(), allow_nan=False)
-    assert json.loads(encoded)["sr_4in"] == 10.89
+    assert json.loads(encoded)["sr_4in"] == ref.sr_4in
 
 
 def test_tier0_tier1_degenerate_candidate_returns_invalid() -> None:
@@ -851,19 +853,20 @@ def test_buttock_reading_does_not_jump_when_the_cut_grows_by_one_sample(baseline
 
     ref, metrics = baseline_eval
     # The gate reads every hull over BUTTOCK_0075_WINDOW_AFT_M (0.651 to 5.075 m aft of the bow),
-    # the stretch fixed when v0.2.4 was promoted, and it is not moved for v0.2.5. v0.2.5 reads
-    # 3.1575 deg there (v0.2.4 read 3.3758 deg).
-    # docs/surface-fairing/fairness.json reads each hull from its own cut ends instead. v0.2.5's
-    # cut at this buttock is one 2 mm sample longer at the stern than v0.2.4's (finite from 0.501
-    # to 5.227 m against 0.501 to 5.225 m), so its own-ends stretch is 0.651 to 5.077 m and
-    # fairness.json gives 3.2759 deg. The 0.1184 deg between the two readings is that one sample,
-    # measured 2026-11-29: cad/inspect_fairness.py's cut of the v0.2.5 STL gives 3.2759 deg from
-    # its own ends and 3.1577 deg over the fixed stretch. This is the jump the fixed stretch
+    # the stretch fixed when v0.2.4 was promoted, and it is not moved for v0.2.5 or v0.2.6. v0.2.6
+    # reads 3.0900 deg there (v0.2.5 read 3.1575 deg, v0.2.4 3.3758 deg).
+    # docs/surface-fairing/fairness.json reads each hull from its own cut ends instead. The v0.2.6
+    # cut at this buttock ends at the stern where v0.2.5's does, one 2 mm sample aft of v0.2.4's
+    # (finite from 0.493 to 5.227 m; v0.2.5 0.501 to 5.227 m, v0.2.4 0.501 to 5.225 m), so its
+    # own-ends stretch reaches 5.077 m and fairness.json gives 3.2147 deg. The 0.1248 deg between
+    # the two readings is that one sample, where the turn change peaks (v0.2.5: 0.1184 deg),
+    # measured 2026-12-01: cad/inspect_fairness.py's cut of the v0.2.6 STL gives 3.2147 deg from
+    # its own ends and 3.0902 deg over the fixed stretch. This is the jump the fixed stretch
     # exists to keep out of the gate. The 1e-3 deg agreement with the published file is kept,
     # about that measured offset.
     expected_b75 = ref.fairness.cuts["Buttocks 0.075"].peak_turn_change_deg
-    one_sample_at_stern_deg = 0.1184
-    assert abs(metrics.buttock_0075_peak_deg - 3.1575223132437626) < 1e-9
+    one_sample_at_stern_deg = 0.1248
+    assert abs(metrics.buttock_0075_peak_deg - 3.089972869447739) < 1e-9
     assert abs(expected_b75 - metrics.buttock_0075_peak_deg - one_sample_at_stern_deg) < 1e-3
 
     def own_ends(ang: np.ndarray) -> float:

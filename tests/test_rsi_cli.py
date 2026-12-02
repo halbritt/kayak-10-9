@@ -120,8 +120,11 @@ def test_cli_evaluate_baseline_and_invalid_inputs() -> None:
     assert json.loads(out2.read_text()) == data
     assert data["valid"] is True
     assert data["passed"] is True
-    assert data["metrics"]["sr_4in"] == 10.89
-    assert data["metrics"]["usca_4in_pct"] == 9.14
+    # The class ratio and USCA beam of the active baseline as published (data/kayak-10-9-specs.json;
+    # v0.2.6: 10.88 and 9.15 %, v0.2.5: 10.89 and 9.14 %).
+    published = load_baseline_reference()
+    assert data["metrics"]["sr_4in"] == published.sr_4in
+    assert data["metrics"]["usca_4in_pct"] == published.usca_4in_pct
     assert "hydro_3load" in data
     assert data["gates"]["passed"] is True
     json.dumps(data, allow_nan=False)

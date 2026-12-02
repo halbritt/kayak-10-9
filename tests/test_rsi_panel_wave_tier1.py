@@ -41,8 +41,9 @@ def test_panel_wave_reference_settings() -> None:
     assert stored["speeds_kn"] == [float(v) for v in RESISTANCE_SPEEDS_KN]
     assert sorted(pw.baseline_readings) == [225, 230, 265]
     # The baseline's own need is recorded, so that a rebuild that moves towards the cap shows.
-    assert pw.pose_max_iterations == 30 and pw.baseline_pose_iterations_max == {225: 12, 230: 13, 265: 14}
-    assert stored["baseline_pose_iterations_max"] == {"225": 12, "230": 13, "265": 14}
+    # v0.2.6 needs 9 / 11 / 10 flow solves at 225 / 230 / 265 lb (v0.2.5: 12 / 13 / 14).
+    assert pw.pose_max_iterations == 30 and pw.baseline_pose_iterations_max == {225: 9, 230: 11, 265: 10}
+    assert stored["baseline_pose_iterations_max"] == {"225": 9, "230": 11, "265": 10}
     for lb, rec in pw.baseline_readings.items():
         run = rec["running"]
         assert all(run["pose_converged"]) and max(run["pose_iterations"]) <= pw.pose_max_iterations

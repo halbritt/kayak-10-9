@@ -484,12 +484,15 @@ def test_hollow_between_the_old_waterlines_is_found() -> None:
 
 
 def test_baseline_hollow_is_read_at_its_deepest_and_passes(ref: BaselineReference, tmp_path: Path) -> None:
-    """v0.2.5 reads 0.13 mm on the six waterlines and 0.35 mm at its deepest, at 55 mm."""
+    """v0.2.6 reads 0.10 mm on the six waterlines and 0.31 mm at its deepest, at 54 mm.
+
+    (v0.2.5: 0.13 mm and 0.35 mm at 55 mm, 0.341 m aft, pinch 0.1548 deg.)
+    """
     partial, _ = prepare_tier0_tier1_cpu(ref.hull, tmp_path, ref, skip_resistance=True, skip_tier0_hydro_gz=True)
     assert partial.valid, partial.error
-    assert partial.entry_hollow_depth_mm == pytest.approx(0.352, abs=0.002)
-    assert partial.entry_hollow_height_m == pytest.approx(0.055) and partial.entry_hollow_aft_m == pytest.approx(0.341, abs=0.004)
-    assert partial.entry_pinch_max_deg == pytest.approx(0.1548, abs=5e-4), "the pinch reading is unchanged"
+    assert partial.entry_hollow_depth_mm == pytest.approx(0.314, abs=0.002)
+    assert partial.entry_hollow_height_m == pytest.approx(0.054) and partial.entry_hollow_aft_m == pytest.approx(0.331, abs=0.004)
+    assert partial.entry_pinch_max_deg == pytest.approx(0.1589, abs=5e-4), "the pinch reading is unchanged"
     assert partial.entry_hollow_depth_mm < ref.fairness.entry_hollow_depth_max_mm == 0.75
     report = evaluate_gates(partial, ref)
     assert report.margins["entry_hollow_depth_mm"] == pytest.approx(0.75 - partial.entry_hollow_depth_mm)

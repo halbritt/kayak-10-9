@@ -827,13 +827,14 @@ def test_real_smoke_on_ssd3() -> None:
     assert (work / "pareto.json").is_file()
     assert (work / "ledger.jsonl").is_file()
     assert (work / "best_candidate.hull.json").is_file()
-    # Verify real baseline metrics inside ledger
+    # Verify real baseline metrics inside ledger: the class ratio is the published one of the
+    # active baseline (data/kayak-10-9-specs.json; v0.2.6: 10.88, v0.2.5: 10.89).
+    ref = load_baseline_reference()
     first = json.loads((work / "ledger.jsonl").read_text().splitlines()[0])
     assert first["candidate_id"] == "baseline"
-    assert first["metrics"]["sr_4in"] == 10.89
+    assert first["metrics"]["sr_4in"] == ref.sr_4in
     assert first["gate_report"]["passed"] is True
     # Also verify real evaluator works directly on best_candidate
-    ref = load_baseline_reference()
     best_hull = Hull.model_validate_json((work / "best_candidate.hull.json").read_text())
     m = evaluate_tier0_tier1(best_hull, work / "verify_best", ref, skip_resistance=True)
     assert m.valid is True
