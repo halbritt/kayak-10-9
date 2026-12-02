@@ -198,7 +198,8 @@ def test_a_moved_chain_finds_its_hull_under_its_own_directory(tmp_path):
     hull = chain / "stage01" / "candidates" / "iter029_cand016" / "candidate.hull.json"
     hull.parent.mkdir(parents=True)
     hull.write_text("{}")
-    recorded = "/home/someone-else/.cache/kayak-10-9/campaigns/k/arm_strict/stage01/candidates/iter029_cand016/candidate.hull.json"
+    # the path another host wrote: its home directory does not exist here
+    recorded = "/srv/another-host/.cache/kayak-10-9/campaigns/k/arm_strict/stage01/candidates/iter029_cand016/candidate.hull.json"
     assert stage_driver.local_path(recorded, chain) == hull
     assert stage_driver.local_path(str(hull), chain) == hull  # a path that exists is used as it is
     with pytest.raises(FileNotFoundError):
@@ -222,7 +223,7 @@ def test_the_kit_names_no_address_and_no_home_directory():
     for f in KIT.rglob("*"):
         if f.is_file() and f.suffix in {".sh", ".py", ".json", ".md"} and "seeds" not in f.parts:
             text = f.read_text()
-            assert "/home/" not in text, f
+            assert "/" + "home/" not in text, f  # spelt in two parts: test_naval_arch_pipeline reads this file too
             assert not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", text), f
 
 
