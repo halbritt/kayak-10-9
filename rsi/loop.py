@@ -1326,8 +1326,23 @@ def _propose_surrogate_lp_vectors(
         and len(e["vector"]) == d_dim
     ]
 
-    def _offer(step: np.ndarray) -> None:
-        cand = space.clamp((x0 + step * scales).tolist())
+    def _builds(cand: list[float]) -> bool:
+        """Whether the hull model accepts the vector (its own rules, such as the sheer plan's)."""
+        try:
+            vector_to_hull(cand, baseline.hull, space, clamp=True)
+        except (ValidationError, ValueError):
+            return False
+        return True
+
+    def _offer(step: np.ndarray, *, shorten: bool = False) -> None:
+        # The linear model knows nothing of the hull model's rules. A step the hull model refuses
+        # is dropped here; with shorten, the longest listed part of it that builds is offered.
+        for frac in (1.0, *LP_STEP_FRACTIONS) if shorten else (1.0,):
+            cand = space.clamp((x0 + frac * step * scales).tolist())
+            if _builds(cand):
+                break
+        else:
+            return
         if all(abs(a - b) <= 1e-12 for a, b in zip(cand, anchor_vec)):
             return
         if any(all(abs(a - b) <= 1e-9 for a, b in zip(cand, prev)) for prev, _ in out):
@@ -1395,7 +1410,8 @@ def _propose_surrogate_lp_vectors(
         dx = res.x[:d_dim] - res.x[d_dim:]
         if float(np.linalg.norm(dx)) < 1e-4:
             continue
-        _offer(dx)
+        # The first step's parts are offered below in any case; only the second is shortened.
+        _offer(dx, shorten=lp_index > 0)
         if lp_index == 0:
             # The model is linear and some gates are not (waterline hollow, entry-zone turn). On the
             # k109_rsi_v3 ledger the full step gained 0.0026 kn over its anchor and failed both;

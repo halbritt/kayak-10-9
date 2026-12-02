@@ -1130,3 +1130,37 @@ def test_surrogate_lp_gives_up_its_margin_but_never_the_gate() -> None:
         DesignSpace.default(), load_baseline_reference(), entries, top["vector"]
     )
     assert props == []
+
+
+def test_surrogate_lp_offers_only_vectors_the_hull_model_accepts(monkeypatch) -> None:
+    """A step the hull model refuses is not offered; a shorter part of the second step is."""
+    import rsi.loop as loop_mod
+
+    work = _clean_dir(TEST_WORK_ROOT / "surrogate_lp_buildable")
+    run_campaign(
+        CampaignConfig(iterations=4, population=11, seed=101, work_dir=work, pre_screen=False),
+        evaluator_fn=_surrogate_evaluator,
+    )
+    entries = [json.loads(ln) for ln in (work / "ledger.jsonl").read_text().splitlines()]
+    anchor = np.array(json.loads((work / "pareto.json").read_text())["frontier"][0]["vector"])
+    space = DesignSpace.default()
+    ref = load_baseline_reference()
+    free = _propose_surrogate_lp_vectors(space, ref, entries, anchor.tolist())
+    # The full first step, its parts, and the second step with the wider radius.
+    assert len(free) == 2 + len(LP_STEP_FRACTIONS)
+    second = np.array(free[-1][0])
+
+    def refusing(vec, base_hull, sp=None, *, clamp=False):
+        """A hull model with one more rule, which refuses exactly the second step."""
+        if np.allclose(np.array(vec, dtype=float), second, rtol=0.0, atol=1e-12):
+            raise ValueError("sheer_plan must stay within [0.6, 1.5] times the waterline half-breadth")
+        return vector_to_hull(vec, base_hull, sp, clamp=clamp)
+
+    monkeypatch.setattr(loop_mod, "vector_to_hull", refusing)
+    props = [np.array(v) for v, _ in _propose_surrogate_lp_vectors(space, ref, entries, anchor.tolist())]
+    assert len(props) == len(free)
+    for got, was in zip(props[:-1], free[:-1]):
+        assert np.array_equal(got, np.array(was[0]))
+    for vec in props:
+        refusing(vec.tolist(), ref.hull, space, clamp=True)
+    assert np.allclose(props[-1] - anchor, LP_STEP_FRACTIONS[0] * (second - anchor), rtol=0.0, atol=1e-12)
