@@ -374,7 +374,7 @@ def _loft_quad_prism(xs: np.ndarray, quads_yz: np.ndarray) -> trimesh.Trimesh:
     return solid
 
 
-def build_assembly(surf: SculptedKayakSurface, edges_x: np.ndarray) -> tuple[dict[str, trimesh.Trimesh], dict[str, np.ndarray], list[dict[str, float]]]:
+def build_assembly(surf: SculptedKayakSurface, edges_x: np.ndarray) -> tuple[dict[str, trimesh.Trimesh], dict[str, np.ndarray], list[dict[str, float]], list[float]]:
     tbl = _precompute_tables(surf)
     n_st = len(edges_x) - 1
     centers_x = 0.5 * (edges_x[:-1] + edges_x[1:])
@@ -407,6 +407,7 @@ def build_assembly(surf: SculptedKayakSurface, edges_x: np.ndarray) -> tuple[dic
         hw.extend(hw_k)
 
     print(f"H2S MAX HALF-STATION ENVELOPE (Z_print={max_h2s_dims[0]:.1f}<=340, X_print={max_h2s_dims[1]:.1f}<=340, Y_print={max_h2s_dims[2]:.1f}<=320 mm)")
+    assert max_h2s_dims[0] <= 340.0 and max_h2s_dims[1] <= 340.0 and max_h2s_dims[2] <= 320.0, f"mold half-station out of H2S bounds: {max_h2s_dims}"
 
     # 4x Ø10x48 mm stainless station-to-station alignment dowels bridging every seam inside the smoked mold halves
     for j in range(1, n_st):
@@ -467,10 +468,10 @@ def build_assembly(surf: SculptedKayakSurface, edges_x: np.ndarray) -> tuple[dic
         "hardware": trimesh.util.concatenate(hw),
         "trestles": trimesh.util.concatenate(trestles),
     }
-    return parts, tbl, sp_list
+    return parts, tbl, sp_list, max_h2s_dims
 
 
-def render_cross_section_diagram(tbl: dict[str, np.ndarray], sp_list: list[dict[str, float]], edges_x: np.ndarray) -> None:
+def render_cross_section_diagram(tbl: dict[str, np.ndarray], sp_list: list[dict[str, float]], edges_x: np.ndarray, max_h2s_dims: list[float]) -> None:
     """Render annotated Midship Cross-Section Diagram showing H2S Port/Stbd clamping mechanics."""
     k_mid = 10  # Station 11 near max beam (xc = +486 mm)
     xc = float(0.5 * (edges_x[k_mid] + edges_x[k_mid + 1]))
@@ -502,7 +503,7 @@ def render_cross_section_diagram(tbl: dict[str, np.ndarray], sp_list: list[dict[
     ax.add_patch(Polygon([[-9, -182], [9, -182], [9, -94], [-9, -94]], closed=True, facecolor="#c7a06b", edgecolor="#f3debd", lw=1.0))
 
     # Port & Starboard H2S smoked mold halves
-    ax.add_patch(Polygon(lp_p, closed=True, facecolor="#3b658c", edgecolor="#8cc4f7", lw=1.8, alpha=0.68, label="Port H2S Mold Half (<= 318 x 217 x 324 mm)"))
+    ax.add_patch(Polygon(lp_p, closed=True, facecolor="#3b658c", edgecolor="#8cc4f7", lw=1.8, alpha=0.68, label=f"Port H2S Mold Half (largest {max_h2s_dims[1]:.0f} x {max_h2s_dims[2]:.0f} x {max_h2s_dims[0]:.0f} mm)"))
     ax.add_patch(Polygon(lp_s, closed=True, facecolor="#3f7c85", edgecolor="#8be8eb", lw=1.8, alpha=0.68, label="Starboard H2S Mold Half (y=0 Tongue & Groove)"))
 
     # 8-deg phenolic draw-wedges + top-entry M8 bolts
@@ -598,7 +599,7 @@ def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     surf = SculptedKayakSurface(HULL_JSON)
     edges_x = np.linspace(-2754.0, +2754.0, 18)
-    parts, tbl, sp_list = build_assembly(surf, edges_x)
+    parts, tbl, sp_list, max_h2s_dims = build_assembly(surf, edges_x)
 
     sc = trimesh.Scene()
     sc.add_geometry(_style(parts["port_mold"], "01a_smoked_port_h2s_mold_halves", [54, 96, 134, 102], alpha_mode="BLEND", rough=0.18, metal=0.06), node_name="01a_smoked_port_h2s_mold_halves")
@@ -610,7 +611,7 @@ def main() -> None:
     sc.add_geometry(_style(parts["trestles"], "06_bessel_point_rolling_shop_trestles", [48, 58, 70, 255], rough=0.36, metal=0.45), node_name="06_bessel_point_rolling_shop_trestles")
     sc.export(OUT / "kayak-10-9-h2s-stepped-cradle-strongback.glb")
 
-    render_cross_section_diagram(tbl, sp_list, edges_x)
+    render_cross_section_diagram(tbl, sp_list, edges_x, max_h2s_dims)
     render_3d_views(parts)
     print("BUILT STEPPED CRADLE STRONGBACK + H2S SPLIT SMOKED MOLD ASSEMBLY")
 

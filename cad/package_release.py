@@ -21,6 +21,13 @@ def _write_zip(zip_path: Path, members: dict[str, Path]) -> None:
         assert zf.testzip() is None, f"Corrupt zip: {zip_path}"
 
 
+def _without_owner(info: tarfile.TarInfo) -> tarfile.TarInfo:
+    """Drop the packaging account from a tar member: the tarball is published."""
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
+
+
 def _glob_map(directory: Path, pattern: str, prefix: str = "") -> dict[str, Path]:
     return {f"{prefix}{p.name}": p for p in sorted(directory.glob(pattern)) if p.is_file()}
 
@@ -75,7 +82,7 @@ def main() -> None:
 
     with tarfile.open(rel / "kayak-10-9-site-assets.tar.gz", "w:gz") as tar:
         for folder in sorted(site.iterdir()):
-            tar.add(folder, arcname=folder.name)
+            tar.add(folder, arcname=folder.name, filter=_without_owner)
 
     (rel / "SHA256SUMS.txt").write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in sorted(rel.iterdir()) if p.name != "SHA256SUMS.txt"))
     print("PACKAGED RELEASE ASSETS:", sorted(p.name for p in rel.iterdir()))

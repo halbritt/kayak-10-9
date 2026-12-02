@@ -39,6 +39,25 @@ class NavalArchPipelineTests(unittest.TestCase):
         res = float_at(ve, fe, 225.0 * LB, RHO_SEAWATER, [0.0, 0.0, 0.25], free_trim=False)
         self.assertAlmostEqual(float(res["vol"] * RHO_SEAWATER), 225.0 * LB, places=2)
 
+    def test_release_tarball_members_carry_no_account_name(self) -> None:
+        import io
+        import tarfile
+        import tempfile
+
+        package_release = importlib.import_module("package_release")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "plates"
+            src.mkdir()
+            (src / "a.png").write_bytes(b"x")
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                tar.add(src, arcname="plates", filter=package_release._without_owner)
+            buf.seek(0)
+            with tarfile.open(fileobj=buf) as tar:
+                members = tar.getmembers()
+        self.assertEqual(sorted(m.name for m in members), ["plates", "plates/a.png"])
+        self.assertEqual({(m.uname, m.gname, m.uid, m.gid) for m in members}, {("", "", 0, 0)})
+
     def test_cfd_and_seakeeping_datasets_match_finished_outer_shell_and_openfoam_2606(self) -> None:
         surf = SculptedKayakSurface(ROOT / "hull" / "kayak-10-9.hull.json")
         closed = trimesh.util.concatenate((surf.build_hull_shell(), surf.build_deck_shell(cut_openings=False)))

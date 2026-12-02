@@ -115,10 +115,12 @@ def build_dovetail_midship_molds() -> None:
     sc.add_geometry(_style(hull_slicer, "01_midship_fullwidth_z325_hull", [64, 74, 86, 255]), node_name="01_midship_fullwidth_z325_hull")
     sc.export(OUT / "kayak-10-9-midship-fullwidth-z325-hull-for-dovetail.glb")
 
+    hull_dims = " × ".join(f"{d:.0f}" for d in np.ptp(hull_slicer.bounds, axis=0))
+    deck_dims = " × ".join(f"{d:.0f}" for d in np.ptp(deck_slicer.bounds, axis=0))
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.0, 5.6), dpi=190, facecolor="white")
     for ax, m_s, title, col in [
-        (ax1, hull_slicer, "1. Midship Full-Width Hull Mold (616 × 199 × 325 mm)\n33 mm Solid Keel @ X=0 -> Cut w/ Dovetail into 2× H2S Plates!", "#1d6fa5"),
-        (ax2, deck_slicer, "2. Midship Full-Width Deck Mold (616 × 151 × 325 mm)\n72 mm Solid Crown @ X=0 -> Cut w/ Dovetail into 2× H2S Plates!", "#0b8a6a"),
+        (ax1, hull_slicer, f"1. Midship Full-Width Hull Mold ({hull_dims} mm)\n33 mm Solid Keel @ X=0 -> Cut w/ Dovetail into 2× H2S Plates!", "#1d6fa5"),
+        (ax2, deck_slicer, f"2. Midship Full-Width Deck Mold ({deck_dims} mm)\n72 mm Solid Crown @ X=0 -> Cut w/ Dovetail into 2× H2S Plates!", "#0b8a6a"),
     ]:
         for s in trimesh.intersections.mesh_plane(m_s, [0, 0, 1], [0, 0, 162.5]):
             ax.plot(s[:, 0], s[:, 1], color=col, lw=1.9)
