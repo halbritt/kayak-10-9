@@ -14,12 +14,12 @@ SITE_DIR = REPO_ROOT / "site"
 REL_BASE = "https://github.com/halbritt/kayak-10-9/releases/latest/download"
 REPO_URL = "https://github.com/halbritt/kayak-10-9"
 KAYAKGEN_URL = "https://github.com/halbritt/kayak-gen"
-# Headline speeds of the baseline at 40 / 60 / 90 / 120 W and 225 lb, in knots, as the v0.2.5
-# release published them: the release's table from the gates-13 search model (three-grid
-# level-pose panel wave drag plus position-weighted friction). The page no longer reads them from
-# rsi/panel_wave_reference.json, which now holds the gates-17 model's values; they are to be
-# regenerated with every other figure on this page at the next release.
-PUBLISHED_PANEL_KN_225 = {"40": 4.52, "60": 5.15, "90": 5.81, "120": 6.34}
+# Headline speeds of the baseline at 40 / 60 / 90 / 120 W and 225 lb, written by
+# scripts/build_rsi_panel_wave_reference.py: the gates-17 model (60-station Dawson panel solve read
+# from its wave field, hull at its own sinkage and trim, plus the baseline's ITTC-57 friction).
+# From v0.2.6 the page reads them from there again; v0.2.5 published its row from the gates-13
+# model (4.52 / 5.15 / 5.81 / 6.34 kn).
+PANEL_WAVE_REFERENCE = REPO_ROOT / "rsi" / "panel_wave_reference.json"
 CFD_DRAG_NOTE = (
     "Drag had not converged when the OpenFOAM runs ended after 500 solver steps. "
     "The percentage differences from the Epic 18X are provisional."
@@ -90,8 +90,8 @@ def make_master_table(specs: dict, cfd: dict, seak: dict, stiff: dict, sr_4in: f
     usca = float(specs["USCA_4in_pct"])
     cb = h3["catch_beams_225_cm"]
     kn = h3["kn_225"]
-    # Panel-solver speeds of the baseline hull as the v0.2.5 release published them.
-    pkn = PUBLISHED_PANEL_KN_225
+    # Panel-solver speeds of the baseline hull, written by scripts/build_rsi_panel_wave_reference.py.
+    pkn = json.loads(PANEL_WAVE_REFERENCE.read_text())["baseline_kn_225"]
     l225, l265, l300 = h3["load_225"], h3["load_265"], h3["load_300"]
     g225 = " / ".join(f"{v:.1f}" for v in l225["gz_10_20_30_40_mm"][:3])
     g265 = " / ".join(f"{v:.1f}" for v in l265["gz_10_20_30_40_mm"][:3])
@@ -127,7 +127,7 @@ def make_master_table(specs: dict, cfd: dict, seak: dict, stiff: dict, sr_4in: f
   <thead>
     <tr>
       <th>Parameter / Metric</th>
-      <th>Kayak 10.9 (v0.2.5 Whole-Hull Faired)</th>
+      <th>Kayak 10.9 (v0.2.6 Whole-Hull Faired)</th>
       <th>Epic 18X / 18X Sport</th>
       <th>Stellar S18R G2</th>
       <th>Basis / Source</th>
@@ -149,7 +149,7 @@ def make_master_table(specs: dict, cfd: dict, seak: dict, stiff: dict, sr_4in: f
     <tr><td>Wing-Knee Channel &amp; Thigh Control</td><td class="hi">31.2 cm open center + 4.1 cm side hooks</td><td>Standard touring rim + spine ridge</td><td>Open keyhole + cheek-hung seat</td><td><span class="badge b-spec">CAD / Maker</span></td></tr>
     <tr><td>Seat, Footbrace &amp; Keel Architecture</td><td class="hi">10 mm pan on twin &plusmn;12.5 cm carbon foil tracks + 12&deg; wing footboard (-0.82 m) + 60 mm flush UD keel strap</td><td>Center plastic notched rail + SmartTrack toe pegs</td><td>Cheek-bolted 3-pos seat + 3-cam QR full footplate</td><td><span class="badge b-spec">CAD / Maker</span></td></tr>
     <tr class="group-hdr"><td colspan="5">3. Calm-Water Speed &amp; OpenFOAM-v2606 Free-Surface RANS CFD (225 lb Seawater, Unvalidated Comparative)</td></tr>
-    <tr><td>Speed @ 40 / 60 / 90 / 120 W (Panel + Pos. Friction / Michell)</td><td class="hi">{pkn["40"]:.2f} / {pkn["60"]:.2f} / {pkn["90"]:.2f} / {pkn["120"]:.2f} kn (Michell: {kn["40"]:.2f} / {kn["60"]:.2f} / {kn["90"]:.2f} / {kn["120"]:.2f} kn; +0.016 / +0.009 / +0.003 / +0.002 kn vs. v0.2.4, computed)</td><td>4.47 / 5.02 / 5.58 / 6.06 kn (Michell)</td><td>&mdash; (no 3D scan)</td><td><span class="badge b-cfd">Computed, Not Measured</span></td></tr>
+    <tr><td>Speed @ 40 / 60 / 90 / 120 W (Panel Wave Field, Running Pose + Friction / Michell)</td><td class="hi">{pkn["40"]:.2f} / {pkn["60"]:.2f} / {pkn["90"]:.2f} / {pkn["120"]:.2f} kn (Michell: {kn["40"]:.2f} / {kn["60"]:.2f} / {kn["90"]:.2f} / {kn["120"]:.2f} kn; +0.004 / +0.002 / +0.004 / +0.007 kn vs. v0.2.5 in the running pose, computed)</td><td>4.47 / 5.02 / 5.58 / 6.06 kn (Michell)</td><td>&mdash; (no 3D scan)</td><td><span class="badge b-cfd">Computed, Not Measured</span></td></tr>
     <tr><td colspan="5"><span class="cfd-note">{CFD_DRAG_NOTE}</span></td></tr>
     <tr><td>OpenFOAM-v2606 Total Drag @ 5.50 kn (Fn 0.386)</td><td class="hi">{k55["drag_total_N"]:.2f} &plusmn; {k55["drag_std_N"]:.2f} N ({d_tot55:+.1f}%, {k55["effective_power_W"]:.1f} W)</td><td>{e55["drag_total_N"]:.2f} &plusmn; {e55["drag_std_N"]:.2f} N ({e55["effective_power_W"]:.1f} W)</td><td>&mdash;</td><td><span class="badge b-cfd">OpenFOAM-2606</span></td></tr>
     <tr><td>OpenFOAM-v2606 Pressure/Wave Drag @ 5.50 kn</td><td class="hi">{k55["drag_pressure_N"]:.2f} N ({d_p55:+.1f}% wave drag)</td><td>{e55["drag_pressure_N"]:.2f} N</td><td>&mdash;</td><td><span class="badge b-cfd">OpenFOAM-2606</span></td></tr>
@@ -389,7 +389,7 @@ def _body_sections_2() -> str:
     <p class="lead">Binary CAD/print packages resolve automatically to the newest tagged release on <a href="{REPO_URL}/releases/latest">GitHub Releases</a>; lightweight JSON/CSV/SVG datasets are also hosted directly alongside this page.</p>
     <div class="dl-grid">
       <a class="dl-item" href="{REL_BASE}/kayak-10-9-hull-inspection-h2s.3mf"><strong>One-Shot Bare Hull &middot; 1:12 H2S 45&deg; 3MF</strong><span>Single-piece 454.9 mm (1:12) bare hull at 45&deg; across the H2S diagonal; keel/forefoot/bilges UP, tree supports enabled on sheer back + cradles.</span></a>
-      <a class="dl-item" href="{REL_BASE}/kayak-10-9-scale-1to8-h2s-bow.3mf"><strong>Bow section &middot; 1:8 H2S 3MF</strong><span>Fore section matching the v0.2.5 whole-hull faired midbody (for v0.1.0 prints, use the v0.1.2 release bow).</span></a>
+      <a class="dl-item" href="{REL_BASE}/kayak-10-9-scale-1to8-h2s-bow.3mf"><strong>Bow section &middot; 1:8 H2S 3MF</strong><span>Fore section matching the v0.2.6 whole-hull faired midbody (for v0.1.0 prints, use the v0.1.2 release bow).</span></a>
       <a class="dl-item" href="{REL_BASE}/kayak-10-9-scale-1to8-h2s-plate.3mf"><strong>kayak-10-9-scale-1to8-h2s-plate.3mf</strong><span>Bambu Lab H2S single-plate 1:8 scale model (6 objects, 0 g supports)</span></a>
       <a class="dl-item" href="{REL_BASE}/kayak-10-9-scale-1to8-stls.zip"><strong>kayak-10-9-scale-1to8-stls.zip</strong><span>Individual watertight 1:8 .stl sections + 683.75 mm uncut solid .stl</span></a>
       <a class="dl-item" href="{REL_BASE}/kayak-10-9-builder-dxf-offsets.zip"><strong>kayak-10-9-builder-dxf-offsets.zip</strong><span>Finished 3D station curves and stem profile, whole-hull faired patterns and offsets, and hull JSON</span></a>
@@ -401,7 +401,7 @@ def _body_sections_2() -> str:
       <a class="dl-item" href="downloads/capytaine-seakeeping.json" download><strong>capytaine-seakeeping.json</strong><span>Capytaine 3.0 3D BEM JONSWAP seakeeping dataset</span></a>
     </div>
     <div class="note-box">
-      <strong>Methodological &amp; Epistemological Scope:</strong> Per <a href="{KAYAKGEN_URL}">kayak-gen</a> release discipline, analytical calm-water resistance (3-grid Dawson Rankine panel solver plus positional <code>ITTC-57</code> friction, and <code>ITTC-57 + Michell</code>; speed gains of <code>+0.016 / +0.009 / +0.003 / +0.002 kn</code> over <code>v0.2.4</code> at <code>40 / 60 / 90 / 120 W</code> are <strong>computed, not measured</strong>), OpenFOAM-v2606 free-surface RANS CFD (a gross-penalty screen, <code>raw_unvalidated</code>), Capytaine 3.0 3D linear BEM seakeeping (with lid irregular-frequency removal), hydrostatic righting-arm curves (<code>GZ</code>), and laminate flex calculations are comparative physics predictions rather than tow-tank-calibrated guarantees.
+      <strong>Methodological &amp; Epistemological Scope:</strong> Per <a href="{KAYAKGEN_URL}">kayak-gen</a> release discipline, analytical calm-water resistance (60-station Dawson Rankine panel solver read from its wave field with the hull at its own sinkage and trim, plus <code>ITTC-57</code> friction with no credit for a decrease, and <code>ITTC-57 + Michell</code>; speed gains of <code>+0.004 / +0.002 / +0.004 / +0.007 kn</code> over <code>v0.2.5</code> at <code>40 / 60 / 90 / 120 W</code> are <strong>computed, not measured</strong>, and hold in the running pose only: at level pose the same solver reads <code>v0.2.6</code> level with <code>v0.2.5</code> or slightly worse), OpenFOAM-v2606 free-surface RANS CFD (a gross-penalty screen, <code>raw_unvalidated</code>), Capytaine 3.0 3D linear BEM seakeeping (with lid irregular-frequency removal), hydrostatic righting-arm curves (<code>GZ</code>), and laminate flex calculations are comparative physics predictions rather than tow-tank-calibrated guarantees.
     </div>
   </section>
 </main>

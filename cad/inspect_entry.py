@@ -16,7 +16,7 @@ version 16 read. The other columns are read on the pinch stretch and are for jud
 - vs_nbr: the turn of a waterline less the mean of the waterlines 10 mm below and above it;
 - len_m: length of the deepest hollow; curvature and its rate are in entry.json.
 
-    python cad/inspect_entry.py v0.2.5=hull/kayak-10-9.hull.json old=old-021.stl --out build/entry
+    python cad/inspect_entry.py v0.2.6=hull/kayak-10-9.hull.json old=old-021.stl --out build/entry
     python cad/inspect_entry.py --arm-bests ~/.cache/kayak-10-9/campaigns/<name>/arm_bests.json
     python cad/inspect_entry.py --glob '<campaign>/node_*/arm_entry_x*/stage*/best*.hull.json'
 """

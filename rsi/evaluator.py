@@ -93,7 +93,9 @@ FOREBODY_STATIONS_M = (-2.10, -1.65, -1.35, -0.95)
 # over this same stretch. It was not moved when v0.2.5 was promoted: that hull's cut is one 2 mm
 # sample longer at the stern (0.501 to 5.227 m), it reads 3.1575 deg over this stretch and 3.2759 deg
 # from its own ends (docs/surface-fairing/fairness.json), and moving the stretch would raise every
-# candidate's reading by about that 0.118 deg, which is a change of the gate.
+# candidate's reading by about that 0.118 deg, which is a change of the gate. Nor when v0.2.6 was: its
+# cut ends at the stern where v0.2.5's does (0.493 to 5.227 m), and it reads 3.0900 deg over this
+# stretch and 3.2147 deg from its own ends.
 BUTTOCK_0075_WINDOW_AFT_M = (0.651, 5.075)
 BUTTOCK_0075_STEP_M = 0.002
 BUTTOCK_0075_SPAN_SAMPLES = 25  # turn change over 50 mm
