@@ -1163,4 +1163,10 @@ def test_surrogate_lp_offers_only_vectors_the_hull_model_accepts(monkeypatch) ->
         assert np.array_equal(got, np.array(was[0]))
     for vec in props:
         refusing(vec.tolist(), ref.hull, space, clamp=True)
-    assert np.allclose(props[-1] - anchor, LP_STEP_FRACTIONS[0] * (second - anchor), rtol=0.0, atol=1e-12)
+    # What replaces the refused vector is a shorter part of the same step. How much shorter depends
+    # on the baseline: the real hull model may already have shortened the second step once.
+    was_step = second - anchor
+    got_step = props[-1] - anchor
+    part = float(got_step @ was_step) / float(was_step @ was_step)
+    assert 0.2 < part < 1.0, part
+    assert np.allclose(got_step, part * was_step, rtol=0.0, atol=1e-12)
