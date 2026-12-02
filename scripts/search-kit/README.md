@@ -23,6 +23,8 @@ pulled from each node (`node_<name>/`). The campaign name is `CAMPAIGN` in `lib.
 | `push_results.sh NODE FROM` | home host | Puts pulled results on a node, so its search continues the same chains. |
 | `pull.sh NODE` | home host | Copies a node's results home and prints one line per chain. |
 | `watch_node.sh NODE [SECONDS]` | home host | Pulls every few minutes until the stop rule is met, the runner ends or the node is gone. |
+| `health.sh [--after S] NODE` | home host | One check for a watcher that runs every few minutes: copies the results home, then one line per chain (rows, seconds since its last hull, failed GPU attempts) and HEALTHY, ALARM or STOP RULE MET. A chain quiet for 7 minutes is an alarm. |
+| `stalled_chains.py DIR [S]` | home host | Chains of a pulled directory whose newest ledger is older than S seconds (used by `watch_node.sh`). |
 | `stop_rule.py [DIR]` | home host | The stop rule: every chain's best gain moved less than 0.0002 kn over its last three stages. |
 
 ## A rented node, from nothing to a running search

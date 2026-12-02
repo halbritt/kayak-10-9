@@ -285,3 +285,11 @@ def test_a_chain_that_stopped_writing_hulls_is_reported(tmp_path):
     assert stalled_chains.stalled(str(tmp_path), 4000, now=now) == []
     done = subprocess.run([sys.executable, str(KIT / "stalled_chains.py"), str(tmp_path), "1"], capture_output=True, text=True)
     assert done.returncode == 1 and "arm_strict: no hull written for" in done.stdout
+
+
+def test_every_shell_script_of_the_kit_parses():
+    scripts = sorted(KIT.glob("*.sh"))
+    assert {"health.sh", "start.sh", "stop.sh", "setup_node.sh", "watch_node.sh"} <= {f.name for f in scripts}
+    for f in scripts:
+        done = subprocess.run(["bash", "-n", str(f)], capture_output=True, text=True)
+        assert done.returncode == 0, (f.name, done.stderr)
